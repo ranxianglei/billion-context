@@ -394,3 +394,24 @@ test("applyCompressSettings: maps tierNudgeTokens onto kernel nudge.tierGrowthTo
     assert.equal(absent.nudge.tierGrowthTokens, undefined);
     assert.equal(base.nudge.tierGrowthTokens, undefined, "base config not mutated");
 });
+
+test("parseCompressSettings: parses reasoning sub-fields and reconcile enum (#9864)", () => {
+    const ok = parseCompressSettings({
+        reasoning: { drop: false, threshold: 4096, tail: true },
+        reconcile: "warn",
+    });
+    assert.deepEqual(ok?.reasoning, { drop: false, threshold: 4096, tail: true });
+    assert.equal(ok?.reconcile, "warn");
+    assert.equal(parseCompressSettings({ reasoning: { threshold: 0 } })?.reasoning?.threshold, 0);
+    assert.equal(parseCompressSettings({ reconcile: "off" })?.reconcile, "off");
+    assert.equal(parseCompressSettings({ reconcile: "repair" })?.reconcile, "repair");
+    assert.equal(parseCompressSettings({ reconcile: "bogus" }), undefined);
+    assert.equal(parseCompressSettings({ reconcile: 1 }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: { drop: "yes" } }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: { threshold: -1 } }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: { threshold: "4096" } }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: { threshold: Number.NaN } }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: { tail: 1 } }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: [] }), undefined);
+    assert.equal(parseCompressSettings({ reasoning: null }), undefined);
+});

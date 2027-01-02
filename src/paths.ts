@@ -72,7 +72,7 @@ export function checkNamedConfigRef(ref: string): string | null {
         // config dir absent — fresh install, no siblings to list
     }
     const hint = names.length > 0 ? ` Available: ${names.join(", ")} (in ${dir}).` : "";
-    return `bili: named config "${ref}" not found (looked for ${path.join(dir, `${ref}.json`)}.${hint}`;
+    return `bili: named config "${ref}" not found (looked for ${path.join(dir, `${ref}.json`)}).${hint}`;
 }
 
 /** Main config file path. */

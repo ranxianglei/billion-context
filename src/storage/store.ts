@@ -33,6 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
+    egressFlowRidIssued,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3088,6 +3089,13 @@ export class UnifiedStore {
         return egressFlowBytesByRids(this.db, sessionId, rids);
     }
 
+    /** #9963: was this rid ever issued in the append-only flow (an I birth row)?
+     *  The incremental assembler uses it to tell a legitimate fold-retired anchor
+     *  (continue from the current live view) from a forged/stale rid (hard fail). */
+    egressFlowRidIssued(sessionId: string, rid: number): boolean {
+        return egressFlowRidIssued(this.db, sessionId, rid);
+    }
+
     /** #9841 flow-log tab: one forward keyset page of the append-only
      *  egress_flow record — metadata only, payload/bytes ride the click. */
     egressFlowPage(sessionId: string, afterSeq: number, limit: number): EgressFlowPage {
@@ -3231,16 +3239,28 @@ export class UnifiedStore {
         return egressRowHighWater(this.db, sessionId);
     }
 
-    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
-     *  and the flow is append-only (never physically deleted), so the mapping
-     *  survives a fold retiring the row from the live view. Uses the
-     *  (session_id, rid) index. I rows only — U rows carry their target's rid,
-     *  D rows carry NULL, so the I row is the birth identity. */
-    egressFlowMsgidByRid(sessionId: string, rid: number): string | null {
-        const row = this.db
-            .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
-            .get(sessionId, rid) as { msgid: string | null } | undefined;
-        return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
+    /** #10013: the rids the session's flow retired — the union of every D
+     *  row's payload range, expanded to r<rid> ids. One scan of the D rows
+     *  (a handful per session — one run per folded span). Malformed payloads
+     *  and inverted ranges are skipped (never retire on garbage). */
+    egressRetiredRids(sessionId: string): Set<string> {
+        const rows = this.db
+            .prepare(`SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D'`)
+            .all(sessionId) as { payload: string }[];
+        const retired = new Set<string>();
+        for (const row of rows) {
+            let parsed: { start?: unknown; end?: unknown };
+            try {
+                parsed = JSON.parse(row.payload) as { start?: unknown; end?: unknown };
+            } catch {
+                continue;
+            }
+            const { start, end } = parsed;
+            if (typeof start !== "number" || typeof end !== "number") continue;
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) continue;
+            for (let rid = start; rid <= end; rid++) retired.add(`r${rid}`);
+        }
+        return retired;
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

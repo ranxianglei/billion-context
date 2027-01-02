@@ -26,7 +26,7 @@ import {
   collectCompressCarrierCallIds,
   collectCompressCarrierMessageIds,
 } from "./compress-carriers.js";
-import { SUMMARY_HEADER } from "./prune.js";
+import { SUMMARY_HEADER, isRenderedSummaryMessage } from "./prune.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
@@ -56,6 +56,19 @@ function isSyntheticOrPruned(
   covered: Set<string>,
 ): boolean {
   if (message.text?.startsWith(SUMMARY_HEADER)) return true;
+  // Empty-compression leak (#9963 follow-up): a BOOKED ledger carrier
+  // (acp_summary_bN rebuilt verbatim from egress bytes) carries neither
+  // summaryOfBlockId nor toolCallId, and its text starts with the rendered
+  // <acp> tag — so the SUMMARY_HEADER startsWith above, isLiveCheckpointCarrier
+  // (needs summaryOfBlockId), and the #9800 measure-3 toolCallId scan all miss
+  // it, and it leaks in as the START endpoint of every offer. The plan door
+  // (plan-strategy.ts isSummaryEndpoint) still rejects any range endpointing on
+  // it → every offer is a guaranteed 0-block no-op that re-advertises itself.
+  // Screen with the SAME id-based predicate the plan door uses (the recommender
+  // is documented to skip summary nodes — plan-strategy.ts isSummaryEndpoint
+  // header), so the carrier is a hard gap and ranges start at the first real
+  // message after it. Robust to any tag-prefixed text, unlike startsWith.
+  if (isRenderedSummaryMessage(message)) return true;
   return covered.has(message.id);
 }
 

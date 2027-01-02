@@ -254,42 +254,45 @@ export async function routeZcodeConfig(opts: RouteZcodeOptions): Promise<ZcodeRo
         log(SIGNING_BLOCK_MESSAGE);
         return undefined;
     }
-    const text = readTextIfExists(file);
-    if (text === undefined) {
-        log(`no ${file} — nothing to route`);
-        return undefined;
-    }
-    const port = Number.parseInt(new URL(opts.origin).port, 10);
-    if (!Number.isInteger(port) || port <= 0) throw new Error(`cannot derive a port from proxy origin ${opts.origin}`);
-    const applied = applyZcodeRouting(text, kind, opts.origin, policy);
-    if (applied.wrapped.length === 0) {
-        log("no routable provider entry found — leaving the config untouched");
+    // #9978: read + apply + write + verify all happen under the config lock so
+    // two concurrent sessions never overwrite each other with a stale snapshot
+    // (a user edit landing between read and write must survive).
+    return withConfigLock(dataDir, () => {
+        const text = readTextIfExists(file);
+        if (text === undefined) {
+            log(`no ${file} — nothing to route`);
+            return undefined;
+        }
+        const port = Number.parseInt(new URL(opts.origin).port, 10);
+        if (!Number.isInteger(port) || port <= 0) throw new Error(`cannot derive a port from proxy origin ${opts.origin}`);
+        const applied = applyZcodeRouting(text, kind, opts.origin, policy);
+        if (applied.wrapped.length === 0) {
+            log("no routable provider entry found — leaving the config untouched");
+            if (applied.skipped.length > 0) {
+                log(`skipped ${applied.skipped.length} entr${applied.skipped.length === 1 ? "y" : "ies"}: ${applied.skipped.map((s) => `${s.id} (${s.reason})`).join("; ")}`);
+            }
+            logNoRouteNextSteps({ kind, dataDir, env, origin: opts.origin, policy, skipped: applied.skipped, log });
+            return undefined;
+        }
+        snapshotAndWrite(file, kind, applied.text);
+        // Re-apply against the written text to catch self-apply corruption early
+        // (must be a fixed point: same wrapped set, byte-stable output).
+        const check = applyZcodeRouting(fs.readFileSync(file, "utf8"), kind, opts.origin, policy);
+        if (check.wrapped.length !== applied.wrapped.length || check.text !== applied.text) {
+            throw new Error(`zcode config rewrite verification failed for ${file}`);
+        }
         if (applied.skipped.length > 0) {
             log(`skipped ${applied.skipped.length} entr${applied.skipped.length === 1 ? "y" : "ies"}: ${applied.skipped.map((s) => `${s.id} (${s.reason})`).join("; ")}`);
         }
-        logNoRouteNextSteps({ kind, dataDir, env, origin: opts.origin, policy, skipped: applied.skipped, log });
-        return undefined;
-    }
-    await withConfigLock(dataDir, () => {
-        snapshotAndWrite(file, kind, applied.text);
+        return {
+            origin: opts.origin,
+            port,
+            kind,
+            file,
+            upstream: applied.wrapped[0].upstream,
+            wrapped: applied.wrapped,
+        };
     });
-    // Re-apply against the written text to catch self-apply corruption early
-    // (must be a fixed point: same wrapped set, byte-stable output).
-    const check = applyZcodeRouting(fs.readFileSync(file, "utf8"), kind, opts.origin, policy);
-    if (check.wrapped.length !== applied.wrapped.length || check.text !== applied.text) {
-        throw new Error(`zcode config rewrite verification failed for ${file}`);
-    }
-    if (applied.skipped.length > 0) {
-        log(`skipped ${applied.skipped.length} entr${applied.skipped.length === 1 ? "y" : "ies"}: ${applied.skipped.map((s) => `${s.id} (${s.reason})`).join("; ")}`);
-    }
-    return {
-        origin: opts.origin,
-        port,
-        kind,
-        file,
-        upstream: applied.wrapped[0].upstream,
-        wrapped: applied.wrapped,
-    };
 }
 
 /** Stamp the plugin-mode header into the routed entries (after the ACP tool
@@ -337,8 +340,9 @@ interface RestoreZcodeBackupResult {
     readonly restored: boolean;
 }
 
-/** Uninstall-level restore: put the pristine .bili-bak text back verbatim
- *  for every store that has one. */
+/** Uninstall-level restore: return each store to the user's unrouted view,
+ *  preserving edits made while native mode was active and never writing
+ *  bili's /bili/ wrapper back. */
 export function restoreZcodeBackup(opts: { env?: NodeJS.ProcessEnv; dataDir?: string; log?: (msg: string) => void }): RestoreZcodeBackupResult {
     const env = opts.env ?? process.env;
     const log = opts.log ?? defaultLog;

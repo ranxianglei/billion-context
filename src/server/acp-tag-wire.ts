@@ -1,8 +1,8 @@
-/** Responses URL citation offsets refer to the text on the wire. */
+/** Responses citation offsets refer to the text on the wire. */
 export function shiftResponsesCitation(annotation: unknown, offset: number): boolean {
     if (!annotation || typeof annotation !== "object") return false;
     const citation = annotation as Record<string, unknown>;
-    if (citation.type !== "url_citation" || typeof citation.start_index !== "number" || typeof citation.end_index !== "number") return false;
+    if (typeof citation.start_index !== "number" || typeof citation.end_index !== "number") return false;
     citation.start_index += offset;
     citation.end_index += offset;
     return true;

@@ -203,6 +203,9 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     // landing was fully rebased onto (#2372/#2432) — handled, no ongoing risk. Gated to the
     // pure case so mixed ledgers keep their existing tier verbatim.
     const handledNativeOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "native-compaction");
+    // #9888: native-compaction and identity-orphan are both bili-handled
+    // diagnostics — a ledger mixing them must not fall into the [suspected] tier.
+    const handledOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "native-compaction" || e.kind === "identity-orphan");
     const activeConfirmed = confirmed.some((e) => now - e.at <= CONFLICT_ACTIVE_WINDOW_MS);
     lines.push(`COMPRESSION CONFLICTS — ${events.length} event(s) in this session (${active.length} active · ${historical.length} historical; active = within ${CONFLICT_ACTIVE_WINDOW_MS / 86_400_000} days). ${foreignConfirmed || nativePresent
         ? "Two compressors on one conversation (bili + another compression plugin — third-party or bili's own sibling — or client native compaction) double-compress and corrupt message refs:"
@@ -222,6 +225,7 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     //   foreign confirmed        -> strong one-compressor command (live) or verify-then-clear (stock)
     //   native landing (no foreign)-> host-side explanation, no plugin hunt (#2432)
     //   identity-orphan only     -> host-lane identity loss, no second compressor (#2802 review)
+    //   handled mix              -> native-compaction + identity-orphan, no alarm (#9888)
     //   pure [suspected]         -> #1736 soft wording
     //   unconfirmed signals      -> "cause not identified" framing, never imperative
     let advice: string;
@@ -253,6 +257,13 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
         advice = active.length > 0
             ? "The events above are possible identity-loss replays (#2791 family): an anonymous request shared history with an identified conversation. This does NOT prove that the original client stopped sending its id or that fold continuity was lost; older tail-only matches can also come from unrelated auxiliary requests. Original session state is retained. Verify whether subsequent main requests still use the original conversation id. There is NO second compressor to hunt for and no auto-compaction to disable."
             : "All events above are possible identity-loss replays older than 7 days (historical stock), not proof of continuity loss. Older tail-only matches may be unrelated auxiliary requests. Verify the client's main requests still use their conversation id, then clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+    } else if (handledOnly) {
+        // #9888: mixed bili-handled ledger (marker-detected native-compaction landings
+        // already rebased onto plus identity-loss replays). Neither is a second
+        // compressor and neither needs corrective action.
+        advice = active.length > 0
+            ? "The events above are bili-handled diagnostics, not a second compressor: marker-detected client-native compaction landings bili already rebased onto (#2372/#2432) and/or identity-loss replays (#2791 family) that do NOT prove fold continuity was lost. There is no ongoing double-compression risk and nothing to turn off. Clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>."
+            : "All events above are bili-handled diagnostics older than 7 days (historical stock) — marker-detected native-compaction landings already rebased onto and/or identity-loss replays — so there is no ongoing risk and no second compressor. Clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
     } else if (signals.length === 0) {
         advice = active.length > 0
             ? "Every event above is [suspected]: confirm each named plugin really compresses before removing anything — do not drop a read-only tool on the strength of its name."
@@ -275,11 +286,12 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     // the client's own auto-compaction ... start a fresh session") demands
     // corrective action although nothing was confirmed — the verify-first advice
     // above already covers what to do. Confirmed, unconfirmed-signal, and MIXED
-    // ledgers (incl. orphan+suspected, kept verbatim by the #2802-review gate)
-    // keep the footer.
+    // ledgers with an actionable event (incl. orphan+suspected, kept verbatim by
+    // the #2802-review gate) keep the footer; bili-handled ledgers (#9888 handled
+    // mix included) skip it.
     const pureSuspectedTier = meaningful.length > 0 && confirmed.length === 0 && signals.length === 0
         && !meaningful.some((e) => e.kind === "identity-orphan");
-    if (meaningful.length > 0 && !orphanOnly && !pureSuspectedTier) {
+    if (meaningful.length > 0 && !handledOnly && !pureSuspectedTier) {
         lines.push("", `Fix${client ? ` (${client})` : ""}: ${conflictRemediation(client)}`);
         lines.push(CONFLICT_DOCS_POINTER);
     }

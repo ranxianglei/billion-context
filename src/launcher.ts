@@ -3094,19 +3094,127 @@ export function finalizeGooseHome(overlay: GooseOverlay): void {
     walk(cfg);
 }
 
-/** Strip any existing [mcp_servers.bili] block from codex config text so the
- *  launcher can append a fresh one without duplicating the table. Table
- *  boundaries follow plugin-install.ts `codexRemove`. */
+function codexTableHeaderPath(line: string): string[] | null {
+    const m = /^[ \t]*(\[\[?)(.*?)(\]\]?)[ \t]*(?:#.*)?$/.exec(line);
+    if (m === null) return null;
+    const open = m[1];
+    const close = m[3];
+    if ((open === "[[" && close !== "]]") || (open === "[" && close !== "]")) return null;
+    const inner = m[2] ?? "";
+    const parts: string[] = [];
+    let i = 0;
+    while (i < inner.length) {
+        while (i < inner.length && (inner.charAt(i) === " " || inner.charAt(i) === "\t")) i++;
+        if (i >= inner.length) break;
+        const ch = inner.charAt(i);
+        if (ch === '"' || ch === "'") {
+            const quote = ch;
+            i++;
+            let value = "";
+            while (i < inner.length && inner.charAt(i) !== quote) {
+                if (quote === '"' && inner.charAt(i) === "\\" && i + 1 < inner.length) {
+                    value += inner.charAt(i + 1);
+                    i += 2;
+                } else {
+                    value += inner.charAt(i);
+                    i++;
+                }
+            }
+            if (i >= inner.length) return null;
+            i++;
+            parts.push(value);
+        } else {
+            const start = i;
+            while (i < inner.length && inner.charAt(i) !== "." && inner.charAt(i) !== " " && inner.charAt(i) !== "\t") i++;
+            if (i === start) return null;
+            parts.push(inner.slice(start, i));
+        }
+        while (i < inner.length && (inner.charAt(i) === " " || inner.charAt(i) === "\t")) i++;
+        if (i < inner.length) {
+            if (inner.charAt(i) !== ".") return null;
+            i++;
+        }
+    }
+    return parts.length > 0 ? parts : null;
+}
+
+function advanceCodexTomlString(line: string, state: '"""' | "'''" | null): '"""' | "'''" | null {
+    let i = 0;
+    let cur = state;
+    while (i < line.length) {
+        if (cur !== null) {
+            if (cur === "'''") {
+                if (line.startsWith("'''", i)) { cur = null; i += 3; } else i++;
+            } else {
+                if (line.charAt(i) === "\\") { i += 2; continue; }
+                if (line.startsWith('"""', i)) { cur = null; i += 3; } else i++;
+            }
+            continue;
+        }
+        const ch = line.charAt(i);
+        if (ch === "#") break;
+        if (line.startsWith('"""', i)) { cur = '"""'; i += 3; continue; }
+        if (line.startsWith("'''", i)) { cur = "'''"; i += 3; continue; }
+        if (ch === '"') {
+            i++;
+            while (i < line.length && line.charAt(i) !== '"') {
+                if (line.charAt(i) === "\\") i++;
+                i++;
+            }
+            i++;
+            continue;
+        }
+        if (ch === "'") {
+            i++;
+            while (i < line.length && line.charAt(i) !== "'") i++;
+            i++;
+            continue;
+        }
+        i++;
+    }
+    return cur;
+}
+
+function codexBiliRegions(text: string): { lines: string[]; regions: Array<{ start: number; end: number }> } {
+    const lines = text.split("\n");
+    const headers: Array<string[] | null> = [];
+    let inString: '"""' | "'''" | null = null;
+    for (const line of lines) {
+        const trimmed = line.trimStart();
+        headers.push(inString === null && trimmed.startsWith("[") ? codexTableHeaderPath(trimmed) : null);
+        inString = advanceCodexTomlString(line, inString);
+    }
+    const isBili = (p: string[]): boolean => p[0] === "mcp_servers" && p[1] === "bili";
+    const regions: Array<{ start: number; end: number }> = [];
+    let i = 0;
+    while (i < lines.length) {
+        const h = headers[i];
+        if (h !== null && isBili(h)) {
+            const start = i;
+            i++;
+            while (i < lines.length) {
+                const next = headers[i];
+                if (next !== null && !isBili(next)) break;
+                i++;
+            }
+            regions.push({ start, end: i });
+        } else {
+            i++;
+        }
+    }
+    return { lines, regions };
+}
+
+/** Strip any existing [mcp_servers.bili] table and its sub-tables from codex
+ *  config text so the launcher can append a fresh one without duplicating keys. */
 function stripCodexBiliBlock(text: string): string {
-    const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
-    if (m === null) return text;
-    const start = m.index;
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const after = text.slice(start);
-    const firstNewline = after.indexOf("\n");
-    const nextTable = firstNewline < 0 ? -1 : after.slice(firstNewline + 1).search(/^[ \t]*\[/m);
-    const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : text.length;
-    return (text.slice(0, lineStart).replace(/\n+$/, "\n") + text.slice(end)).replace(/^\n+/, "");
+    const { lines, regions } = codexBiliRegions(text);
+    if (regions.length === 0) return text;
+    const drop = new Set<number>();
+    for (const r of regions) for (let i = r.start; i < r.end; i++) drop.add(i);
+    const out = lines.filter((_, i) => !drop.has(i)).join("\n");
+    const withNewline = out.length > 0 && text.endsWith("\n") && !out.endsWith("\n") ? `${out}\n` : out;
+    return withNewline.replace(/^\n+/, "");
 }
 
 /** Real config.toml text with the launcher's [mcp_servers.bili] merged in: a
@@ -7004,7 +7112,7 @@ function parsePort(raw: string | undefined): number {
  *  flips a `-s pi` launch onto the inline lane and the launcher proxy idles;
  *  likewise a `-c NAME` before the client name never reached the spawned proxy. */
 export function applyPosturePins(overrides: Record<string, string | undefined>): void {
-    for (const key of ["BILI_PI_INLINE", "BILI_OPENCODE_INLINE", "BILI_CONFIG_FILE"]) {
+    for (const key of ["BILI_PI_INLINE", "BILI_OPENCODE_INLINE", "BILI_DSH_INLINE", "BILI_CONFIG_FILE"]) {
         const v = overrides[key];
         if (v !== undefined) process.env[key] = v;
     }
@@ -8040,8 +8148,14 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
 
     const ca = resolveCaCertPath(process.env);
     const env = buildPiEnv(handle.origin, ca, stripInheritedProxy(process.env));
-    const sessionDir = path.join(os.tmpdir(), `bili-pi-test-${Date.now()}`);
-    fs.mkdirSync(sessionDir, { recursive: true });
+    let sessionDir: string;
+    try {
+        sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-pi-test-"));
+    } catch (err) {
+        console.error(`bili: failed to create pi test session dir: ${err instanceof Error ? err.message : String(err)}`);
+        await stopProxyGuarded(handle, deps.fetchHealthInfo ?? fetchHealthInfoDefault);
+        throw err;
+    }
     const args = [
         "-p",
         "--no-session",
@@ -8063,6 +8177,9 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
         console.error(`bili: pi test failed: ${err instanceof Error ? err.message : String(err)}`);
         code = 1;
     } finally {
+        try {
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+        } catch {}
         await stopProxyGuarded(handle, deps.fetchHealthInfo ?? fetchHealthInfoDefault);
     }
     process.exit(code ?? 0);

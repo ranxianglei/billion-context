@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { rmrf } from "./tmp-rm.ts";
 import { acquireDistFixtureLock } from "./dist-fixture-lock.ts";
-import { runLaunch } from "../src/launcher.js";
+import { applyPosturePins, runLaunch } from "../src/launcher.js";
+import { parseArgs } from "../src/cli.ts";
 import type { SpawnChild, SpawnFn } from "../src/launcher.js";
 import { selfPackageRoot } from "../src/plugin-install.js";
 
@@ -211,5 +212,28 @@ test("runLaunch dsh-inline: refuses (exit 2) when the bili dsh plugin entry cann
         if (distExisted) fs.renameSync(distBackup, distAgent);
         releaseFixture();
         rmrf(home);
+    }
+});
+
+// #9855: `bili -s dsh` pins BILI_DSH_INLINE=0 through parseArgs overrides, and
+// applyPosturePins must merge that pin into process.env so the spawned proxy /
+// dsh child inherits it instead of an ambient BILI_DSH_INLINE=1 (which would
+// flip planNativeDsh to the inline/attach lane). Both directions: the pin sets
+// the env, and a launch with no pin leaves the ambient value untouched.
+test("applyPosturePins: -s dsh pins BILI_DSH_INLINE=0 over an ambient BILI_DSH_INLINE=1 (#9855)", () => {
+    const prev = process.env.BILI_DSH_INLINE;
+    try {
+        process.env.BILI_DSH_INLINE = "1";
+        const parsed = parseArgs(["-s", "dsh"]);
+        assert.equal(parsed.client, "dsh");
+        assert.equal(parsed.overrides.BILI_DSH_INLINE, "0");
+        applyPosturePins(parsed.overrides);
+        assert.equal(process.env.BILI_DSH_INLINE, "0", "the -s pin must override the ambient value");
+        process.env.BILI_DSH_INLINE = "1";
+        applyPosturePins(parseArgs(["dsh"]).overrides);
+        assert.equal(process.env.BILI_DSH_INLINE, "1", "no -s → no pin → ambient env untouched");
+    } finally {
+        if (prev === undefined) delete process.env.BILI_DSH_INLINE;
+        else process.env.BILI_DSH_INLINE = prev;
     }
 });

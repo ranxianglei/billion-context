@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCodexToml, parseKimiToml } from "../src/client-config.ts";
+import { parseCodexToml, parseKimiToml, codexTomlProblem } from "../src/client-config.ts";
+import { codexUpstreamUrl, discoverRoutes } from "../src/launcher.ts";
 
 const valid: ReadonlyArray<readonly [string, number]> = [
     ["128_000", 128000],
@@ -66,3 +67,66 @@ for (const literal of ["1.5", "2026-01-01", "01", "1 trailing", "900719925474099
         assert.deepEqual(kimi.models, [{ id: "valid", contextWindow: 65536 }]);
     });
 }
+
+test("parseCodexToml: trailing table-header comments keep providers separate (#9893)", () => {
+    const withComments = [
+        'model_provider = "a"',
+        "[model_providers.a] # first",
+        'base_url = "https://a.example.com/v1"',
+        "[model_providers.b]# second",
+        'base_url = "https://b.example.com/v1"',
+    ].join("\n");
+    const withoutComments = [
+        'model_provider = "a"',
+        "[model_providers.a]",
+        'base_url = "https://a.example.com/v1"',
+        "[model_providers.b]",
+        'base_url = "https://b.example.com/v1"',
+    ].join("\n");
+    const config = parseCodexToml(withComments);
+    assert.deepEqual(config, parseCodexToml(withoutComments));
+    assert.deepEqual(config.providers, {
+        a: { baseUrl: "https://a.example.com/v1" },
+        b: { baseUrl: "https://b.example.com/v1" },
+    });
+    assert.equal(config.modelProvider, "a");
+    assert.equal(codexUpstreamUrl(config), "https://a.example.com/v1");
+    assert.deepEqual(discoverRoutes("codex", { codex: config }).httpsDomains, ["a.example.com", "b.example.com"]);
+    assert.equal(codexTomlProblem(withComments), null);
+});
+
+test("parseKimiToml: trailing table-header comments keep providers and models intact (#9893)", () => {
+    const withComments = [
+        'default_model = "base"',
+        "[providers.a] # first",
+        'base_url = "https://ka.example.com/v1"',
+        "[providers.b]# second",
+        'base_url = "https://kb.example.com/v1"',
+        "[models.base] # wire model",
+        'model = "wire-id"',
+        "max_context_size = 65536 # ctx",
+    ].join("\n");
+    const withoutComments = [
+        'default_model = "base"',
+        "[providers.a]",
+        'base_url = "https://ka.example.com/v1"',
+        "[providers.b]",
+        'base_url = "https://kb.example.com/v1"',
+        "[models.base]",
+        'model = "wire-id"',
+        "max_context_size = 65536",
+    ].join("\n");
+    const config = parseKimiToml(withComments);
+    assert.deepEqual(config, parseKimiToml(withoutComments));
+    assert.deepEqual(config.providers, {
+        a: { baseUrl: "https://ka.example.com/v1" },
+        b: { baseUrl: "https://kb.example.com/v1" },
+    });
+    assert.deepEqual(config.models, [{ id: "wire-id", contextWindow: 65536 }]);
+});
+
+test("codexTomlProblem: trailing junk after a table header is still rejected (#9893)", () => {
+    assert.ok(codexTomlProblem("[model_providers.a] junk\nbase_url = \"http://a/\"\n")?.startsWith("line 1:"));
+    assert.ok(codexTomlProblem("[a] junk\n")?.startsWith("line 1:"));
+    assert.ok(codexTomlProblem("[[a]] junk\n")?.startsWith("line 1:"));
+});

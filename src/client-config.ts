@@ -717,11 +717,11 @@ export function parseCodexToml(text: string): CodexConfig {
     for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
-        const tableMatch = /^\[([^\]]+)\]$/.exec(line);
+        const tableMatch = /^\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(line);
         if (tableMatch) {
             table = tableMatch[1].trim();
             curProvider = table.startsWith("model_providers.")
-                ? table.slice("model_providers.".length).trim()
+                ? unquoteTomlValue(table.slice("model_providers.".length))
                 : null;
             if (curProvider && !result.providers[curProvider]) {
                 result.providers[curProvider] = {};
@@ -992,7 +992,7 @@ export function codexTomlProblem(text: string): string | null {
             depth += scan.delta;
             continue;
         }
-        if (/^\[[^\[\]]+\]$/.test(line) || /^\[\[[^\[\]]+\]\]$/.test(line)) continue;
+        if (/^\[[^\[\]]+\]\s*(?:#.*)?$/.test(line) || /^\[\[[^\[\]]+\]\]\s*(?:#.*)?$/.test(line)) continue;
         if (TOML_KEY_PART_RE.test(scan.key)) {
             depth = Math.max(0, scan.delta);
             continue;
@@ -1084,7 +1084,7 @@ export function parseKimiToml(text: string): KimiConfig {
     for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
-        const tableMatch = /^\[\[?(.+?)\]\]?$/.exec(line);
+        const tableMatch = /^\[\[?(.+?)\]\]?\s*(?:#.*)?$/.exec(line);
         if (tableMatch) {
             parts = tomlPathParts(tableMatch[1]);
             continue;
@@ -1320,9 +1320,11 @@ export function readZedConfig(env: NodeJS.ProcessEnv = process.env): ZedConfig {
     const home = os.homedir();
     const file = path.join(nonEmpty(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME! : path.join(home, ".config"), "zed", "settings.json");
     try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
+        const errors: ParseError[] = [];
+        const parsed = parseJsonc(fs.readFileSync(file, "utf8"), errors, { allowTrailingComma: true }) as {
             language_models?: Record<string, Record<string, { api_url?: unknown }> | undefined>;
         };
+        if (errors.length > 0) return {};
         const baseUrls: string[] = [];
         for (const family of ["openai_compatible", "anthropic_compatible"]) {
             const providers = parsed.language_models?.[family] ?? {};
@@ -1489,6 +1491,15 @@ export function readPiConfig(piHome: string): PiConfig {
     return { providers };
 }
 
+function ompYamlValue(raw: string): string | undefined {
+    const v = raw.trim();
+    if (!v) return undefined;
+    const unquoted = unquoteYaml(v);
+    if (unquoted !== v) return unquoted;
+    const m = /^(\S+)/.exec(v);
+    return m ? m[1] : undefined;
+}
+
 /**
  * Targeted YAML reader for omp's ~/.omp/agent/models.yml: each
  * `providers.<name>.baseUrl`. String values only; NOT a general YAML parser —
@@ -1515,8 +1526,8 @@ export function parseOmpYaml(text: string): OmpConfig {
         pending = undefined;
     };
     for (const rawLine of text.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
+        const trimmed = yamlLineContent(rawLine);
+        if (trimmed === null) continue;
         const indent = rawLine.length - rawLine.trimStart().length;
         if (providersIndent === -1) {
             if (/^providers:\s*(#.*)?$/.test(trimmed)) providersIndent = indent;
@@ -1536,10 +1547,11 @@ export function parseOmpYaml(text: string): OmpConfig {
                 currentProvider = null;
             }
         } else if (indent > providerIndent && currentProvider) {
-            const idMatch = /^-\s+id:\s*(\S+)/.exec(trimmed);
-            if (modelsIndent >= 0 && indent > modelsIndent && idMatch) {
+            const idMatch = /^-\s+id:\s*(.*)$/.exec(trimmed);
+            const idValue = idMatch ? ompYamlValue(idMatch[1]) : undefined;
+            if (modelsIndent >= 0 && indent > modelsIndent && idValue !== undefined) {
                 flushPending();
-                pending = { id: idMatch[1] };
+                pending = { id: idValue };
                 dashIndent = indent;
             } else if (modelsIndent >= 0 && dashIndent >= 0 && indent > dashIndent) {
                 const cw = /^contextWindow:\s*([0-9]+)/.exec(trimmed);
@@ -1551,8 +1563,9 @@ export function parseOmpYaml(text: string): OmpConfig {
                 dashIndent = -1;
                 flushPending();
             } else if (modelsIndent < 0 || indent <= modelsIndent) {
-                const m = /^baseUrl:\s*(\S+)/.exec(trimmed);
-                if (m) providers[currentProvider]!.baseUrl = m[1];
+                const m = /^baseUrl:\s*(.*)$/.exec(trimmed);
+                const url = m ? ompYamlValue(m[1]) : undefined;
+                if (url !== undefined) providers[currentProvider]!.baseUrl = url;
             }
         }
     }

@@ -135,6 +135,10 @@ test("codexTomlProblem: valid structures pass silently", () => {
         "t = {\n  a = 1,\n}\nmodel = \"y\"\n",
         // brackets inside values / strings / comments must not skew the depth
         "s = \"a]b[c\" # note ]\nmodel = \"y\"\n",
+        // #9893: TOML-legal trailing comments on table / array-of-tables headers
+        "[model_providers.a] # first\nbase_url = \"http://a/\"\n[model_providers.b]# second\nbase_url = \"http://b/\"\n",
+        "[[mcp_servers.s]] # array of tables\ncommand = \"c\"\n",
+        "[a.b]\t# tab before comment\nc = 2\n",
     ];
     for (const t of ok) assert.equal(codexTomlProblem(t), null, JSON.stringify(t));
 });
@@ -148,6 +152,9 @@ test("codexTomlProblem: structural breakage is reported with its line", () => {
     // #2260(E): unbalanced brackets are structurally broken (codex hard-fails)
     assert.match(String(codexTomlProblem("arr = [\n  \"a\"\n")), /never closed/);
     assert.ok(codexTomlProblem("model = \"x\"\n]\n")?.startsWith("line 2:"));
+    // #9893: trailing junk after a header is still a structural error
+    assert.ok(codexTomlProblem("[model_providers.a] junk\n")?.startsWith("line 1:"));
+    assert.ok(codexTomlProblem("[a] junk\n")?.startsWith("line 1:"));
 });
 
 function writeHome(files: Record<string, string>): string {
@@ -246,4 +253,22 @@ test("resolveCodexEffectiveView: no -p/-c → base view passes through unchanged
     assert.equal(view.profileMissing, undefined);
     // Same shape parseCodexToml produces for these scalars (derived modelWindows included).
     assert.deepEqual(view.config, { ...base, modelWindows: [{ id: "m", contextWindow: 100000, maxOutput: 4096 }] });
+});
+
+test("resolveCodexEffectiveView: profile with trailing header comments is not fatal (#9893)", () => {
+    const home = writeHome({
+        "config.toml": 'model_provider = "a"\n[model_providers.a] # base provider\nbase_url = "http://a.local/v1"\n',
+        "review.config.toml": '[model_providers.b] # second provider\nbase_url = "http://b.local/v1"\n',
+    });
+    try {
+        const base = { modelProvider: "a", providers: { a: { baseUrl: "http://a.local/v1" } } };
+        const view = resolveCodexEffectiveView(home, base, ["-p", "review", "exec"]);
+        assert.equal(view.fatal, undefined);
+        assert.deepEqual(view.config.providers, {
+            a: { baseUrl: "http://a.local/v1" },
+            b: { baseUrl: "http://b.local/v1" },
+        });
+    } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+    }
 });
