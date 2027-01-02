@@ -16,7 +16,7 @@ import type { CoreMessage } from "acp-kernel";
 import { createCore, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressTurnDelta } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { runCompressLoop, createOpenaiAdapter, createResponsesAdapter } from "../src/loop/index.ts";
@@ -138,11 +138,16 @@ function beginReply(ctx: LoopCtx, store: SessionStore, withPrior = true) {
     ctx.reply = createHandoffReply(session, () => true, ctx.protocol, ctx.egressPendingHandle);
 }
 
-async function replay(ctx: LoopCtx, store: SessionStore, assistant: Awaited<ReturnType<typeof openaiFold>>) {
-    const bodyText = JSON.stringify({ messages: [assistant, { role: "user", content: "resume" }] });
+async function replayView(ctx: LoopCtx, store: SessionStore, ...history: Record<string, unknown>[]) {
+    const bodyText = JSON.stringify({ messages: [...history, { role: "user", content: "resume" }] });
     const gate = { protocol: "openai" as const, pfOwned: false, responsesCompact: false };
     const probe = probeIncrResend({ gate, bodyText, gateOn: true });
     assert.ok(probe);
+    const assemble = (hit: typeof probe.hit) => assembleIncrementalView({
+        hit, st: store.egressOpLogStore()!, sessionId: ctx.session.id,
+        log: () => {}, lastAnchorRid: readLastAnchorRid(ctx.session.id),
+    });
+    const view = assemble(probe.hit);
     const raw = Buffer.from(bodyText);
     const req = Readable.from([raw.subarray(0, 35), raw.subarray(35)]) as IncomingMessage;
     req.headers = { "content-length": String(raw.length) };
@@ -152,13 +157,15 @@ async function replay(ctx: LoopCtx, store: SessionStore, assistant: Awaited<Retu
         assert.ok(streamedProbe);
         assert.equal(streamedProbe.hit.anchorRid, probe.hit.anchorRid);
         assert.equal(streamedProbe.hit.replyAnchorRid, probe.hit.replyAnchorRid);
+        assert.deepEqual(assemble(streamedProbe.hit), view);
     } finally {
         streamed.dispose();
     }
-    const view = assembleIncrementalView({
-        hit: probe.hit, st: store.egressOpLogStore()!, sessionId: ctx.session.id,
-        log: () => {}, lastAnchorRid: readLastAnchorRid(ctx.session.id),
-    });
+    return view;
+}
+
+async function replay(ctx: LoopCtx, store: SessionStore, ...history: Record<string, unknown>[]) {
+    const view = await replayView(ctx, store, ...history);
     assert.equal(view.reconcile, false);
     assert.equal(view.tailCount, 1);
     assert.equal(view.core.at(-1)?.text, "resume");
@@ -211,6 +218,114 @@ test("#9963: a first fold interrupted before any reply is replayable", () => wit
     assert.equal(readLastAnchorRid(ctx.session.id), undefined);
     assert.ok(assistant.content.includes(renderAnchorTag(carrierRid(store, ctx.session.id))));
     await replay(ctx, store, assistant);
+}));
+
+for (const phase of ["before", "continued"] as const) {
+    test("#9963: a content-only client keeps the booked reply, phase=" + phase, () => withFold("openai", async (ctx, store) => {
+        beginReply(ctx, store);
+        const { role, content } = await withFetchTransport(async () => completedTurn(phase === "before" ? "" : phase),
+            () => openaiFold(ctx, [range], phase === "before" ? phase : ""));
+        assert.ok(content.includes(renderAnchorTag(carrierRid(store, ctx.session.id))));
+        assert.ok(content.includes('dir="res"'));
+        const seed = await replay(ctx, store, { role, content });
+        assert.equal(seed.filter((row) => row.text?.includes(phase)).length, 1);
+    }));
+}
+
+test("#1086: a content-only replay advances past the booked text turns after a fold", () => withFold("openai", async (ctx, store) => {
+    beginReply(ctx, store);
+    const { role, content } = await withFetchTransport(async () => completedTurn(), () => openaiFold(ctx));
+    const receipt = { role, content };
+    const sessionId = ctx.session.id;
+    const user = { role: "user", content: "second question" };
+    ctx.session.stats.requests++;
+    recordEgressTurn(planEgressTurn({
+        store: store.egressOpLogStore()!, sessionId, prev: undefined, systemText: "sys", nowMs: 5_002_000,
+        conversation: [{ id: "", role: "user", contentType: "text", text: user.content }],
+        incrementalResend: true, reanchor: false,
+        deferTo: (batch) => { ctx.egressPendingHandle = registerEgressPending(sessionId, batch, "turn:second"); },
+    }));
+    const reply = createHandoffReply(ctx.session, () => true, ctx.protocol, ctx.egressPendingHandle);
+    reply.append("0", "text", "second answer");
+    const tag = reply.mintEarly();
+    assert.ok(tag);
+    assert.ok(reply.save());
+    const second = { role, content: tag + "second answer" };
+    const seed = await replay(ctx, store, receipt, user, second);
+    for (const text of ["continued", user.content, "second answer"]) {
+        assert.equal(seed.filter((row) => row.text?.includes(text)).length, 1);
+    }
+    for (const result of ["[Compression no-op: already folded]", "[Compression FAILED: invalid range]"]) {
+        const marker = buildVisibilityMarker("compress", result);
+        const marked = await replay(ctx, store, receipt, user, { role, content: marker + second.content });
+        assert.deepEqual(marked, seed);
+    }
+    const ending = renderAnchorTag(carrierRid(store, sessionId)) + "\n";
+    const receiptOnly = content.slice(0, content.indexOf(ending) + ending.length);
+    const swapped = await replayView(ctx, store, { role, content: receiptOnly + second.content });
+    assert.equal(swapped.reconcile, true);
+    assert.equal(swapped.seed.some((row) => row.text?.includes(user.content)), false);
+    assert.ok(swapped.core.some((row) => row.text?.includes("second answer")));
+    for (const [middle, last] of [
+        [{ ...user, content: "edited question" }, second],
+        [user, { ...second, role: "user" }],
+        [user, { ...second, role: "tool", tool_call_id: "call_other" }],
+        [user, { ...second, content: "quoted " + second.content }],
+        [user, { ...second, content: second.content + " edited" }],
+        [user, { ...second, content: tag + second.content }],
+        [user, { ...second, content: "", reasoning_content: second.content }],
+        [user, { ...second, content: "\n📦 [ACP] unrelated\n" + second.content }],
+        [user, { ...second, content: "\n❌ [ACP] Compression FAILED-anything\n" + second.content }],
+    ]) {
+        const view = await replayView(ctx, store, receipt, middle, last);
+        assert.equal(view.reconcile, true);
+        assert.equal(view.tailCount, 3);
+        assert.equal(view.seed.filter((row) => row.text?.includes("continued")).length, 1);
+    }
+}));
+
+test("#9963: an edit on the receipt message stays in the unbooked tail", () => withFold("openai", async (ctx, store) => {
+    beginReply(ctx, store);
+    const { role, content } = await withFetchTransport(async () => completedTurn(), () => openaiFold(ctx));
+    const view = await replayView(ctx, store, { role, content: content + " edited" });
+    assert.equal(view.reconcile, true);
+    assert.equal(view.tailCount, 2);
+    assert.equal(view.seed.some((row) => row.text?.includes("continued")), false);
+    assert.ok(view.seed.some((row) => row.text?.includes("fold now")));
+    assert.ok(view.core.some((row) => row.text?.includes("continued edited")));
+    const tool_calls = [{ id: "call_public", type: "function", function: { name: "public_tool", arguments: "{}" } }];
+    const withCall = await replayView(ctx, store, { role, content, tool_calls });
+    assert.ok(withCall.core.some((row) => row.toolCallId === "call_public"));
+    const ledger = store.egressOpLogStore()!;
+    const sessionId = ctx.session.id;
+    const carrier = carrierRid(store, sessionId);
+    recordEgressTurnDelta(planEgressTurn({
+        store: ledger, sessionId, prev: undefined, systemText: "sys", nowMs: 5_002_000,
+        conversation: view.core.slice(view.seedCount), incrementalResend: true,
+        reconcileAnchorRid: view.reconcileAnchorRid, reanchor: false,
+    }));
+    const saved = ledger.egressStateView(sessionId);
+    assert.equal(carrierRid(store, sessionId), carrier);
+    assert.equal(saved.filter((row) => row.bytes.includes("continued")).length, 1);
+    assert.equal(saved.filter((row) => row.bytes.includes("continued edited")).length, 1);
+    assert.equal(saved.filter((row) => row.bytes.includes("fold now")).length, 1);
+}));
+
+test("#9963: a rejected endpoint named FAILED cannot turn a booked fold into a failure receipt", () => withFold("openai", async (ctx, store) => {
+    beginReply(ctx, store);
+    const bodies: string[] = [];
+    const invalid = { ...range, startRef: "FAILED", endRef: "m00009" };
+    const { role, content } = await withFetchTransport(async (_url, options) => {
+        bodies.push(String(options.body));
+        return completedTurn();
+    }, () => openaiFold(ctx, [range, invalid]));
+    const carrier = carrierRid(store, ctx.session.id);
+    assert.match(content, /📦 \[ACP\] Compressed/);
+    assert.deepEqual(scanAnchorTags(content).map((tag) => tag.rid), [carrier]);
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(scanAnchorTags(bodies[0]), []);
+    const seed = await replay(ctx, store, { role, content });
+    assert.equal(seed.filter((row) => row.text?.includes("continued")).length, 1);
 }));
 
 test("#9963: a repeated reasoning anchor before the receipt still fails closed", () => {

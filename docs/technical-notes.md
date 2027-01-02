@@ -290,6 +290,8 @@ A streaming fold can be the last event before disconnection. The receipt carries
 
 An OpenAI assistant can contain both a fold receipt in `content` and a final reply anchor in `reasoning_content`. JSON field order can put the receipt last. The server uses the same message's unique reasoning anchor when it matches the persisted reply and that reply is live after the summary. A reply ID reserved before the fold can be numerically smaller than the summary ID. An older anchor on a separate message still follows normal reconciliation.
 
+Some clients save only `delta.content`. Their last visible anchor can point to the same summary for many turns. For a stamped text reply on that receipt, replay uses the summary's write sequence to locate the first reply. It compares the intervening user text and tagged assistant text in order, up to the last issued reply. Each exact reply match advances both the ledger prefix and the wire offset. An edit or a tool call stays in the incoming tail. A failed compression or a no-op can add a notice before the answer without creating a new summary row.
+
 Internal model continuations drop the stamp added by the booking and retain any partial-fold warning. Plugin and one-shot tool results keep the client receipt. A tag quoted in a summary fingerprint cannot establish that a fold booked a row.
 
 ## The `/bili/` channel is directly addressable — the fallback when a host hook misses (#5907)

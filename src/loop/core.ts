@@ -86,11 +86,15 @@ export function failedCallSignature(name: string, argsJson: string): string {
     return `${name}:${norm}`;
 }
 
-export function buildVisibilityMarker(toolName: string, source: string | ProxyToolResult): string {
+export function buildVisibilityMarker(toolName: string, source: string | ProxyToolResult, target: "client" | "model" | "warning" = "client"): string {
+    const warning = typeof source === "string" ? undefined : source.externalSummaryWarning;
+    if (target === "warning") return warning ?? "";
     const result = typeof source === "string" ? source : source.text;
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
     const compress = toolName === COMPRESS_TOOL_NAME;
-    const failed = (compress ? lines.slice(0, 1) : lines).some((l) =>
+    const compressed = compress && lines[0]?.startsWith("[Compressed ");
+    const statusLines = compress ? lines.slice(0, 1) : lines;
+    const failed = !compressed && statusLines.some((l) =>
         l.includes("FAILED")
         || l.includes("not found")
         || l.includes("is required")
@@ -125,19 +129,13 @@ export function buildVisibilityMarker(toolName: string, source: string | ProxyTo
     // visible anchor a fold + restart wedges the session at a retired anchor
     // (permanent 500, #9963). Other tools' hidden wire tags stay out.
     let anchorLine: string | undefined;
-    if (compress && inner.startsWith("Compressed ")) {
+    if (target === "client" && compress && inner.startsWith("Compressed ")) {
         anchorLine = typeof source === "string"
             ? lines.findLast((line) => /^<bili-anchor rid="\d{1,15}"><\/bili-anchor>$/.test(line))
             : source.receiptAnchor;
     }
-    const warning = typeof source === "string" ? undefined : source.externalSummaryWarning;
     const marker = `\n${icon} [ACP] ${inner}${warning ? " " + warning : ""}\n`;
     return anchorLine ? marker + anchorLine + "\n" : marker;
-}
-
-export function modelVisibilityMarker(toolName: string, result: ProxyToolResult, visible?: boolean): string | undefined {
-    if (visible === false) return result.externalSummaryWarning;
-    return buildVisibilityMarker(toolName, { text: result.text, externalSummaryWarning: result.externalSummaryWarning });
 }
 
 // #3302 (Ask 6): accumulate endpoint values from failed compress receipts and
@@ -225,7 +223,9 @@ function proxyToolResultFailed(result: string): boolean {
     // A successful compression receipt embeds the model-authored summary in later fingerprint
     // lines. That summary may legitimately quote an earlier FAILED tool result; only the status
     // line is authoritative for whether this tool call itself failed.
-    return (result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
+    const status = result.trimStart().split("\n", 1)[0] ?? "";
+    // A partial success can also quote a rejected endpoint on that line.
+    return !status.startsWith("[Compressed ") && status.includes("FAILED");
 }
 
 // #1453 client-facing labels for transport failures that end the turn in-band.
@@ -1550,12 +1550,12 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
-                    proxyResults.push({
-                        name: call.name, callId: call.callId, result: modelToolText(result),
-                        marker: functionCallIds.has(call.callId) ? undefined : modelVisibilityMarker(call.name, result, ctx.visibilityMarkers),
-                        arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY,
-                        signature: call.signature, ...(result.image ? { image: result.image } : {}),
-                    });
+                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    const continuation = proxyResults[proxyResults.length - 1];
+                    if (result.receiptAnchor) continuation.result = modelToolText(result);
+                    if (!functionCallIds.has(call.callId)) {
+                        continuation.marker = buildVisibilityMarker(call.name, result, ctx.visibilityMarkers === false ? "warning" : "model");
+                    }
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
@@ -1735,7 +1735,7 @@ export async function* runCompressLoop(
                             coreMessages.push(carrierMsg);
                             if (threadContinue) threadDelta.push(carrierMsg);
                         }
-                    } else if (pr.marker !== undefined) {
+                    } else if (pr.marker) {
                         coreMessages.push({
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",

@@ -6,7 +6,7 @@ import {
 import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
-import { executeProxyToolAsync, buildVisibilityMarker, modelVisibilityMarker } from "./loop/core.js";
+import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
 import { type ResponseInputItem } from "acp-kernel/wire";
@@ -117,17 +117,20 @@ async function surfaceProxyJson(
             rawArgs = call.arguments;
             loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
         }
-        let result: ProxyToolResult;
+        let receipt: ProxyToolResult | undefined;
+        let result: string;
         try {
-            result = mutating
+            const toolResult = mutating
                 ? await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal))
                 : await executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
-            ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.text.slice(0, 120).replace(/\n/g, " ")}]`);
+            result = toolResult.text;
+            ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.slice(0, 120).replace(/\n/g, " ")}]`);
+            receipt = toolResult;
         } catch (e) {
-            result = { text: `\u274c [ACP] ${call.name} FAILED: ${String(e)}` };
+            result = `\u274c [ACP] ${call.name} FAILED: ${String(e)}`;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} FAILED: ${String(e)}]`);
         }
-        if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result));
+        if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, receipt ?? { text: result }));
     }
     if (markers.length === 0) return current;
     const out = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
@@ -189,10 +192,10 @@ export async function compressLoopResponsesJson(
                 loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed: ${String(error)} (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
                 rawArgs = call.arguments;
             }
-            const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
+                const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
-            const marker = modelVisibilityMarker(call.name, toolResult, ctx.visibilityMarkers);
-            if (marker !== undefined) inputItems.push({ type: "message", role: "user", content: marker });
+            const marker = buildVisibilityMarker(call.name, toolResult, ctx.visibilityMarkers === false ? "warning" : "model");
+            if (marker) inputItems.push({ type: "message", role: "user", content: marker });
         }
         // #4166: no blanket re-voicing on this path. Everything bili pushes
         // above is born user; the resent client items keep their own voices —
