@@ -62,14 +62,15 @@ test("idle save folds the resident raw tail to the persisted bounded view", asyn
         const s = makeSession("fold-1");
         snapshotMessages(s, rawTail(300));
         assert.equal(s.lastMessagesFolded, false, "snapshotMessages arms the raw copy unfolded");
-        const rawBytes = residentBreakdown(s).lastMessages;
+        const { lastMessages: rawBytes, total: before } = residentBreakdown(s);
         assert.ok(rawBytes > 30_000, `raw tail should be tens of KB, got ${rawBytes}`);
 
         await store.writeNow(s);
 
         assert.equal(s.lastMessagesFolded, true, "idle save folds the resident tail");
         assert.ok(s.lastMessages && s.lastMessages.length < 300, `bounded view keeps only the tail-budget messages, got ${s.lastMessages?.length}`);
-        const foldedBytes = residentBreakdown(s).lastMessages;
+        const { lastMessages: foldedBytes, total: after } = residentBreakdown(s);
+        assert.ok(after < before, "the pool total must fall when the resident tail folds");
         assert.ok(foldedBytes < rawBytes / 2, `resident tail must shrink (raw ${rawBytes} -> folded ${foldedBytes})`);
 
         // The envelope carries the SAME bounded view — disk and RAM agree.
@@ -78,7 +79,7 @@ test("idle save folds the resident raw tail to the persisted bounded view", asyn
         assert.deepEqual(persisted, s.lastMessages, "envelope tail equals the folded resident view");
         assert.equal((payload as { messagesFolded?: boolean }).messagesFolded, true);
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -102,7 +103,7 @@ test("mid-turn save keeps the raw tail; the next request re-arms it regardless",
         assert.equal(s.lastMessages!.length, 3);
         assert.equal(s.lastMessagesFolded, false, "snapshotMessages re-arms the raw copy");
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -127,10 +128,10 @@ test("idle re-saves are envelope-stable and restart restores the folded shape", 
             assert.equal(loaded.lastMessagesFolded, true, "restart restores the folded shape (pre-existing contract)");
             assert.deepEqual(loaded.lastMessages, s.lastMessages, "resident view after fold == what a restart restores");
         } finally {
-            again.cancelAll();
+            again.closeQuietly();
         }
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });

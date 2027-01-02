@@ -91,7 +91,7 @@ test("idle save folds block contents to a lazy shell; next touch re-materializes
         await store.writeNow(s);
         assert.equal(Object.keys(readRecord(dir).blockContents as object).length, 40);
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -113,7 +113,7 @@ test("writes on a dropped map merge instead of erasing", async () => {
         await store.writeNow(s);
         assert.equal(Object.keys(readRecord(dir).blockContents as object).length, 4, "nothing lost on the merge path");
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -145,7 +145,7 @@ test("mid-turn save keeps the resident set; unrecoverable drop refuses to go emp
         lazy.drop();
         assert.throws(() => lazy.get("b1"), /could not be re-materialized/, "missing disk record must fail loudly");
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
