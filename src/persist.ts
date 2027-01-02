@@ -340,14 +340,24 @@ function durableWriteFile(file: string, data: Buffer | string, mode?: number): v
  *  which files are addressable. Renamed files fail this check and stay
  *  invisible, exactly as they do for boot/reload. */
 export function fileNameMatchesId(base: string, id: string, protocol?: string, upstreamOrigin?: string): boolean {
-    const relBase = path.basename(relPathFor(id, protocol, upstreamOrigin));
-    const flatBase = flatFileNameFor(id);
+    return matchesSessionFile(base, path.basename(relPathFor(id, protocol, upstreamOrigin)), flatFileNameFor(id));
+}
+
+function matchesSessionFile(base: string, relBase: string, flatBase: string): boolean {
     if (base === relBase || base === flatBase) return true;
     if (base.endsWith(".fb.json")) {
         const canonicalBase = `${base.slice(0, -".fb.json".length)}.json`;
         return canonicalBase === relBase || canonicalBase === flatBase;
     }
     return false;
+}
+
+// #3399: a basename or kernel discovery hit can cross protocol directories.
+// Apply the pool's rule to every same-id fallback, including flat v1 files.
+function envelopeForProtocol(envelope: PersistedEnvelope<PersistedSession> | null, protocol?: string): PersistedEnvelope<PersistedSession> | null {
+    if (!envelope || !protocol) return envelope;
+    const saved = envelope.payload.meta?.protocol ?? envelope.payload.protocol;
+    return saved && saved !== protocol ? null : envelope;
 }
 
 /** #5779: forensic retention cap for `.corrupt-<ts>` quarantine copies per base
@@ -977,7 +987,11 @@ export class SessionStore {
             if (this.networkFullExpected) await this.ready();
             let warmBytes = 0;
             for (const item of warm) warmBytes += item.bytes;
-            for (const id of await this.unionIds()) {
+            // Avoid enumerating every index row just to break on the first
+            // one. Network readiness above is required even with zero slots.
+            const canWarm = out.size < limits.maxSessions && warmBytes < limits.maxBytes;
+            const warmIds = canWarm ? await this.unionIds() : [];
+            for (const id of warmIds) {
                 if (out.size >= limits.maxSessions) break;
                 if (warmBytes >= limits.maxBytes) break;
                 if (out.has(id)) continue;
@@ -1029,17 +1043,15 @@ export class SessionStore {
     private seedIndexedAliases(canonical: Set<string>): void {
         const shadow = this.shadow;
         if (!shadow) return;
-        let rows;
         try {
-            rows = shadow.sessionSummaries();
+            shadow.forEachSessionAlias((r) => {
+                const file = this.resolveIndexedFile(r.sessionId, r.protocol, r.origin);
+                if (!file) return;
+                this.upsertLegacyAlias(r.label, { file, id: r.sessionId, savedAt: r.updatedAt }, canonical);
+            });
         } catch {
+            this.legacyAliases.clear(); // discard a partial scan if a later page failed
             return; // sidecar degraded mid-boot: background scan still covers it
-        }
-        for (const r of rows) {
-            if (!r.label || r.label === r.sessionId || r.sessionId.startsWith("pfa-")) continue;
-            const file = this.resolveIndexedFile(r.sessionId, r.protocol, r.origin);
-            if (!file) continue;
-            this.upsertLegacyAlias(r.label, { file, id: r.sessionId, savedAt: r.updatedAt }, canonical);
         }
     }
 
@@ -1475,14 +1487,16 @@ export class SessionStore {
             const pooled = this.loadNamespacedPool(id, { protocol: meta.protocol, upstreamOrigin: meta.upstreamOrigin });
             if (pooled) return pooled;
         }
+        const routed = relPathFor(id, meta?.protocol, meta?.upstreamOrigin);
+        const flat = flatFileNameFor(id);
         const livePaths = new Set([
-            path.join(this.sessionsDir, relPathFor(id, meta?.protocol, meta?.upstreamOrigin)),
+            path.join(this.sessionsDir, routed),
             path.join(this.sessionsDir, relPathFor(id)),
-            path.join(this.sessionsDir, flatFileNameFor(id)),
+            path.join(this.sessionsDir, flat),
         ]);
         for (const file of livePaths) {
             if (!existsSync(file)) continue;
-            const envelope = this.readEnvelopeFile(file, id);
+            const envelope = envelopeForProtocol(this.readEnvelopeFile(file, id), meta?.protocol);
             if (envelope) {
                 this.sourceFiles.set(id, file);
                 return envelope;
@@ -1507,28 +1521,44 @@ export class SessionStore {
         // A bounded boot does not seed the kernel's discovered-path map.
         // Probe indexed paths lazily, live before cold, and reject corrupt
         // matching files instead of silently resuming with empty fold state.
-        const expected = path.basename(relPathFor(id, meta?.protocol, meta?.upstreamOrigin));
-        const candidates = this.diskFiles.filter(file => fileNameMatchesId(path.basename(file), id, meta?.protocol, meta?.upstreamOrigin)
-            || (!meta?.protocol && path.basename(file).endsWith(`_${expected}`)));
-        for (const file of candidates) {
+        const expected = path.basename(routed);
+        const suffix = `_${expected}`;
+        for (const file of this.diskFiles) {
+            const base = path.basename(file);
+            if (!matchesSessionFile(base, expected, flat) && (meta?.protocol || !base.endsWith(suffix))) continue;
             if (!existsSync(file)) continue;
-            const envelope = this.readEnvelopeFile(file, id);
+            const envelope = envelopeForProtocol(this.readEnvelopeFile(file, id), meta?.protocol);
             if (envelope) {
                 this.sourceFiles.set(id, file);
                 return envelope;
             }
         }
         const alias = this.legacyAliases.get(id);
-        if (alias) {
+        if (alias && this.canAdoptLegacyAlias(id)) {
             const envelope = this.readEnvelopeFile(alias.file, alias.id);
-            if (envelope && (!meta?.protocol || envelope.payload.meta?.protocol === meta.protocol)) {
+            // An indexed label can outlive a file rewrite under the same id.
+            // Confirm it before re-keying, using flat metadata for v1 files.
+            const saved = envelope?.payload.meta ?? envelope?.payload;
+            if (envelope && saved?.label === id && (!meta?.protocol || saved.protocol === meta.protocol)) {
                 this.sourceFiles.set(id, alias.file);
                 return { ...envelope, id, payload: { ...envelope.payload, id } };
             }
         }
         // Writes and the legacy bulk boot also maintain the kernel's compact
         // discovered-path index. Preserve those lookups without bulk loading.
-        return this.store.loadSync(id, relPathFor(id, meta?.protocol, meta?.upstreamOrigin));
+        return envelopeForProtocol(this.store.loadSync(id, routed), meta?.protocol);
+    }
+
+    // Egress-only databases can own an id without a JSON file. A different
+    // session's label cannot claim it, even if that file has more requests.
+    // Check only on an alias hit, after all same-id route probes (#3399).
+    private canAdoptLegacyAlias(id: string): boolean {
+        if (!this.shadow?.readsUnified || this.shadow.hasLegacyTables()) return true;
+        try {
+            return this.shadow.sessionIdentity(id) === null;
+        } catch {
+            return false; // A failed lookup cannot establish that the id is free.
+        }
     }
 
     /** #3399: cross-route ledger recovery. The conversation id is the identity;
@@ -1564,10 +1594,8 @@ export class SessionStore {
         const valid = new Map<string, { file: string; env: PersistedEnvelope<PersistedSession> }>();
         for (const file of candidates) {
             if (!existsSync(file)) continue;
-            const env = this.readEnvelopeFile(file, id);
+            const env = envelopeForProtocol(this.readEnvelopeFile(file, id), proto);
             if (!env) continue;
-            const savedProtocol = env.payload.meta?.protocol ?? env.payload.protocol;
-            if (savedProtocol && savedProtocol !== proto) continue;
             const prior = valid.get(logicalFor(file));
             if (!prior || (env.savedAt ?? 0) > (prior.env.savedAt ?? 0)) valid.set(logicalFor(file), { file, env });
         }

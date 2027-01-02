@@ -11,12 +11,14 @@
 // cap never binds.
 
 import assert from "node:assert/strict";
+import { Hash } from "node:crypto";
 import { test } from "node:test";
-import { mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore, _setStoreForTest, relPathFor } from "../src/persist.ts";
 import { createSession, _resetSessionsForTest } from "../src/session.ts";
+import type { UnifiedShadow } from "../src/storage/shadow.ts";
 
 type DecodeProbe = {
     readRawFileWithBytes(file: string): Promise<{ value: unknown; bytes: number } | null>;
@@ -64,6 +66,45 @@ function countDecodes(store: SessionStore): { count(): number; restore(): void }
         restore: () => { probe.readRawFileWithBytes = real; },
     };
 }
+
+test("cold lookup hashes the target independently of unrelated files and finds the flat fallback", async (t) => {
+    await fixture(async (dir, store) => {
+        const id = "cold-fallback";
+        const spill = path.join(dir, path.basename(relPathFor(id), ".json") + ".fb.json");
+        writeFileSync(spill, JSON.stringify({ id, state: { blocks: [] }, stats: { requests: 42 } }));
+        const probe = store as unknown as { diskFiles: string[]; diskFilesSeeded: boolean };
+        probe.diskFilesSeeded = true;
+        probe.diskFiles = [spill];
+        const hashes = t.mock.method(Hash.prototype, "update");
+        const lookup = () => {
+            hashes.mock.resetCalls();
+            assert.equal(store.loadSync(id, { protocol: "responses" })?.stats.requests, 42);
+            return hashes.mock.calls.filter(({ arguments: [value] }) => value === id).length;
+        };
+        const small = lookup();
+        assert.ok(small > 0);
+        probe.diskFiles.unshift(...Array.from({ length: 128 }, (_, i) => path.join(dir, i + ".json")));
+        assert.equal(lookup(), small);
+    });
+});
+
+test("bounded boot skips full summaries and idle ID enumeration when either warm budget is spent", async (t) => {
+    await withUnified(() => fixture(async (_dir, store) => {
+        const shadow = (store as unknown as { shadow: UnifiedShadow }).shadow;
+        const summaries = t.mock.method(shadow, "sessionSummaries");
+        const ids = t.mock.method(shadow, "listSessionIds");
+        await store.writeNow(createSession("warm-file"));
+        for (const [maxSessions, maxBytes] of [[0, 65536], [1, 0], [1, 65536]]) {
+            const loaded = await store.boot({ maxSessions, maxBytes });
+            await store.backgroundScanComplete();
+            assert.equal(loaded.size, maxSessions && maxBytes ? 1 : 0);
+        }
+        assert.deepEqual([summaries.mock.callCount(), ids.mock.callCount()], [0, 0]);
+        await store.boot({ maxSessions: 2, maxBytes: 65536 });
+        await store.backgroundScanComplete();
+        assert.equal(ids.mock.callCount(), 1, "a spare warm slot still permits pure-index sessions");
+    }));
+});
 
 test("#5219: default-config bounded boot (maxSessions=0) performs zero pre-listen decodes", async () => {
     await withUnified(() => fixture(async (_dir, store) => {

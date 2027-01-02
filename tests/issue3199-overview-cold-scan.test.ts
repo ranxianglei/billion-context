@@ -318,6 +318,87 @@ withShadowMode("#3199 T2: unified boot parses only the warm window; aliases SQL-
     store.closeQuietly();
 });
 
+withSessionsDir("#3199: SQL-seeded aliases must still match the file at resume", async (dir) => {
+    const store = new SessionStore({ dir, enabled: true });
+    try {
+        const index = store.egressOpLogStore();
+        assert.ok(index);
+        const route = { protocol: "openai" } as const;
+        for (const [id, label, current] of [
+            ["renamed", "old-label", "new-label"],
+            ["cleared", "removed-label", undefined],
+            ["legacy", "flat-label", "flat-label"],
+        ] as const) {
+            store.ingestRowsNow(makeSession(id, { ...route, label }));
+            assert.equal(index.getSessionRow(id)?.label, label);
+            // A file-only rewrite keeps the id and route, but can invalidate the indexed label.
+            const meta = { ...route, label: current };
+            writeFileSync(path.join(dir, flatFileNameFor(id)), JSON.stringify({
+                id, savedAt: Date.now(), state: stateWith([]),
+                ...(id === "legacy" ? { version: 1, ...meta, requests: 7 } : { version: 2, meta, stats: { requests: 9 } }),
+            }));
+        }
+        const warm = await store.boot({ maxSessions: 0, maxBytes: 0 });
+        assert.equal(warm.size, 0);
+        const probe = () => [store.loadSync("old-label", route)?.id, store.loadSync("removed-label")?.id];
+        const before = probe();
+        await store.backgroundScanComplete();
+        assert.deepEqual([before, probe()], [[undefined, undefined], [undefined, undefined]]);
+        assert.equal(index.getSessionRow("old-label"), null);
+        assert.equal(index.getSessionRow("removed-label"), null);
+        assert.equal(store.loadSync("new-label", route)?.stats.requests, 9);
+        assert.equal(store.loadSync("flat-label", route)?.stats.requests, 7);
+    } finally {
+        await store.backgroundScanComplete();
+        store.closeQuietly();
+    }
+});
+
+withSessionsDir("#3199: a legacy label cannot replace an index-only egress id at zero warm capacity", async (dir) => {
+    const previousPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    const previousDDL = process.env.BILI_TEST_FORCE_FULL_DDL;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    delete process.env.BILI_TEST_FORCE_FULL_DDL;
+    let store: SessionStore | undefined;
+    try {
+        store = new SessionStore({ dir, enabled: true });
+        const index = store.egressOpLogStore();
+        assert.ok(index);
+        assert.equal(index.hasLegacyTables(), false);
+        const route = { protocol: "openai", upstreamOrigin: "https://a.example" } as const;
+        const live = "s3199-live";
+        index.ensureEgressIdentity({
+            sessionId: live, parentSessionId: null, protocol: route.protocol, label: "display",
+            title: null, hostTitle: null, namespace: "proxy", origin: route.upstreamOrigin,
+            createdAt: 1, updatedAt: 1, metaJson: JSON.stringify({ ...route, label: "display" }),
+            metadataJson: JSON.stringify({ egressAuthority: true }),
+        });
+        const canonical = index.getSessionRow(live);
+        assert.ok(canonical);
+        for (const label of [live, "s3199-unclaimed"]) {
+            const id = `legacy-${label}`;
+            const meta = { ...route, label };
+            store.ingestRowsNow(makeSession(id, meta, { requests: 99 }));
+            assert.equal(index.getSessionRow(id)?.label, label);
+            writeFileSync(path.join(dir, flatFileNameFor(id)), JSON.stringify({
+                version: 2, savedAt: 2, id, meta, stats: { ...zeroStats(), requests: 99 }, state: stateWith([]),
+            }));
+        }
+        const warm = await store.boot({ maxSessions: 0, maxBytes: 0 });
+        assert.equal(warm.size, 0);
+        assert.equal(store.loadSync(live, route)?.meta.label, "display");
+        assert.equal(store.loadSync("s3199-unclaimed", route)?.stats.requests, 99, "free labels still re-key immediately");
+        await store.backgroundScanComplete();
+        assert.equal(store.loadSync(live, route)?.meta.label, "display");
+        assert.deepEqual(index.getSessionRow(live), canonical, "the legacy file never imported over the egress row");
+    } finally {
+        await store?.backgroundScanComplete();
+        store?.closeQuietly();
+        if (previousPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = previousPlane;
+        if (previousDDL === undefined) delete process.env.BILI_TEST_FORCE_FULL_DDL; else process.env.BILI_TEST_FORCE_FULL_DDL = previousDDL;
+    }
+});
+
 withSessionsDir("#3199 T3: legacy boot keeps the synchronous full parse (control)", async (dir) => {
     const seeder = new SessionStore({ dir, debounceMs: 0, enabled: true });
     for (let i = 0; i < 4; i++) {

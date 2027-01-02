@@ -9,11 +9,12 @@
 // back by a stale one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { flatFileNameFor } from "acp-kernel/persist";
 import { SessionStore, _setStoreForTest, relPathFor } from "../src/persist.ts";
-import { createSession, _resetSessionsForTest } from "../src/session.ts";
+import { createSession, getSessionAsync, _resetSessionsForTest } from "../src/session.ts";
 import type { WireProtocol } from "../src/util.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -252,6 +253,55 @@ test("#3399 cross-protocol isolation: the same id under another protocol dir is 
     }
 });
 
+
+for (const source of ["live", "cold", "discovered"]) {
+    test(`#3399: a ${source} envelope must not cross protocols on fallback`, async () => {
+        const root = mkdtempSync(path.join(tmpdir(), "bili-3399-fallback-"));
+        const dir = path.join(root, "sessions");
+        let store: SessionStore | null = null;
+        try {
+            await seedOnce(source === "cold" ? `${dir}-cold` : dir, {
+                origin: ORIGIN_A, protocol: "anthropic", requests: 3697, blockText: "anthropic originals",
+            });
+            store = bootStore(dir);
+            // Bulk boot populates the kernel's discovered-path map. A different
+            // host then misses the basename probes and exercises that last fallback.
+            await store.boot(source === "discovered" ? undefined : BOOT_LIMITS);
+            const upstreamOrigin = source === "discovered" ? ORIGIN_B : ORIGIN_A;
+            const route = { protocol: PROTO, upstreamOrigin };
+            assert.equal(store.loadSync(ID, route), null);
+            const bound = await getSessionAsync(ID, route);
+            assert.equal(bound.meta.protocol, PROTO);
+            assert.equal(bound.stats.requests, 0);
+
+            const unqualified = store.loadSync(ID);
+            assert.ok(unqualified);
+            assert.equal(blockTextOf(unqualified), "anthropic originals");
+            assert.equal(store.loadSync(ID, { protocol: "anthropic", upstreamOrigin: ORIGIN_A })?.stats.requests, 3697);
+        } finally {
+            await store?.backgroundScanComplete();
+            teardown(store, root);
+        }
+    });
+}
+
+test("#3399: flat v1 files without a protocol still load, explicit conflicts do not", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bili-3399-flat-"));
+    const dir = path.join(root, "sessions");
+    const store = bootStore(dir);
+    try {
+        mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, flatFileNameFor(ID));
+        const record = { version: 1, id: ID, savedAt: 1, requests: 42, state: { blocks: [] } };
+        const route = { protocol: PROTO, upstreamOrigin: ORIGIN_A };
+        writeFileSync(file, JSON.stringify(record));
+        assert.equal(store.loadSync(ID, route)?.stats.requests, 42);
+        writeFileSync(file, JSON.stringify({ ...record, protocol: "anthropic" }));
+        assert.equal(store.loadSync(ID, route), null);
+    } finally {
+        teardown(store, root);
+    }
+});
 
 test("#3399 legacy storage mode: same recovery on the explicit legacy lane", async () => {
     const prevUnified = process.env.BILI_STORAGE_UNIFIED;
