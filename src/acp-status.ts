@@ -84,7 +84,13 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
         config: ctx.config,
         tokenCount: statusInputBaseline(ctx.session),
         renderTags: "none",
-        applyView: ctx.compressMessages,
+        // #9963 root fix: the recommendation must build AND screen on the EXACT
+        // view the fold runs on (foldView = compressMessages ?? messages). When
+        // compressMessages is unset, applyView must still fall back to messages —
+        // otherwise buildArray falls back to ledgerView (the FULL ledger incl
+        // folded rows) while the fold runs on the pruned send view, and the offer
+        // advertises spans the fold classifies "consumed" -> no-op loop.
+        applyView: ctx.compressMessages ?? ctx.messages,
     });
     if (!turn.nudge) return undefined;
     const minChars = ctx.config.compress.minCompressRange;
