@@ -25,6 +25,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "./storage/egress-state.js";
 import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
+import { renderAnchorTag } from "./server/egress-anchor.js";
 import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
 import {
@@ -315,8 +316,13 @@ export function bookEgressCompressFold(args: {
      *  Optional only for the #9501 no-flow path, where foldSrc is null and the
      *  booking returns before the declaration is read. */
     fold?: FoldDeltaResult;
-    /** The compress receipt text; returned AS-IS — an ordinary tool result.
-     *  (#9570/#9623: no anchor tag is appended here anymore.) */
+    /** The compress receipt text; an ordinary tool result. #9963: when the fold
+     *  books an acp_summary carrier, an <bili-anchor> + acp tag (shared rid = the
+     *  carrier's LIVE ledger rid) is APPENDED after the heading — so the
+     *  user-visible "📦 [ACP] Compressed …" marker (which reads the first line)
+     *  is preserved and the probe can still scan the anchor. The plugin channel
+     *  (skipCarrierBooking) books no carrier, so its receipt returns unchanged
+     *  (#9740). */
     receiptText: string;
     /** #9570: the fold's machine-readable outcome record — stamped on the
      *  blocks this fold births (EgressBlockSnapshot.compressResult), so
@@ -550,14 +556,68 @@ export function bookEgressCompressFold(args: {
     } catch (reanchorErr) {
         loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
-    // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
-    // The receipt returns as an ORDINARY tool result and flows in conversation
-    // order; tool calls do not need an anchor to work. (#9076 anchored the
-    // receipt because the then-fold retired the row the client's incremental
-    // anchor pointed at; #9583 retired that need. Anchoring the receipt made
-    // IT the incremental fork element, so the cut dropped the receipt from the
-    // tail, and it was never booked (so not in the seed either), and the model
-    // never saw its own tool result and re-sent the compress call (#9570). The
-    // per-turn anchor is still minted by save() on the last booked reply.)
+    // #9963: stamp the fold receipt with an acp tag whose rid IS the anchor.
+    // rid = the booked acp_summary carrier's ledger rid ("acp summary rid") —
+    // the issuer's freshly-minted row for this fold's summary. The receipt is
+    // an ordinary tool result, never booked itself, so the tag must NOT point
+    // at the receipt row: it points at the carrier row, which IS booked, so the
+    // incremental probe / record leg resolve it to a live ledger row. The client
+    // reads the rid off the wire and anchors its next incremental resend here,
+    // instead of a pre-fold rid the fold just retired (#9963 deadlock).
+    // #9963 (A#1): match ONLY the carriers THIS fold inserted — foldView is the
+    // whole live ledger, so a stale carrier booked by an EARLIER fold is still
+    // there. Scanning it wholesale would stamp a LATER plugin-channel fold's
+    // receipt with an older carrier's rid (breaking #9740 "receipt returns
+    // unchanged") and could re-anchor to a row whose retirement would drop
+    // already-delivered history. foldInserted already drops carriers when
+    // skipCarrierBooking is set, so its carrier ids are exactly "the ones this
+    // fold booked and may anchor".
+    const thisFoldCarrierIds = new Set<string>();
+    for (const ins of foldInserted) {
+        if (isFoldCarrierId(ins.message.id)) thisFoldCarrierIds.add(ins.message.id);
+    }
+    let carrierRid: number | undefined;
+    for (const row of foldView) {
+        if (thisFoldCarrierIds.has(row.msgid) && row.type === "acp_summary" && typeof row.rid === "number" && row.rid >= 1) {
+            if (carrierRid === undefined || row.rid > carrierRid) carrierRid = row.rid;
+        }
+    }
+    // Only stamp when the fold actually booked a carrier — the carrier rid is
+    // a LIVE ledger row, so the client can anchor its next incremental resend
+    // there without a dead-anchor 500. The plugin channel (skipCarrierBooking)
+    // books no carrier; its receipt rides the client's own history and mints no
+    // anchor here (its #9740 contract is "receipt returns unchanged").
+    if (carrierRid !== undefined) {
+        // #9963: stamp ONLY the <bili-anchor> on the receipt — the one mark the
+        // client actually consumes. The client's incremental cut (envelope-client
+        // findLastAnchorIndex/pickCutIndex, #9076) and the server probe
+        // (scanAnchorTags) both key off <bili-anchor>; the anchor's rid is the
+        // booked acp_summary carrier's LIVE ledger rid, so the client's next
+        // resend cuts at a live row instead of hard-50ing on the folded one.
+        // NO acp tag is stamped: a receipt is a tool_result, and the only reader
+        // of a dir="res" acp tag (extractResTagRid, via textCarrier) skips
+        // tool_result blocks — an acp tag here would be dead weight (owner call).
+        // #9963 (B#1): the stamp is APPENDED after the receipt's heading, NOT
+        // PREPENDED. buildVisibilityMarker (loop/core.ts) renders the
+        // user-visible "📦 [ACP] …" marker from the tool result's FIRST line;
+        // prepending would make that line the raw <bili-anchor> (blank in HTML
+        // clients) and lose the "Compressed …" heading. Appending keeps the
+        // first line the heading while the anchor stays in the receipt body for
+        // the probe (scanAnchorTags) to find.
+        receiptText = receiptText + "\n" + renderAnchorTag(carrierRid);
+    }
+    // #9570/#9623: the compress fold used to stop minting an anchor on the
+    // receipt. (#9076 anchored the receipt because the then-fold retired the
+    // row the client's incremental anchor pointed at; #9583 retired that need.
+    // Anchoring the receipt made IT the incremental fork element, so the cut
+    // dropped the receipt from the tail, and it was never booked (so not in
+    // the seed either), and the model never saw its own tool result and re-sent
+    // the compress call (#9570).) #9963 RE-ADDS the anchor, but its rid names
+    // the booked CARRIER's live row — not a pre-fold rid the fold just retired
+    // — so the client's next incremental resend cuts at a LIVE row instead of
+    // hard-500ing (#9963 deadlock). KNOWN EXPOSURE: the receipt still rides as
+    // the fork element and the anchored cut tiles seed(up to carrier)++tail
+    // (after the receipt), so the receipt TEXT itself is not re-served (#9570
+    // mechanism) — flagged to the owner for a live-verification pass.
     return receiptText;
 }

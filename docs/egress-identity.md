@@ -8,7 +8,7 @@ On the plane, identity collapses to **three pillars**, each answering one questi
 |---|---|---|---|
 | `sessionid` | *Which session?* | the conversation key — a client-stamped string; every request of one conversation rides it | the client (bili trusts it verbatim) |
 | `rid` | *Which row / what number is this message?* | the dense, append-only, never-reused id of one ledger row; the model-visible tag is `m` + rid | the server (`MAX(rid)+1` per session, over the whole flow) |
-| `<bili-anchor rid="N">` | *Where does the incremental seed start?* | an invisible marker riding at the end of every booked reply; it points the probe at the ledger's real last row | the server (minted at `save()`) |
+| `<bili-anchor rid="N">` | *Where does the incremental seed start?* | an invisible marker riding at the end of every booked reply — and, since #9963, at the end of every fold receipt (rid pointing at the fold's summary-carrier row); it points the probe at the ledger's real last row | the server (minted at `save()`; fold receipts at fold-booking, #9963) |
 
 Together they replace the old five-generation msgid protocol on the plane: the session is keyed by the stamped id, every message is addressed by its `rid` (the msgid is demoted to birth metadata, #9013), and the incremental path forks at an anchor instead of guessing a byte prefix.
 
@@ -37,7 +37,7 @@ The `rid` is the row **and** the number, one-shot:
 
 ## 3. `<bili-anchor>` — the fork point (#9036)
 
-The anchor is a **rendered-invisible** marker — an unknown HTML tag renders as nothing — that rides at the **end of every booked server reply**:
+The anchor is a **rendered-invisible** marker — an unknown HTML tag renders as nothing — that rides at the **end of every booked server reply** and, since #9963, at the **end of every fold receipt** (the compress tool result — never booked itself, #9570; its rid points at the fold's summary-carrier row, so the client always has a live anchor to re-anchor on after a fold):
 
 ```
 <bili-anchor rid="N"></bili-anchor>
@@ -52,7 +52,7 @@ Properties (all load-bearing):
 - **Rendered invisible** — the client does not need to know about it (the same mechanism that makes acp tags invisible).
 - **Echoed, never booked** — the client echoes it back in the resent body; bili only uses it to locate the fork point. It **never enters the flow table, the ledger, or the kernel** ("只认不入账"), so on the incremental path it can never reach the model: the seed is rebuilt from ledger bytes and the decoded tail starts *after* the anchor. No stripping mechanism exists or is needed.
 - **Strict rendered form only** — `<bili-anchor rid="N"></bili-anchor>`, with wire-escaped quotes inside JSON string values. A partial, foreign, or quoted-into-content look-alike is plain text; the probe's role/uniqueness gates reject whatever could still mislead it (fail closed, never guess).
-- **No anchor for no rows** — a reply that books nothing (interrupted / failed / plane off) mints **no** anchor. The core invariant: **有锚 ⟺ 已入账 ⟺ res 走到 `save()`**. With no anchor the probe has no fork point and the request takes the full parse — there is **no res-tag fallback** (retired, #9051 / rule 0): an interrupted row is never booked, is discarded, and the client re-sends on its next request.
+- **No anchor for no rows** — a reply that books nothing (interrupted / failed / plane off) mints **no** anchor. The core invariant: **有锚 ⟺ 所指行已入账** — minted at `save()` for replies, at fold-booking time for fold receipts (#9963, rid pointing at the carrier row). With no anchor the probe has no fork point and the request takes the full parse — there is **no res-tag fallback** (retired, #9051 / rule 0): an interrupted row is never booked, is discarded, and the client re-sends on its next request.
 
 ## 4. Stateless identity (#7617)
 
