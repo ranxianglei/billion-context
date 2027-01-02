@@ -178,9 +178,12 @@ test("#9740 wiring tripwire: the carrier filter is GATED on the plugin-channel f
     assert.doesNotMatch(booking, /dropRedundantFoldCarriers/, "the #9373 carrier-drop filter must stay removed (#9556/#9740)");
     assert.doesNotMatch(booking, /compressChannel/, "the #9373 channel-stamp read must stay removed (#9556)");
 
-    // #9740: the plugin handler sets the flag on its tool context; the
-    // applyRanges chokepoint passes it through to the booking.
-    assert.match(plugin, /skipCarrierBooking: true/, "the plugin tool handler must set skipCarrierBooking (#9740)");
+    // #9963 (owner 2027-01-02, reverses the #9740 plugin exclusion): the plugin
+    // handler now BOOKS carriers (skipCarrierBooking: false) so the fold receipt
+    // can carry the re-anchor at a live carrier rid; the applyRanges chokepoint
+    // still passes the flag through (the gated filter mechanism is preserved for
+    // explicit callers).
+    assert.match(plugin, /skipCarrierBooking: false/, "the plugin tool handler must book carriers (skipCarrierBooking: false) so the fold receipt can anchor (#9963, reverses #9740)");
     assert.match(stream, /skipCarrierBooking: ctx\.skipCarrierBooking/, "applyRanges must pass the flag through to bookEgressCompressFold (#9740)");
 
     // #9501: the plugin handler must NOT book a fold inline — the applyRanges

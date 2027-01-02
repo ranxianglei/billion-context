@@ -174,7 +174,31 @@ test("#9963: the default-path fold receipt is stamped (APPENDED after the headin
     assert.equal(s.session.state.messageRefs.byRaw[carrier!.msgid!], indexToRef(anchorRid), "the carrier ref is bound to the rid at record time");
 });
 
-test("#9963: the plugin channel (skipCarrierBooking) books no carrier and returns the receipt UNCHANGED — #9740 contract intact", { timeout: 60_000 }, () => {
+test("#9963 (owner 2027-01-02): the PLUGIN channel (skipCarrierBooking: false) books the carrier AND stamps the receipt anchor — every plugin host (opencode/dsh/omp/pi) re-anchors after a fold", { timeout: 60_000 }, () => {
+    const s = setup("s-9963-plugin-anchor");
+    // The shared plugin handler now passes skipCarrierBooking: false (plugin.ts),
+    // reversing the #9740 exclusion: the carrier is booked so the receipt has a
+    // live rid to anchor. Drive the booking with the plugin channel's flag value.
+    const receipt = bookEgressCompressFold({
+        session: s.session,
+        foldSrc: s.foldSrc,
+        fold: s.fold,
+        receiptText: "folded receipt 9963 plugin",
+        skipCarrierBooking: false,
+    });
+    assert.ok(receipt.startsWith("folded receipt 9963 plugin"), "the heading stays the receipt's first line (stamp appended)");
+    const m = STAMP_RE.exec(receipt);
+    assert.ok(m, `the plugin-channel receipt must END with <bili-anchor> (got: ${JSON.stringify(receipt.slice(-160))})`);
+    const anchorRid = Number(m[1]);
+    const view = s.st.egressStateView(s.sid);
+    const carrier = view.find((r) => (r.msgid ?? "").startsWith("acp_summary_"));
+    assert.ok(carrier, "the plugin channel books the acp_summary carrier (reverses #9740)");
+    assert.equal(carrier!.rid, anchorRid, "the anchor's rid IS the booked carrier's ledger rid");
+    assert.ok(view.find((r) => r.rid === anchorRid), `the anchor rid ${anchorRid} is a LIVE ledger row (no post-fold 500)`);
+    assert.equal(s.session.state.messageRefs.byRaw[carrier!.msgid!], indexToRef(anchorRid), "the carrier ref is bound at record time");
+});
+
+test("#9963: the gated filter (explicit skipCarrierBooking: true) books no carrier and returns the receipt UNCHANGED — mechanism preserved for explicit callers", { timeout: 60_000 }, () => {
     const s = setup("s-9963-plugin");
     const receipt = bookEgressCompressFold({
         session: s.session,
