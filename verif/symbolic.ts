@@ -1748,7 +1748,7 @@ const mergeBranch = (
     }
       if (ts.isPropertyAccessExpression(expr)) {
       const obj = evalExpr(expr.expression, frame, st, depth);
-      return member(obj, expr.name.text, expr, st);
+      return member(obj, expr.name.text, expr, st, expr.questionDotToken !== undefined);
     }
     if (ts.isElementAccessExpression(expr)) {
       const obj = evalExpr(expr.expression, frame, st, depth);
@@ -1869,13 +1869,39 @@ const mergeBranch = (
     return { kind: "str", t: strs.reduce((a, b) => a.concat(b)) };
   };
 
-  const member = (obj: SymVal, name: string, at: ts.Node, st: RunState): SymVal => {
+  const member = (obj: SymVal, name: string, at: ts.Node, st: RunState, optional = false): SymVal => {
     if (isArr(obj)) {
       if (name === "length") return { kind: "num", t: obj.len };
       return { kind: "any" }; // methods are handled at call sites
     }
     if (isStr(obj)) {
       if (name === "length") {
+        // #10240 — a str merged with a null/undefined arm carries that
+        // absence on nullUnder/undefUnder. Plain `.length` throws on the
+        // absence arm (degrade loudly, never fold the payload length);
+        // `?.length` short-circuits to undefined there.
+        const tags = obj as { nullUnder?: Bool<"main">; undefUnder?: Bool<"main"> };
+        let absent: Bool<"main"> | undefined;
+        for (const raw of [tags.nullUnder, tags.undefUnder] as unknown[]) {
+          if (raw === undefined) continue;
+          if (typeof raw !== "object" || raw === null || typeof (raw as { not?: unknown }).not !== "function") {
+            degrade(st, at, "string .length unreadable absence tag");
+            return { kind: "any" };
+          }
+          const tag = raw as Bool<"main">;
+          if (constBool(tag) === false) continue;
+          absent = orFold(absent, tag);
+        }
+        if (absent) {
+          if (!optional) {
+            degrade(st, at, "string .length on conditionally nullish receiver");
+            return { kind: "any" };
+          }
+          if (constBool(absent) === true) return { kind: "undef" };
+          const sv = strConst.get(obj.t);
+          const present: SymVal = sv !== undefined ? { kind: "num", t: num(ctx, sv.length) } : { kind: "num", t: lenR(obj.t) };
+          return iteStrict(absent, { kind: "undef" }, present);
+        }
         const sv = strConst.get(obj.t);
         if (sv !== undefined) return { kind: "num", t: num(ctx, sv.length) };
         return { kind: "num", t: lenR(obj.t) };
