@@ -1289,6 +1289,10 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
+    // #9963: a flow-issued dead anchor is a CONTINUATION boundary, not a delete
+    // boundary — the seed becomes the whole current live view and the client tail
+    // appends after it; nothing is retired (see the dead-anchor arm below).
+    let flowContinuation = false;
     // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
     // the think-channel anchor, #9471) yet a model-reply element exists to fork
     // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
@@ -1372,14 +1376,38 @@ export function assembleIncrementalView(opts: {
             }
         }
         if (anchorRowIdx < 0) {
-            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            // #9963: the anchor rid is not a live state row. The materialized view
+            // forgets fold-retired rows, but the append-only flow never does (rids
+            // are never reused). Validate against the flow:
+            //   - NEVER issued → forged / stale rid → keep the loud hard fail
+            //     (rule 0: no silent recovery). A store shim without the flow probe
+            //     also fails closed here.
+            //   - issued (an I birth row exists) → a LEGITIMATE fold-retired anchor:
+            //     the crash window where a compress fold booked (retiring the anchored
+            //     row + minting the summary carrier) but the post-fold turn died before
+            //     save() re-anchored. The anchor is a CONTINUATION boundary, not a
+            //     delete boundary: seed the WHOLE current live view (it already holds
+            //     the fold summary carrier — the content authority, #9103) and append
+            //     the client's post-anchor tail as new rows. Retire NOTHING: the
+            //     #9301 reconcile below would D-retire the summary carrier (born after
+            //     the dead anchor) that the client's truncated tail can never re-supply
+            //     — permanent content loss (#10147's bug). The next turn's save() mints
+            //     a fresh anchor on a live row and the session self-heals.
+            const issued = st.egressFlowRidIssued?.(sessionId, hit.anchorRid) ?? false;
+            if (!issued) {
+                log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row and never issued in the flow — hard fail`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            }
+            flowContinuation = true;
+            anchorRowIdx = view.length - 1;
+            log("warn", `[incr] anchor rid ${hit.anchorRid} was fold-retired (flow-issued) — continuing from the current live view (${view.length} row(s), summary carrier kept), appending the client tail; retiring nothing (#9963)`);
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
-    // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE row, so a fold that retired the
-    // anchored row still fails loud here.
+    // the scanned last res rid for pre-fix sessions. A LIVE anchor must be the last
+    // issued one (behind→reconcile, ahead→warn). A DEAD anchor is handled above:
+    // flow-issued → continuation (skip every arm below, retire nothing); never
+    // issued → hard fail. #9963.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
     // message said "the ledger's last res rid", but lastAnchoredRid is now the
@@ -1403,7 +1431,7 @@ export function assembleIncrementalView(opts: {
     // (owner decision) demoted it to a loud warn + serve (the arm below).
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
+    if (!flowContinuation && hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut; #9963: a flow continuation never reconciles (retire nothing)
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -1419,7 +1447,7 @@ export function assembleIncrementalView(opts: {
         reconcile = true;
         reconcileAnchorRid = hit.anchorRid;
         log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
-    } else if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid > lastAnchorRid) {
+    } else if (!flowContinuation && hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid > lastAnchorRid) {
         // #9963 (owner decision, m00539): AHEAD anchor — the client carries one PAST
         // the last issued anchor (e.g. a fold receipt's carrier rid, booked above the
         // last save()-issued anchor when the fold turn was interrupted). Demoted from a
@@ -1427,7 +1455,7 @@ export function assembleIncrementalView(opts: {
         // A dead / forged rid is still caught by the live-row check above (anchorRowIdx
         // < 0). Rule 0: warn loudly, never silently re-parse.
         log("warn", `[incr] anchor rid ${hit.anchorRid} is AHEAD of the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — serving from the client's anchor (warn, no hard fail — #9963 owner decision)`);
-    } else if (hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
+    } else if (!flowContinuation && hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
         // Behind anchor with NO issued anchor (pre-fix session — the #9076 migration
         // shim keeps its old hard fail). Hard fail (rule 0: no silent full-parse fallback).
         log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);

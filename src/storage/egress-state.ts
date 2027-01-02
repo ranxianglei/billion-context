@@ -1525,6 +1525,23 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
     return out;
 }
 
+/** #9963: was this rid EVER issued in the append-only flow (an I birth row)?
+ *  The materialized state view forgets fold-retired rows; the flow never does
+ *  (rids are never reused, a retired rid stays spent forever). A dead
+ *  incremental anchor whose rid the flow issued is a LEGITIMATE fold-retired
+ *  anchor — the crash window where the fold booked but the post-fold turn died
+ *  before save() re-anchored — so the lane CONTINUES from the current live view
+ *  (anchor = continuation boundary, not a delete boundary). A rid the flow never
+ *  issued is forged / stale and keeps the loud hard fail (rule 0: no silent
+ *  recovery). Bounded point read on idx_egress_flow_rid (session_id, rid). */
+export function egressFlowRidIssued(db: SqliteDatabase, sessionId: string, rid: number): boolean {
+    if (!Number.isSafeInteger(rid) || rid < 1) return false;
+    const row = db
+        .prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1")
+        .get(sessionId, rid) as { one?: number } | undefined;
+    return row !== undefined;
+}
+
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
  *  null = no such op (bad seq or unknown row). */
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
