@@ -2513,6 +2513,64 @@ const mergeBranch = (
   };
 
 
+  /** JS ToIntegerOrInfinity(fromIndex) for Array.prototype.indexOf/includes.
+   *  omitted/undefined/null/NaN -> 0; fractions truncate toward zero;
+   *  negative wraps via length + n clamped at 0; >= length yields an empty
+   *  search range (start = length). Symbolic numbers stay symbolic; shapes
+   *  that cannot be modeled exactly degrade loudly. */
+  const arraySearchStart = (
+    recv: Extract<SymVal, { kind: "arr" }>,
+    fromArg: SymVal | undefined,
+    at: ts.Node,
+    st: RunState,
+    method: string,
+  ): { ok: true; start: Num } | { ok: false } => {
+    const zero = num(ctx, 0);
+    if (fromArg === undefined || fromArg.kind === "undef" || fromArg.kind === "null") {
+      return { ok: true, start: zero };
+    }
+    let rawT: Num | null = null;
+    let rawC: number | undefined;
+    if (fromArg.kind === "num") {
+      rawT = fromArg.t;
+      rawC = numC(fromArg.t);
+    } else if (fromArg.kind === "bool") {
+      const b = boolConst.get(fromArg.t);
+      if (b === undefined) { degrade(st, at, `array .${method} non-constant boolean fromIndex`); return { ok: false }; }
+      rawC = b ? 1 : 0;
+    } else if (fromArg.kind === "str") {
+      const s = strConst.get(fromArg.t);
+      if (s === undefined) { degrade(st, at, `array .${method} non-constant string fromIndex`); return { ok: false }; }
+      rawC = Number(s);
+    } else {
+      degrade(st, at, `array .${method} non-numeric fromIndex (${fromArg.kind})`);
+      return { ok: false };
+    }
+    const lenC = numC(recv.len);
+    if (rawC !== undefined) {
+      if (Number.isNaN(rawC)) return { ok: true, start: zero };
+      if (rawC === Infinity) return { ok: true, start: recv.len };
+      if (rawC === -Infinity) return { ok: true, start: zero };
+      const n = Math.trunc(rawC);
+      if (n === 0) return { ok: true, start: zero };
+      if (n > 0) {
+        if (lenC !== undefined && n >= lenC) return { ok: true, start: num(ctx, lenC) };
+        return { ok: true, start: num(ctx, n) };
+      }
+      if (lenC !== undefined) return { ok: true, start: num(ctx, Math.max(0, lenC + n)) };
+      const wrapped = numAdd(ctx, recv.len, num(ctx, n));
+      return { ok: true, start: ctx.If(numGt(ctx, wrapped, zero)!, wrapped, zero) };
+    }
+    if (rawT === null) return { ok: false };
+    const floorT = ctx.ToReal(ctx.ToInt(rawT) as never) as Num;
+    const ceilT = ctx.If(numEq(ctx, floorT, rawT), floorT, numAdd(ctx, floorT, num(ctx, 1)));
+    const truncT = ctx.If(notFold(numGt(ctx, zero, rawT)!), floorT, ceilT);
+    const wrappedRaw = numAdd(ctx, recv.len, truncT);
+    const wrapped = ctx.If(numGt(ctx, wrappedRaw, zero)!, wrappedRaw, zero);
+    const start = ctx.If(notFold(numGt(ctx, zero, truncT)!), truncT, wrapped);
+    return { ok: true, start };
+  };
+
   const callMethod = (
     recv: SymVal, m: string, args: SymVal[],
     at: ts.CallExpression, st: RunState, frame: Frame, depth: number,
@@ -2850,24 +2908,42 @@ const mergeBranch = (
           return removed;
         }
         case "includes": {
-          const target = args[0];
+          const target = args[0] ?? { kind: "undef" as const };
           const eqs = recv.elems.map((e) => valEq(e, target));
-          if (eqs.some((e) => e === null)) return { kind: "any" };
+          if (eqs.some((e) => e === null)) {
+            degrade(st, at, "array .includes element equality degraded");
+            return { kind: "any" };
+          }
+          const from = arraySearchStart(recv, args[1], at, st, "includes");
+          if (!from.ok) return { kind: "any" };
           let acc = bool(ctx, false);
           for (let k = 0; k < recv.elems.length; k++) {
-            acc = acc.or(recv.len.gt(num(ctx, k)).and(eqs[k]!));
+            const kn = num(ctx, k);
+            const live = numGt(ctx, recv.len, kn)!;
+            const inRange = notFold(numGt(ctx, from.start, kn)!);
+            const hit = andFold(andFold(live, inRange)!, eqs[k]!)!;
+            acc = orFold(acc, hit)!;
           }
           return { kind: "bool", t: acc };
         }
         case "indexOf": {
-          const target = args[0];
+          const target = args[0] ?? { kind: "undef" as const };
           const eqs = recv.elems.map((e) => valEq(e, target));
-          if (eqs.some((e) => e === null)) return { kind: "any" };
-          let acc: Num = num(ctx, -1);
-          for (let k = recv.elems.length - 1; k >= 0; k--) {
-            acc = ctx.If(recv.len.gt(num(ctx, k)).and(eqs[k]!), num(ctx, k), acc);
+          if (eqs.some((e) => e === null)) {
+            degrade(st, at, "array .indexOf element equality degraded");
+            return { kind: "any" };
           }
-          return { kind: "num", t: acc };
+          const from = arraySearchStart(recv, args[1], at, st, "indexOf");
+          if (!from.ok) return { kind: "any" };
+          let acc: SymVal = { kind: "num", t: num(ctx, -1) };
+          for (let k = recv.elems.length - 1; k >= 0; k--) {
+            const kn = num(ctx, k);
+            const live = numGt(ctx, recv.len, kn)!;
+            const inRange = notFold(numGt(ctx, from.start, kn)!);
+            const hit = andFold(andFold(live, inRange)!, eqs[k]!)!;
+            acc = iteVal(hit, { kind: "num", t: kn }, acc);
+          }
+          return acc;
         }
         case "map": {
           const cb = at.arguments[0];
