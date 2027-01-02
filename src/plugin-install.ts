@@ -942,12 +942,30 @@ function defaultWhereRunner(name: string): { stdout: string | null } {
     return { stdout: r.stdout ?? null };
 }
 
+// Ownership of the "bili" MCP registration is content-based, exactly like
+// every other managed block here: only a node-run command whose script is our
+// entry (basename match — dev checkouts and pnpm stores rename the package
+// dir) counts as ours; anything else keeps the name and is never touched.
+// install / remove / status / presence share this ONE judgment (#9988) — a
+// foreign registration is never deleted nor reported as installed.
+function claudeMcpEntryKind(entry: unknown): "absent" | "ours" | "legacy" | "foreign" {
+    if (typeof entry !== "object" || entry === null) return "absent";
+    const e = entry as { command?: unknown; args?: unknown };
+    const isNodeCommand = typeof e.command === "string" && /node(?:\.(?:exe|cmd))?$/i.test(path.basename(e.command));
+    const args = Array.isArray(e.args) ? e.args.filter((a): a is string => typeof a === "string") : [];
+    if (isNodeCommand && args.some((a) => /dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(a))) return "ours";
+    if (isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a))) return "legacy";
+    return "foreign";
+}
+
+function claudeMcpEntryOwned(entry: unknown): entry is { command?: unknown; args?: unknown; env?: unknown } {
+    const kind = claudeMcpEntryKind(entry);
+    return kind === "ours" || kind === "legacy";
+}
+
 // #1821: what to do about an existing "bili" MCP registration when installing.
-// Ownership is content-based, exactly like every other managed block here:
-// only a node-run command whose script is our entry (basename match — dev
-// checkouts and pnpm stores rename the package dir) counts as ours; anything
-// else keeps the name and is never touched. An unreadable .claude.json falls
-// back to the legacy behavior (plain add; the CLI owns its own file errors).
+// An unreadable .claude.json falls back to the legacy behavior (plain add; the
+// CLI owns its own file errors).
 function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
     { kind: "current" } | { kind: "fresh" } | { kind: "replace"; reason: string } | { kind: "foreign" } {
     let data: Record<string, unknown>;
@@ -957,15 +975,12 @@ function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
         return { kind: "fresh" };
     }
     const servers = typeof data.mcpServers === "object" && data.mcpServers !== null ? (data.mcpServers as Record<string, unknown>) : {};
-    const bili = servers.bili;
-    if (typeof bili !== "object" || bili === null) return { kind: "fresh" };
-    const entry = bili as { command?: unknown; args?: unknown; env?: unknown };
-    const isNodeCommand = typeof entry.command === "string" && /node(?:\.(?:exe|cmd))?$/i.test(path.basename(entry.command));
+    const kind = claudeMcpEntryKind(servers.bili);
+    if (kind === "absent") return { kind: "fresh" };
+    if (kind === "foreign") return { kind: "foreign" };
+    if (kind === "legacy") return { kind: "replace", reason: "migrated from dist/mcp.js" };
+    const entry = servers.bili as { env?: unknown; args?: unknown };
     const args = Array.isArray(entry.args) ? entry.args.filter((a): a is string => typeof a === "string") : [];
-    const ours = isNodeCommand && args.some((a) => /dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(a));
-    const legacy = isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a));
-    if (!ours && !legacy) return { kind: "foreign" };
-    if (!ours) return { kind: "replace", reason: "migrated from dist/mcp.js" };
     const pin = typeof entry.env === "object" && entry.env !== null ? (entry.env as Record<string, unknown>).BILI_MCP_PROXY : undefined;
     if (pin === stableOrigin && args.includes(entryJs)) return { kind: "current" };
     return { kind: "replace", reason: "re-pinned" };
@@ -1087,7 +1102,9 @@ function claudeRemove(): string {
         writeJson(file, data);
         parts.push(`managed block removed from ${file} (${removed.join(", ")})`);
     }
-    if (claudeMcpInstalled()) {
+    const mcpData = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
+    const mcpKind = claudeMcpEntryKind(isPlainMcpObject(mcpData.mcpServers) ? mcpData.mcpServers.bili : undefined);
+    if (mcpKind === "ours" || mcpKind === "legacy") {
         const claude = resolveClaudeCli(process.env.CLAUDE?.trim() || "claude");
         try {
             runClaudeCli(claude, ["mcp", "remove", "bili", "--scope", "user"]);
@@ -1095,6 +1112,8 @@ function claudeRemove(): string {
         } catch (err) {
             throw new Error(`claude: MCP removal failed (${err instanceof Error ? err.message : String(err)})${parts.length > 0 ? ` — ${parts.join("; ")} succeeded first` : ""}`);
         }
+    } else if (mcpKind === "foreign") {
+        parts.push(`MCP face left untouched (foreign bili server at ${claudeMcpJson()})`);
     }
     const cmdFile = claudeAcpCacheCommandFile();
     try {
@@ -1115,7 +1134,7 @@ function claudeRemove(): string {
 
 function claudeMcpInstalled(): boolean {
     const data = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
-    return isPlainMcpObject(data.mcpServers) && "bili" in data.mcpServers;
+    return isPlainMcpObject(data.mcpServers) && claudeMcpEntryOwned(data.mcpServers.bili);
 }
 
 function claudeStatus(): string {
@@ -2661,9 +2680,9 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {}
         try {
             const mcpData = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
-            const bili = mcpData.mcpServers?.bili;
-            if (bili !== null && typeof bili === "object" && !Array.isArray(bili)) {
-                const s = bili as Record<string, unknown>;
+            const bili = isPlainMcpObject(mcpData.mcpServers) ? mcpData.mcpServers.bili : undefined;
+            if (claudeMcpEntryOwned(bili)) {
+                const s = bili;
                 out.installed = true;
                 const args = Array.isArray(s.args) ? (s.args as unknown[]).map(String) : [];
                 out.pointers.push([s.command, ...args].filter((x) => typeof x === "string" && x.length > 0).join(" "));
