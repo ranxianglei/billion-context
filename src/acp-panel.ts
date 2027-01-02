@@ -97,12 +97,30 @@ function messageText(content: unknown): string | undefined {
     return undefined;
 }
 
+interface StripPanelOptions {
+    // #9941: the latest user turn is live input, not echoed history — never
+    // splice it whole (the #5812 fail-open posture extended to the panel
+    // class). History panels keep stripping.
+    keepLatestUserTurn?: boolean;
+}
+
 // Strip ACP panel user messages from an anthropic/openai messages array (in
 // place); returns the count removed.
-export function stripAcpPanelMessages(messages: unknown): number {
+export function stripAcpPanelMessages(messages: unknown, opts?: StripPanelOptions): number {
     if (!Array.isArray(messages)) return 0;
+    let keepIdx = -1;
+    if (opts?.keepLatestUserTurn) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+            const rec = messages[i] as Record<string, unknown> | null;
+            if (rec !== null && typeof rec === "object" && rec.role === "user") {
+                keepIdx = i;
+                break;
+            }
+        }
+    }
     let stripped = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
+        if (i === keepIdx) continue;
         const rec = messages[i] as Record<string, unknown> | null;
         if (rec === null || typeof rec !== "object") continue;
         if (rec.role !== "user") continue;
@@ -284,10 +302,22 @@ export function stripAcpStatusBlocks(text: string): string {
 // Strip ACP panel user messages from a Responses input array (in place);
 // returns the count removed. Type-less user items (omp wire form) count as
 // messages, mirroring dropWhitespaceResponsesMessages.
-export function stripAcpPanelResponsesInput(input: unknown): number {
+export function stripAcpPanelResponsesInput(input: unknown, opts?: StripPanelOptions): number {
     if (!Array.isArray(input)) return 0;
+    let keepIdx = -1;
+    if (opts?.keepLatestUserTurn) {
+        for (let i = input.length - 1; i >= 0; i--) {
+            const rec = input[i] as Record<string, unknown> | null;
+            if (rec === null || typeof rec !== "object") continue;
+            if (rec.role !== "user") continue;
+            if (rec.type !== "message" && rec.type !== undefined) continue;
+            keepIdx = i;
+            break;
+        }
+    }
     let stripped = 0;
     for (let i = input.length - 1; i >= 0; i--) {
+        if (i === keepIdx) continue;
         const rec = input[i] as Record<string, unknown> | null;
         if (rec === null || typeof rec !== "object") continue;
         const type = rec.type;

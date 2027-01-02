@@ -164,7 +164,10 @@ function stripReasoningItemAnchor(rec: Record<string, unknown>): boolean {
 // anthropic / openai chat `messages` walk.
 function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(messages)) return;
-    counts.panels += stripAcpPanelMessages(messages);
+    // #9941: keep the latest user turn — splicing a panel there emptied the
+    // body (single-message request) and shifted lastUserIdx onto an older
+    // user message, disabling the #2815 status-body consume for it.
+    counts.panels += stripAcpPanelMessages(messages, { keepLatestUserTurn: true });
     // #2815 / #5812: the latest user message is the CURRENT turn — live user
     // input, not echoed history. A pasted acp_status report or a marker-shaped
     // error line (bug-report scenario) must not be eaten or blanked (#5812
@@ -250,10 +253,12 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
     if (!isPlainRecord(parsed) || !Array.isArray(parsed.contents)) return;
     const contents = parsed.contents;
     // #2815 review: same latest-user-turn paste guard as the messages walk.
+    // #9941: role-less contents are treated as user (same compat default as
+    // the walk below), so a role-less latest user content holds the gate.
     let lastUserIdx = -1;
     for (let i = 0; i < contents.length; i++) {
         const c = contents[i];
-        if (isPlainRecord(c) && c.role === "user") lastUserIdx = i;
+        if (isPlainRecord(c) && (typeof c.role !== "string" || c.role === "user")) lastUserIdx = i;
     }
     for (let i = contents.length - 1; i >= 0; i--) {
         const c = contents[i];
@@ -297,10 +302,14 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         );
         if (allPlain) {
             const joined = parts.map((p) => (p as Record<string, unknown>).text as string).join("");
-            if (isAcpPanelText(joined) || isNudgeEchoText(joined)) {
+            const isPanel = isAcpPanelText(joined);
+            const isNudge = isNudgeEchoText(joined);
+            // #9941: latest user turn is live input — never splice a panel
+            // there (same posture as the #5812 fail-open on the text slot).
+            if ((isPanel && !latestUserTurn) || isNudge) {
                 contents.splice(i, 1);
-                counts.panels += isAcpPanelText(joined) ? 1 : 0;
-                counts.nudges += isNudgeEchoText(joined) && !isAcpPanelText(joined) ? 1 : 0;
+                counts.panels += isPanel ? 1 : 0;
+                counts.nudges += isNudge && !isPanel ? 1 : 0;
             }
         }
     }
@@ -309,7 +318,8 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
 // Responses `input` walk: message items (plus the type-less omp wire form).
 function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(input)) return;
-    counts.panels += stripAcpPanelResponsesInput(input);
+    // #9941: keep the latest user turn (see the messages walk comment).
+    counts.panels += stripAcpPanelResponsesInput(input, { keepLatestUserTurn: true });
     // #2815 review: same latest-user-turn paste guard as the messages walk.
     let lastUserIdx = -1;
     for (let i = 0; i < input.length; i++) {
