@@ -113,3 +113,39 @@ test("#10296 gap invariant does NOT false-positive on a projection-fatal region 
     state, config: config(), countTokens: defaultCountTokens,
   }));
 });
+
+
+test("#10296 gap invariant FIRES on a PARTIALLY-offered region (tail offered, head stranded)", () => {
+  // The #10296 shape: the funnel offers the tail of a compressible region but
+  // strands its head. An any-overlap spanned test would miss this; the uncovered-
+  // run logic must catch the stranded head.
+  const messages = foldableRegion(); // m00001..m00004, two complete turns
+  const state = setup(messages);
+  assert.throws(
+    () => assertNoCompressionGap({
+      contextRanges: ctxRanges(messages),
+      recommendedRanges: [{ startRef: "m00003", endRef: "m00004" }], // tail only
+      buildArray: messages, screenArray: messages,
+      state, config: config(), countTokens: defaultCountTokens,
+    }),
+    /#10296 compression-gap/,
+  );
+});
+
+test("#10296 gap invariant FIRES on reasoning mass (thinkingTokens sidecar pushes a text-light region over threshold)", () => {
+  // Visible text is tiny, but the reasoning sidecar is large reclaimable mass.
+  const messages: CoreMessage[] = [
+    { id: "u1", role: "user", contentType: "text", text: "q " + "x".repeat(100) },
+    { id: "a1", role: "assistant", contentType: "text", text: "a " + "y".repeat(100), thinkingTokens: 2000 },
+  ];
+  const state = setup(messages);
+  const cr = { compressible: [region("m00001", "m00002")], protected: [] } as unknown as ContextRanges;
+  assert.throws(
+    () => assertNoCompressionGap({
+      contextRanges: cr, recommendedRanges: [],
+      buildArray: messages, screenArray: messages,
+      state, config: config(), countTokens: defaultCountTokens,
+    }),
+    /#10296 compression-gap/,
+  );
+});

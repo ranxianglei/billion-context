@@ -56,7 +56,6 @@ import type {
   CompressionCoreView,
   CompressionState,
   CompressionTier,
-  CompressibleRange,
   Config,
   ContextBreakdown,
   ContextRanges,
@@ -2183,7 +2182,21 @@ export interface CompressionGapInput {
   config: Config;
   countTokens: (text: string) => number;
 }
+/**
+ * #10296 compression-gap invariant: fail loud when a significant, projection-
+ * foldable region survives into contextRanges.compressible but the funnel never
+ * offers it (strategy/screen dropped it, or the plan gate silently rejected it).
+ *
+ * SCOPE / KNOWN BLIND SPOTS (this is a targeted invariant, NOT a proof of "no gap
+ * exists"): it only sees regions that SURVIVE into contextRanges.compressible.
+ * Content removed UPSTREAM is invisible to it — integrity withdrawals INV1/2/3
+ * (computeIntegrityWithdrawals, e.g. reasoning beside a kept protected call, the
+ * #5531 monotonic-residue class), an empty compressible set, and a gap fragmented
+ * into sub-minCompressRange islands (#10215). Those dead-zone classes need their
+ * own guards; this assertion covers the "alive foldable region unoffered" class.
+ */
 export function assertNoCompressionGap(input: CompressionGapInput): void {
+  if (input.contextRanges.compressible.length === 0) return;
   const { contextRanges, recommendedRanges, buildArray, screenArray, state, config, countTokens } = input;
   const gapMinMass = config.compress.minCompressRange;
   // Spanned = covered by the FINAL offer (recommendedRanges, post plan-gate). A
@@ -2202,40 +2215,60 @@ export function assertNoCompressionGap(input: CompressionGapInput): void {
     const n = refNumber(refForRaw(state.messageRefs, m.id) ?? "");
     if (n !== null) msgByRefNum.set(n, m);
   }
-  const candidates: { region: CompressibleRange; mass: number }[] = [];
+  // A region is only partly safe if the offer covers ALL of it. Subtract the
+  // offered spans from each compressible region and inspect the UNCOVERED runs:
+  // offering the tail of a region while stranding its head (the #10296 shape —
+  // tail m00536+ offered, gap m00444–m00534 left behind) must still fire. An
+  // any-overlap test would wrongly call such a region "spanned".
+  const candidates: { startRef: string; endRef: string; mass: number }[] = [];
   for (const region of contextRanges.compressible) {
     const lo = refNumber(region.startRef);
     const hi = refNumber(region.endRef);
-    if (lo === null || hi === null) continue;
-    let mass = 0;
-    for (let n = lo; n <= hi; n++) {
-      const m = msgByRefNum.get(n);
-      if (!m || isSummaryMessageId(m.id)) continue; // carrier: not foldable
-      mass += (m.text ?? "").length + (m.thinkingTokens ?? 0) * 4;
+    if (lo === null || hi === null || hi < lo) continue;
+    const covered = new Uint8Array(hi - lo + 1);
+    for (const [rlo, rhi] of offeredSpans) {
+      for (let n = Math.max(lo, rlo); n <= Math.min(hi, rhi); n++) covered[n - lo] = 1;
     }
-    if (mass < gapMinMass) continue;
-    const spanned = offeredSpans.some(([rlo, rhi]) => rlo <= hi && rhi >= lo);
-    if (!spanned) candidates.push({ region, mass });
+    // Maximal uncovered runs.
+    let runStart = -1;
+    for (let n = lo; n <= hi + 1; n++) {
+      const isUncovered = n <= hi && covered[n - lo] === 0;
+      if (isUncovered && runStart < 0) runStart = n;
+      if (!isUncovered && runStart >= 0) {
+        const runEnd = n - 1;
+        let mass = 0;
+        for (let k = runStart; k <= runEnd; k++) {
+          const m = msgByRefNum.get(k);
+          if (!m || isSummaryMessageId(m.id)) continue; // carrier: not foldable
+          mass += (m.text ?? "").length + thinkingTokenValue(m.thinkingTokens) * 4;
+        }
+        if (mass >= gapMinMass) {
+          candidates.push({ startRef: indexToRef(runStart), endRef: indexToRef(runEnd), mass });
+        }
+        runStart = -1;
+      }
+    }
   }
   // A stranded region is only a GAP if it is genuinely foldable. Re-run the SAME
   // projection the screen/apply use: a region the projection dooms (fatal: splits
   // a turn/pair/run, or nothing foldable) is legitimately unofferable, not a leak.
   // Only a foldable region the funnel still refuses to offer is the dead zone.
-  // Built lazily — healthy sessions pay nothing.
+  // The projection is built lazily — only when a candidate exists does a session
+  // pay the O(n) shared-derivation cost (the candidate scan itself is O(n)).
   const stranded: string[] = [];
   if (candidates.length > 0) {
     const coverage = collectCoverage(state);
     const shared = buildProjectionShared(screenArray, state, config, countTokens);
     const protectedRefs = computeProtectedRefs(screenArray, state, config, countTokens);
-    for (const { region, mass } of candidates) {
+    for (const { startRef, endRef, mass } of candidates) {
       let foldable = false;
       try {
         const proj = projectUnit({
           messages: screenArray,
           state,
           config,
-          startRef: region.startRef,
-          endRef: region.endRef,
+          startRef,
+          endRef,
           preExistingCoverage: coverage,
           protectedMessageIds: protectedRefs,
           shared,
@@ -2244,11 +2277,15 @@ export function assertNoCompressionGap(input: CompressionGapInput): void {
         // consumes active blocks (filteredIds=0) is a guaranteed apply-time
         // no-op the screen legitimately drops — not a gap.
         foldable = proj.fatal === null && proj.filteredIds.length > 0;
-      } catch {
-        foldable = false; // unresolvable boundary = not a foldable gap
+      } catch (e) {
+        // Mirror the screen (#3406 item 9): an unresolvable boundary is an
+        // expected silent skip; any OTHER error is a real fault — let it surface
+        // rather than masking a potential gap behind "not foldable" (rule 0).
+        if (e instanceof BoundaryNotFoundError) foldable = false;
+        else throw e;
       }
       if (foldable)
-        stranded.push(`${region.startRef}–${region.endRef}(${Math.round(mass)}chars)`);
+        stranded.push(`${startRef}–${endRef}(${Math.round(mass)}chars)`);
     }
   }
   if (stranded.length > 0) {
