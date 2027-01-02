@@ -3086,14 +3086,40 @@ const mergeBranch = (
           const a0 = isStr(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
-          if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.lastIndexOf(ac)) };
+          // JS String.prototype.lastIndexOf(search, position): position goes
+          // through ToNumber/ToIntegerOrInfinity (undefined/NaN → +∞,
+          // negative clamps to 0, past-end clamps to length). Fold exactly
+          // when receiver, search and position are compile-time constants; a
+          // symbolic position stays symbolic and degrades LOUDLY instead of
+          // mis-folding to the omitted-position result (#10128).
+          const posNum = ((): number | undefined => {
+            if (args.length < 2) return Infinity;
+            const p = args[1]!;
+            if (p.kind === "undef") return NaN;
+            if (p.kind === "null") return 0;
+            if (p.kind === "bool") {
+              const b = boolConst.get(p.t);
+              return b === undefined ? undefined : (b ? 1 : 0);
+            }
+            if (p.kind === "num") return numC(p.t);
+            if (p.kind === "str") {
+              const s = strConst.get(p.t);
+              return s === undefined ? undefined : Number(s);
+            }
+            return undefined;
+          })();
+          if (rc !== undefined && ac !== undefined && posNum !== undefined) {
+            return { kind: "num", t: num(ctx, rc.lastIndexOf(ac, posNum)) };
+          }
+          if (posNum === undefined) degrade(st, at, "lastIndexOf symbolic position");
           // Symbolic: over-approximate as an integer in [-1, len(recv) - len(a0)]
           // (the JS result range) — consumers compare or slice, both sound
           // under the bound.
           const t = ctx.Real.const(`__lastidx_${lastIdxCounter++}`);
           pushAsum(st, ctx.IsInt(t));
           pushAsum(st, t.ge(num(ctx, -1)));
-          pushAsum(st, t.le(lenR(recv.t).sub(lenR(a0))));
+          const upper = lenR(recv.t).sub(lenR(a0));
+          pushAsum(st, t.le(ctx.If(upper.ge(num(ctx, -1)), upper, num(ctx, -1))));
           return { kind: "num", t: t };
         }
         case "slice":
