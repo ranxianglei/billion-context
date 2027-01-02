@@ -54,7 +54,9 @@ export interface EgressFoldBlockWrite {
  *  followed by the block batch (`block`, null or empty ops = nothing to do).
  *  `guard.baseSeq` is the op_seq the caller's message view was at — same
  *  contract as egressAppendTurn. Returns the stamped message view the tables
- *  now hold (same as egressAppendTurn). */
+ *  now hold (same as egressAppendTurn). nudgeRow0Json (#10288): the row-0
+ *  nudge-column override — the caller passes it only for a plain message turn
+ *  (see egressAppendTurn). */
 export function egressAppendFoldTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -63,9 +65,10 @@ export function egressAppendFoldTurn(
     guard: { baseSeq: number },
     block: EgressFoldBlockWrite | null,
     nudgeJson?: string | null,
+    nudgeRow0Json?: string | null,
 ): EgressViewRow[] {
     return db.transaction(() => {
-        const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson);
+        const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson, nudgeRow0Json);
         if (block !== null && block.ops.length > 0) {
             egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson ?? null, nowMs);
         }

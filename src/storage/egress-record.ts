@@ -363,8 +363,11 @@ export interface EgressOpLogStore {
      *  materialized live view — in ONE transaction (see egressAppendTurn).
      *  Throws EgressConcurrentWriteError when the log moved past `baseSeq`
      *  (nothing written) and EgressStateCorruptError when the log or the
-     *  batch does not replay. Returns the stamped view the tables now hold. */
-    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string): EgressViewRow[];
+     *  batch does not replay. Returns the stamped view the tables now hold.
+     *  nudgeRow0Json (#10288): the row-0 nudge-column override — a pending
+     *  injection record merged onto the batch's FIRST row; undefined = plain
+     *  nudgeJson on every row. */
+    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string, nudgeRow0Json?: string): EgressViewRow[];
     egressStateView(sessionId: string): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
@@ -408,8 +411,11 @@ export interface EgressOpLogStore {
       *  the message batch and the block batch in ONE transaction (either
       *  both commit or neither does). Optional: a shim without it keeps the
       *  two-transaction legacy path (flow append, then best-effort block
-      *  ledger); the production UnifiedStore implements it. */
-    egressAppendFold?(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null, nudgeJson?: string): EgressViewRow[];
+      *  ledger); the production UnifiedStore implements it. nudgeRow0Json
+      *  (#10288): the row-0 nudge-column override — the caller passes it ONLY
+      *  for a plain message turn (foldPlan === null); a real fold passes
+      *  undefined (its first row is a deletion, not a message). */
+    egressAppendFold?(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null, nudgeJson?: string, nudgeRow0Json?: string): EgressViewRow[];
     /** KDD #25 (discussions/7735): the minimal identity row for an
      *  egress-on session — landed from the egress seam on every armed turn
      *  (idempotent upsert; self-heals a deleted row on the next turn).
@@ -1206,6 +1212,105 @@ export function recordEgressFoldDelta(args: {
     }
 }
 
+/** #10288 (owner ask): a nudge-INJECTION record — what the nudge recommended
+ *  at the moment it was injected. The injection happens in the gap AFTER the
+ *  turn's flow batch is booked (the nudge block in src/server/lane-run.ts
+ *  runs after recordEgressLaneTurn), so the injection has no flow row of its
+ *  own: the record is queued at the injection seam (pushNudgeInject) and
+ *  stamped onto the FIRST message flow row written after the injection — the
+ *  next-row rule — as `{...NudgeState, injectRecord}` in that row's nudge
+ *  column. Which turn's batch that is depends on the arm (a normal deferred
+ *  turn rides its own request batch; a passive compress rides the next turn's
+ *  batch) — see docs/egress-plane.md. */
+export interface NudgeInjectRecord {
+    /** The recommended compressible ranges at injection time — the turn's
+     *  NudgeDecision.compressibleRanges, verbatim (mref endpoints + tokens +
+     *  message counts). Empty when the decision carried none. */
+    ranges: unknown[];
+    /** The span the decide arm locked (resolveDecisionRange) — present only
+     *  when the decide arm resolved one (directive / passive arms). */
+    target?: { startRef: string; endRef: string };
+    /** The nudge tier at injection (1 = emergency-capable), null when the
+     *  decision carried none. */
+    tier: number | null;
+    /** The injection arm: "fallback" / "directive" / "advisory" / "passive"
+     *  (the passive-compress arm leaves no nudgeKind — it records "passive").
+     *  A closed union so a future arm cannot silently drift into the web
+     *  renderer (review round 2, issue #10288). */
+    kind: "fallback" | "directive" | "advisory" | "passive";
+    /** Injection timestamp (ms epoch). */
+    at: number;
+    /** The outbound wire protocol the nudge was injected into. */
+    protocol: string;
+}
+
+/** #10288: per-session FIFO of pending injection records. Bounded — a session
+ *  that injects but never appends again cannot grow it forever; the oldest
+ *  record drops with a loud warn (rule 0: no silent loss, rate-limited to one
+ *  warn per session per 60s so a stuck queue cannot spam the log). Lifecycle:
+ *  process-local — a session that injects and is then deleted leaves ≤64
+ *  records behind until restart (plus its rate-limit entry in
+ *  nudgeInjectWarnState, one tiny {at, dropped} object), and a fork does NOT
+ *  carry the queue (egressFork copies flow ROWS). Bounded per session by
+ *  design; no eviction seam is wired (the store has no per-session hook this
+ *  could ride). */
+const NUDGE_INJECT_QUEUE_CAP = 64;
+const nudgeInjectQueue = new Map<string, NudgeInjectRecord[]>();
+const nudgeInjectWarnState = new Map<string, { at: number; dropped: number }>();
+
+/** Queue an injection record (lane-run's injection seam). Gated by the caller
+ *  on the egress plane being on — plane off means no flow rows to ride. */
+export function pushNudgeInject(sessionId: string, record: NudgeInjectRecord): void {
+    let q = nudgeInjectQueue.get(sessionId);
+    if (q === undefined) {
+        q = [];
+        nudgeInjectQueue.set(sessionId, q);
+    }
+    q.push(record);
+    if (q.length > NUDGE_INJECT_QUEUE_CAP) {
+        const dropped = q.length - NUDGE_INJECT_QUEUE_CAP;
+        q.splice(0, dropped);
+        const prev = nudgeInjectWarnState.get(sessionId);
+        const now = Date.now();
+        const total = (prev?.dropped ?? 0) + dropped;
+        if (prev === undefined || now - prev.at >= 60_000) {
+            nudgeInjectWarnState.set(sessionId, { at: now, dropped: 0 });
+            loggerLog("warn", `[acp-egress] nudge-inject queue for session ${sessionId} over cap ${NUDGE_INJECT_QUEUE_CAP} — dropped ${total} oldest record(s) since the last warn (no flow append consumed them)`);
+        } else {
+            prev.dropped = total;
+        }
+    }
+}
+
+/** The head record WITHOUT consuming — the write path peeks before the write
+ *  and shifts only after it lands, so a CAS refusal or a corrupt-batch throw
+ *  leaves the record for the next append. */
+export function peekNudgeInject(sessionId: string): NudgeInjectRecord | undefined {
+    const q = nudgeInjectQueue.get(sessionId);
+    return q === undefined || q.length === 0 ? undefined : q[0];
+}
+
+/** Consume the head record — call ONLY after the stamped write committed. */
+export function takeNudgeInject(sessionId: string): NudgeInjectRecord | undefined {
+    const q = nudgeInjectQueue.get(sessionId);
+    if (q === undefined || q.length === 0) return undefined;
+    const rec = q.shift();
+    if (q.length === 0) {
+        nudgeInjectQueue.delete(sessionId);
+        nudgeInjectWarnState.delete(sessionId);
+    }
+    return rec;
+}
+
+/** Merge an injection record into the batch's nudge JSON: the row-0 column
+ *  becomes `{...NudgeState, injectRecord}`. A corrupt snapshot throws here —
+ *  loud by rule 0, never a silent drop of either half. */
+function mergeNudgeInject(nudgeJson: string | undefined, record: NudgeInjectRecord): string {
+    if (nudgeJson === undefined) return JSON.stringify({ injectRecord: record });
+    const base = JSON.parse(nudgeJson) as Record<string, unknown> | null;
+    return JSON.stringify({ ...(typeof base === "object" && base !== null ? base : {}), injectRecord: record });
+}
+
 /**
  * #8970: the append half of recordEgressTurn, extracted verbatim so the
  * deferred flush (save() at res-done) runs the IDENTICAL write path — same
@@ -1229,6 +1334,25 @@ export function appendEgressTurnBatch(args: {
     nudgeJson: string | undefined;
 }): EgressViewRow[] {
     const { store, sessionId, ops, nowMs, prev } = args;
+    // #10288: a pending nudge-injection record rides the FIRST flow row of
+    // this batch (the next-row rule — the injection has no row of its own).
+    // Peek before the write; the queue shifts only after the write lands, so
+    // a CAS refusal or a corrupt-batch throw leaves the record for the next
+    // append. Since #8312 the appendFold call below IS the single write path
+    // (a block-plane store always has the fold methods), so the record rides
+    // it too — but ONLY when row 0 is a MESSAGE row: `foldPlan === null` AND
+    // the first op is a MESSAGE insert (rid >= 1). A reconcile/re-anchor batch
+    // is D-first (buildReconcileOps puts the orphan-band deletion ahead of the
+    // upserts) and a real fold's first row is a deletion turn — neither stamps
+    // nor consumes (the record rides the next message batch). Review round 2
+    // (issue #10288): the op-type gate closes that D-row hole. Review round 3:
+    // the rid gate (>= 1) makes "MESSAGE row" literal — the system/tools head
+    // rows carry sentinel rids 0/-1, so a head-row insert leading a batch no
+    // longer takes the stamp either.
+    const pendingInject = ops.length > 0 ? peekNudgeInject(sessionId) : undefined;
+    const firstOp = ops[0];
+    const stampable = firstOp !== undefined && firstOp.type === "I" && firstOp.rid >= 1;
+    const row0NudgeJson = pendingInject !== undefined && stampable ? mergeNudgeInject(args.nudgeJson, pendingInject) : undefined;
     // discussions/8312 (the table-as-input-domain flip): with a block ledger
     // present AND a store that supports the fold write, the message batch and
     // the block batch land in ONE transaction — a fold is all-or-nothing (no
@@ -1247,7 +1371,8 @@ export function appendEgressTurnBatch(args: {
         if (ops.length === 0) {
             stamped = prev;
         } else {
-            stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson);
+            stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson, row0NudgeJson);
+            if (row0NudgeJson !== undefined) takeNudgeInject(sessionId);
         }
         if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
         return stamped;
@@ -1263,13 +1388,17 @@ export function appendEgressTurnBatch(args: {
         // "block ledger unreadable → message-only, self-heals next turn" degrade
         // is GONE; computeFoldBlockPlan now propagates a read/diff failure loudly.)
         if (ops.length === 0) return prev;
-        return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson);
+        const stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson, row0NudgeJson);
+        if (row0NudgeJson !== undefined) takeNudgeInject(sessionId);
+        return stamped;
     }
     // 2026-12-22 (rule 0 — 兜底移除): NO message-plane-only degrade on a corrupt
     // block batch. appendFold is the single write path — a rejected block batch
     // (duplicate I / U·D on a missing target) is a bug; rethrow loudly instead of
     // silently retrying the message batch alone and "self-healing" next turn.
-    return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan, args.nudgeJson);
+    const stamped = appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan, args.nudgeJson, foldPlan === null ? row0NudgeJson : undefined);
+    if (row0NudgeJson !== undefined && foldPlan === null) takeNudgeInject(sessionId);
+    return stamped;
 }
 
 /** #10280: the fold pre-flush's recovery write — land a deferred batch whose

@@ -6,6 +6,7 @@ import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPath
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { type EgressFlowRow, type EgressViewRow } from "../storage/egress-state.js";
+import { log as loggerLog } from "../logger.js";
 import { egressStripLeadingTagText } from "../storage/egress-view.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
@@ -1803,8 +1804,12 @@ function egressStateMessageForRef(id: string, ref: string): MessageContentLookup
 
 // #9841: the egress_flow record's log view (the 流水日志 tab) — keyset pages
 // by op_seq (metadata only), one op's payload/bytes on click. The list NEVER
-// carries payload/bytes/nudge: a session's flow log can run to hundreds of
+// carries payload/bytes: a session's flow log can run to hundreds of
 // thousands of rows, and the viewer's first paint must not parse them.
+// #10288: the nudge column IS parsed server-side per row — but only for one
+// bit (the inject flag): the column is a tiny flat ledger, and the snapshot
+// and the ranges themselves stay off the list wire (the point read shows
+// them).
 
 interface EgressFlowRowView {
     opSeq: number;
@@ -1826,6 +1831,11 @@ interface EgressFlowRowView {
     /** #9841 (owner ask): true when the row's message is gone from the live
      *  view — the row renders greyed with a deleted badge. */
     deleted: boolean;
+    /** #10288 (owner ask): true when the row's nudge column carries a
+     *  nudge-injection record (injectRecord) — the row renders with a nudge
+     *  badge; the expansion (point read) shows the recommended ranges. The
+     *  flag is the ONLY nudge data the list wire carries. */
+    nudgeInject?: boolean;
 }
 
 interface EgressFlowPageLookup {
@@ -1848,6 +1858,9 @@ interface EgressFlowOpView {
     createdAt: number;
     payload: string;
     bytes: string | null;
+    /** #10288: the row's nudge-column JSON (raw string, null when empty) —
+     *  the expansion parses it and renders the injectRecord ranges. */
+    nudge: string | null;
     truncated: boolean;
 }
 
@@ -1890,6 +1903,21 @@ export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: 
  *  ride the list wire. */
 function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
     const content = r.bytes !== null ? egressRowContent(r.bytes, r.type, "") : null;
+    // #10288: the nudge column is parsed HERE (server-side) for ONE bit —
+    // whether the row carries a nudge-injection record. The column is a tiny
+    // flat ledger (~100 bytes), so the per-row parse stays far below the
+    // payload/bytes cost the list wire deliberately avoids; the snapshot and
+    // the ranges never ride the list (the point read shows them). An
+    // unparseable column leaves the flag off — the point read shows the raw.
+    let nudgeInject: boolean | undefined;
+    if (r.nudge !== null) {
+        try {
+            const parsed = JSON.parse(r.nudge) as { injectRecord?: unknown } | null;
+            if (parsed !== null && typeof parsed === "object" && parsed.injectRecord !== null && typeof parsed.injectRecord === "object") nudgeInject = true;
+        } catch (err) {
+            loggerLog("warn", `[egress-flow] unparseable nudge column on flow row op_seq ${r.opSeq} — nudgeInject flag left off (the point read shows the raw column): ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
     // #9841 (owner ask): a D row's preview IS its delete range — the payload
     // carries the inclusive rid endpoints; render them in the page's m-ref
     // language (m00003–m0196, one ref when start = end). An unparseable
@@ -1916,6 +1944,7 @@ function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
         direction: r.direction,
         createdAt: r.createdAt,
         deleted: r.deleted,
+        ...(nudgeInject !== undefined ? { nudgeInject } : {}),
         ...(r.rid !== null ? { ref: egressHandoffRef(r.rid) } : {}),
         ...(content !== null
             ? {
@@ -1970,6 +1999,10 @@ export function buildEgressFlowOp(sessionId: string, opSeq: number): EgressFlowO
     if (!op) return { ok: false, reason: "unknown-op" };
     const payloadTruncated = utf8Bytes(op.payload) > BLOCK_CONTENT_MAX_BYTES;
     const bytesTruncated = op.bytes !== null && utf8Bytes(op.bytes) > BLOCK_CONTENT_MAX_BYTES;
+    // #10288: nudge rides the point read too — capped like the rest (a
+    // decision with many ranges can grow the column; the ceiling keeps the
+    // wire honest either way).
+    const nudgeTruncated = op.nudge !== null && utf8Bytes(op.nudge) > BLOCK_CONTENT_MAX_BYTES;
     return {
         ok: true,
         op: {
@@ -1983,7 +2016,8 @@ export function buildEgressFlowOp(sessionId: string, opSeq: number): EgressFlowO
             createdAt: op.createdAt,
             payload: payloadTruncated ? sliceUtf8(op.payload, BLOCK_CONTENT_MAX_BYTES) : op.payload,
             bytes: op.bytes === null ? null : bytesTruncated ? sliceUtf8(op.bytes, BLOCK_CONTENT_MAX_BYTES) : op.bytes,
-            truncated: payloadTruncated || bytesTruncated,
+            nudge: op.nudge === null ? null : nudgeTruncated ? sliceUtf8(op.nudge, BLOCK_CONTENT_MAX_BYTES) : op.nudge,
+            truncated: payloadTruncated || bytesTruncated || nudgeTruncated,
         },
     };
 }
