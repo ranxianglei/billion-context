@@ -139,13 +139,13 @@ test("#5146: GET /__bili/upstreams answers the cross-origin DSH reader with ACAO
     assert.deepEqual(doc.upstreams.map((e) => e.host), ["127.0.0.1:7864"]);
 });
 
-test("#5146: healthy state → empty list, no ACAO without an Origin header (curl/health probes unchanged)", async () => {
+test("#5146: healthy state → empty list; no Origin → the #8791 ACAO * fallback (curl/health probe bodies unchanged)", async () => {
     _resetUpstreamAlertsForTest();
     _resetUpstreamCircuitsForTest();
     const { res, out } = mkRes();
     await handleAdminRoute(mkReq("127.0.0.1"), res, makeCtx());
     assert.equal(out.code, 200);
-    assert.equal(out.headers?.["access-control-allow-origin"], undefined, "no Origin → no ACAO");
+    assert.equal(out.headers?.["access-control-allow-origin"], "*", "no Origin → ACAO * fallback (#8791); curl/health clients ignore the header, the body is unchanged");
     assert.deepEqual(JSON.parse(out.body ?? ""), { upstreams: [] });
 });
 

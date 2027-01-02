@@ -98,10 +98,14 @@ test("embed face echoes access-control-allow-origin for cross-origin pane probes
         assert.match(String(paneLike.contentType ?? ""), /text\/html/, "embed face serves HTML");
         assert.equal(paneLike.acao, "http://127.0.0.1:3080", "probe response must echo the requesting origin so the browser exposes it");
 
-        // Non-browser clients (curl, harness): no Origin header → no echo needed.
+        // Non-browser clients (curl, harness): no Origin header → the #8791
+        // "*" fallback rides along; they ignore it and the HTML body is
+        // unchanged. Same-site cross-port browser probes (the dsh web GUI on
+        // another loopback port) arrive in exactly this shape and need the
+        // header to read the response at all.
         const curlLike = await request(actualPort, { host: trusted });
         assert.equal(curlLike.status, 200);
-        assert.equal(curlLike.acao, undefined, "no Origin → no access-control-allow-origin");
+        assert.equal(curlLike.acao, "*", "no Origin → ACAO * fallback (#8791)");
 
         // The bundled UI's own fetches stay same-origin: echo is exact, not "*".
         const sameHost = await request(actualPort, { host: `localhost:${actualPort}`, origin: `http://localhost:${actualPort}` });

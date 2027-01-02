@@ -7,8 +7,11 @@
 // takeover-dead case hid behind a network error for 10 days.
 //
 // Both directions are pinned (gate discipline #3617): the header is present
-// when a trusted origin is admitted, and ABSENT when the request is same-origin
-// (no trustedOrigin) so we never leak an allow-origin to an untrusted caller.
+// (echoed) when a trusted origin is admitted, and the #8791 `*` fallback when
+// the request carries no Origin at all — same-site cross-port browser probes
+// (the dsh web GUI on another loopback port) arrive in that shape, and the
+// route is loopback + Host + anti-tunnel gated upstream, so `*` never rides a
+// response to an untrusted caller.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -55,12 +58,12 @@ test("plugin-status 404 carries access-control-allow-origin when a trusted origi
     assert.equal(r2.headers["access-control-allow-origin"], ORIGIN, "the bare 404 also echoes the admitted origin");
 });
 
-test("plugin-status 404 omits access-control-allow-origin for a same-origin (untrusted) caller (#6642 negative)", async () => {
+test("plugin-status 404 without an Origin carries the #8791 ACAO * fallback (formerly the #6642 negative)", async () => {
     _resetPluginStateForTest();
     const r = mockRes();
     await handlePluginStatus("never-seen", r.res, deps, false);
     assert.equal(r.status, 404);
     assert.ok(r.body.includes("unknown plugin conversation"));
-    assert.equal(r.headers["access-control-allow-origin"], undefined, "no trusted origin → no allow-origin header (never echoed to an untrusted caller)");
+    assert.equal(r.headers["access-control-allow-origin"], "*", "no Origin → ACAO * fallback (#8791): same-site cross-port browser probes need it; non-browser clients ignore it");
     assert.equal(r.headers["content-type"], "application/json", "content-type is still set");
 });
