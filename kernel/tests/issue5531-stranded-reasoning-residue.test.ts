@@ -5,7 +5,7 @@ import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
 import { collectCoverage, projectUnit } from "../src/unit-projection.js";
-import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
+import { computeIntegrityWithdrawalsWithCompensation } from "../src/turn-integrity.js";
 import type { Config, CoreMessage } from "../src/types.js";
 
 /**
@@ -124,7 +124,9 @@ describe("#5531 gate: a covered call cannot strand its turn's reasoning", () => 
     // Without the invisible set, the covered call reads as kept-visible and
     // the whole turn is withdrawn — this is exactly why the residue was
     // permanent. Pinning the old verdict documents what the fix overrides.
-    const legacy = computeIntegrityWithdrawals(
+    // #10215 方案B: the turn keep now lives in the compensation applied around
+    // the INV2/INV3 gate, so exercise the combined system judgment.
+    const legacy = computeIntegrityWithdrawalsWithCompensation(
       messages,
       new Set(["r", "t"]),
     ).withdrawn;
@@ -133,7 +135,7 @@ describe("#5531 gate: a covered call cannot strand its turn's reasoning", () => 
 
   it("with coverage as invisible, the stranded pair stays foldable", async () => {
     const { messages, state } = await seedReverseSplit();
-    const gate = computeIntegrityWithdrawals(
+    const gate = computeIntegrityWithdrawalsWithCompensation(
       messages,
       new Set(["r", "t"]),
       undefined,

@@ -150,8 +150,13 @@ function compressionRecovery(ctx: RewriteCtx, rejected: Array<{ startRef: string
         const last = ctx.lastNudge;
         if (last?.shouldInject && last.compressibleRanges && last.compressibleRanges.length > 0) {
             const minChars = ctx.config.compress.minCompressRange;
+            // #10215 Finding6: at hard overflow the kernel offers sub-threshold
+            // islands into lastNudge.compressibleRanges (recommend hardOverflow);
+            // the inspection/recovery surface must not re-filter them out, or the
+            // model sees the island in the nudge but not in the retry hint.
+            const hardOverflow = (last.contextUsage ?? 0) >= 1.0;
             const submitGate = (r: CompressibleRangeItem): boolean =>
-                minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
+                minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars;
             const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs).filter((r) => !overlapsRejected(r));
             if (ranges.length > 0) {
                 const formatted = formatRanges(ranges, []).replace(/\s*\n\s*/g, " ");
@@ -894,8 +899,11 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     // Same gates as handleAcpStatus: viability floor + the submit gate's raw char
     // count — never advertise a range the kernel would reject (#847).
     const minChars = ctx.config.compress.minCompressRange;
+    // #10215 Finding6: hard-overflow islands survive the submit gate (same signal
+    // the recommend/offer/fold sides use), so the tail advice matches the offer.
+    const hardOverflow = (ctx.lastNudge?.contextUsage ?? 0) >= 1.0;
     const submitGate = (r: CompressibleRangeItem): boolean =>
-        minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
+        minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars;
     let base: CompressibleRangeItem[];
     let tier: number | null;
     if (ctx.lastNudge) {
@@ -1331,9 +1339,11 @@ function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
         ranges = liveCompressionRanges(ctx)?.ranges;
     }
     const minChars = ctx.config.compress.minCompressRange;
+    // #10215 Finding6: hard-overflow islands are offered, so include them here too.
+    const hardOverflow = (ctx.lastNudge?.contextUsage ?? 0) >= 1.0;
     const out: Array<[number, number]> = [];
     for (const r of ranges ?? []) {
-        if (minChars > 0 && (r.chars ?? r.tokens * 4) < minChars) continue;
+        if (!hardOverflow && minChars > 0 && (r.chars ?? r.tokens * 4) < minChars) continue;
         const s = refToIndex(r.startRef);
         const e = refToIndex(r.endRef);
         if (s !== null && e !== null && s <= e) out.push([s, e]);
@@ -1544,8 +1554,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // weak model digested the dual formats and stopped emitting compress,
         // session 01a2040e). Point the retry at line form only — never
         // advertise the JSON fallback back.
+        // #10215 Problem 1: content-not-array fires when the content string carries
+        // NO 'mNNNNN–mNNNNN' header line — the model wrote a summary body but forgot
+        // the range header (parse-compress-input.ts:250-252, all-headerless entries).
+        // The old hint ("do not JSON-encode anything") misdiagnosed that as JSON
+        // encoding and never named the real fix. Give the TARGETED recovery: prepend
+        // the missing header line and re-send. The parser is NOT weakened — this only
+        // makes the refusal's recovery hint truthful about the one missing piece.
         const notArrayHint = diagnostics.kind === "content-not-array"
-            ? " Your 'content' was not plain line-form text: do not JSON-encode anything — each range starts with a header line 'mNNNNN–mNNNNN optional topic' and its summary markdown on the following lines."
+            ? " Your 'content' is missing its 'mNNNNN–mNNNNN' header line — it reads as a summary body with no range header. PREPEND the header line 'mNNNNN–mNNNNN optional topic' (the mNNNNN refs of the range you are folding; call acp_status for current refs) before that summary and RE-SEND the call. Keep it one plain string — do not JSON-encode anything."
             : "";
         return compressResult(`[Compression FAILED: no valid ranges parsed (kind=${diagnostics.kind}, dropped=${diagnostics.invalidItems}).${why}${notArrayHint} compress takes ONE 'content' STRING holding every range: each block starts with its header line 'mNNNNN–mNNNNN optional topic' followed by that block's summary markdown. startId/endId are mNNNNN message refs from the conversation (call acp_status to see current refs).${recovery.hint}${retry}${guard}${loopGuard}${RETURN_TO_TASK_SUFFIX}]`, "refused", 0, `parse:${diagnostics.kind}`);
     }
@@ -1698,8 +1715,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 retiredIds: retiredRidsOfSession(ctx.session.id),
             });
             if (missing.length > 0) {
-                ctx.log(`[acp-proxy: compress REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the fold view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing was compressed and NO retry is needed — the rows land by the next turn and the fold re-runs automatically. Do NOT re-send this call.]`);
-                return compressResult(`[Compression FAILED — host-side fold view race, not your span: the ledger fold source is missing ${missing.length} stamped row(s) (${missing.slice(0, 5).join(", ")}). Nothing was compressed; do NOT re-send this call — the fold re-runs automatically once the ledger catches up.]`, "refused", 0, "fold-input-incomplete");
+                // #10215 Problem 2: there is NO automatic re-run of a refused fold.
+                // The old receipt promised "the fold re-runs automatically" AND "do
+                // NOT re-send" — a false promise that left the span permanently
+                // unfolded (the model waited for a re-run that never came). The
+                // truthful recovery: the missing rows land by the NEXT turn (the
+                // deferred batch flushes), and the MODEL must re-send the compress
+                // call then. Re-sending again THIS turn fails identically.
+                ctx.log(`[acp-proxy: compress REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the fold view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing was compressed. There is NO automatic re-run: the rows land by the next turn and the model must re-send the compress call then.]`);
+                return compressResult(`[Compression FAILED — host-side fold view race, not your span: the ledger fold source is missing ${missing.length} stamped row(s) (${missing.slice(0, 5).join(", ")}). Nothing was compressed, and this fold does NOT re-run automatically. The missing rows land by the next turn — RE-SEND this compress call on a later turn (or run acp_status once and compress a range it reports as compressible). Re-sending again this same turn fails identically until the ledger catches up.]`, "refused", 0, "fold-input-incomplete");
             }
         }
         // #9635 review (kernel agent, CRITICAL): the #2748 image-note footer and
@@ -1769,6 +1793,13 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             state: ctx.session.state,
             config: ctx.config,
             protectedMessageIds: foldPlan.protectedRefs,
+            // #10215 problem 3: hard-overflow size-gate bypass. The model is
+            // acting on the latest nudge; if that nudge fired at usage >= 100%
+            // (HARD-OVERFLOW), the recommend side offered orphaned sub-threshold
+            // fragments on the same signal, so the apply size gate must accept
+            // them too — otherwise the refused fragment loops forever. Sourced
+            // from lastNudge.contextUsage so offer and fold agree exactly.
+            hardOverflow: (ctx.lastNudge?.contextUsage ?? 0) >= 1.0,
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {

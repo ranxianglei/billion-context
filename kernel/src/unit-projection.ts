@@ -27,11 +27,12 @@ import type { LatestProtected } from "./protected.js";
 import {
   buildIntegrityPre,
   buildIntegrityScope,
-  computeIntegrityWithdrawalsScoped,
+  computeIntegrityWithdrawalsScopedWithCompensation,
 } from "./turn-integrity.js";
 import type {
   IntegrityPre,
   IntegrityScope,
+  IntegrityWithdrawals,
 } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
 import { defaultCountTokens } from "./tokenize.js";
@@ -1004,31 +1005,38 @@ export function buildProjectionShared(
  *  visibility pointers are built once per (messages, invisibleIds) pair
  *  and the per-unit work is bounded by the unit's own span instead of the
  *  whole history. `shared` undefined (single-unit callers) costs exactly
- *  what the unshared path cost before. */
+ *  what the unshared path cost before.
+ *
+ *  #10215 方案B: the gate itself now enforces only INV2 (call/result pairs)
+ *  and INV3 (#9122 run separation); the directional INV1 turn withdrawal was
+ *  removed from it. The all-or-nothing turn keep — a kept-visible tool-call
+ *  keeps its whole turn so it never loses its reasoning run — is restored here
+ *  by running computeKeptCallTurnCompensation to a fixpoint AROUND the gate.
+ *  Both operators are monotone, so this equals the old interleaved
+ *  INV1+INV2+INV3 fixpoint: same withdrawals, no orphaned reasoning, ordinary
+ *  fully-compressible turns still fold their reasoning freely. The gate runs
+ *  first each pass so the compensation sees INV2-kept calls; the loop re-runs
+ *  the gate after a turn keep (a kept call can expose a new INV3 junction).
+ *  Each id is withdrawn once, so the per-pass counts accumulate exactly. */
 function integrityWithdrawals(
   messages: CoreMessage[],
   foldedIds: ReadonlySet<string>,
   shared: ProjectionShared | undefined,
   invisibleIds: ReadonlySet<string> | undefined,
-) {
-  if (shared === undefined) {
-    return computeIntegrityWithdrawalsScoped(
-      messages,
-      foldedIds,
-      undefined,
-      invisibleIds,
-      undefined,
-    );
+): IntegrityWithdrawals {
+  const pre = shared?.integrityPre ?? buildIntegrityPre(messages);
+  let scope: IntegrityScope | undefined;
+  if (shared !== undefined) {
+    scope = shared.integrityScopes.get(invisibleIds);
+    if (scope === undefined) {
+      scope = buildIntegrityScope(messages, invisibleIds);
+      shared.integrityScopes.set(invisibleIds, scope);
+    }
   }
-  let scope = shared.integrityScopes.get(invisibleIds);
-  if (scope === undefined) {
-    scope = buildIntegrityScope(messages, invisibleIds);
-    shared.integrityScopes.set(invisibleIds, scope);
-  }
-  return computeIntegrityWithdrawalsScoped(
+  return computeIntegrityWithdrawalsScopedWithCompensation(
     messages,
     foldedIds,
-    shared.integrityPre,
+    pre,
     invisibleIds,
     scope,
   );

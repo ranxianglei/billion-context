@@ -36,7 +36,7 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-import { computeIntegrityWithdrawals } from "./turn-integrity.js";
+import { computeIntegrityWithdrawalsWithCompensation } from "./turn-integrity.js";
 import { segmentGroups } from "./segment.js";
 import {
   projectUnit,
@@ -486,7 +486,14 @@ export function buildCompressibleRanges(
   // visible) manufactures residue that no later fold may ever take: it is
   // withdrawn here AND rejected at apply, so each growth fold reclaims only
   // the non-residue and the session grows without bound (billion-context#5531).
-  const unfoldedIds = computeIntegrityWithdrawals(
+  // #10215 方案B: the gate now enforces only INV2 (call/result pairs) + INV3
+  // (#9122 run separation); the directional INV1 turn withdrawal was removed.
+  // Restore the all-or-nothing turn keep (a kept-visible call keeps its whole
+  // turn, so it never loses its reasoning run) by running the compensation to
+  // a fixpoint AROUND the gate — same withdrawals as the old interleaved
+  // INV1+INV2+INV3 fixpoint, so advertised ranges stay foldable at apply
+  // (#3236/#9963) while ordinary fully-compressible turns fold their reasoning.
+  const unfoldedIds = computeIntegrityWithdrawalsWithCompensation(
     integritySource ?? messages,
     new Set(compressibleMsgs.map((info) => info.id)),
     undefined,
@@ -669,6 +676,18 @@ function rangeChars(r: CompressibleRange): number {
 export function mergeRangesToThreshold(
   ranges: CompressibleRange[],
   minChars: number,
+  /** #10215 problem 3: at HARD overflow (usage >= 100%) emit the sub-threshold
+   *  islands that the #847 gate would otherwise drop. A refused range orphaned
+   *  by surrounding folds into a < minCompressRange fragment bounded by blocks
+   *  has no legal partner to ride with, so the normal funnel emits nothing for
+   *  it and the session leaks it forever ("No compressible ranges remain" at
+   *  140% usage). Over the window every reclaim counts, so the isolated island
+   *  is offered as-is; the apply-side size gate is bypassed on the SAME
+   *  hardOverflow signal (evaluateCompressRangeGate) so the offer folds instead
+   *  of looping. Normal merging is unchanged — only previously-DROPPED
+   *  sub-threshold remnants are additionally emitted. Below overflow this flag
+   *  is false and the #847 gate is byte-identical. */
+  emitSubThresholdIslands = false,
 ): CompressibleRange[] {
   if (minChars <= 0 || ranges.length === 0) return ranges;
   const result: CompressibleRange[] = [];
@@ -680,9 +699,12 @@ export function mergeRangesToThreshold(
   // gap to reach the threshold, or the emitted span covers non-compressible
   // content (#498). A span-safe gap does NOT close the batch — the span
   // bridges it and apply carves/withdraws the interior (see the header doc).
+  // #10215 problem 3: emitSubThresholdIslands additionally emits the
+  // sub-threshold remnant (hard-overflow reclaim of an orphaned fragment).
   const closeBatch = () => {
     if (batch.length > 0) {
-      if (batchChars >= minChars) result.push(mergeBatch(batch));
+      if (batchChars >= minChars || emitSubThresholdIslands)
+        result.push(mergeBatch(batch));
       batch = [];
       batchChars = 0;
     }
@@ -723,9 +745,14 @@ export function mergeRangesToThreshold(
         batch[0]!.bridgeableGapBefore === true);
     if (contiguous) {
       result[result.length - 1] = mergeBatch([prev, ...batch]);
-    } else if (batchChars >= minChars) {
+    } else if (batchChars >= minChars || emitSubThresholdIslands) {
       result.push(mergeBatch(batch));
     }
+  } else if (batch.length > 0 && emitSubThresholdIslands) {
+    // #10215 problem 3: a lone sub-threshold island with NO preceding batch
+    // (the whole remainder is one orphaned fragment) — normally dropped (#847),
+    // emitted at hard overflow so the refused fragment stays re-foldable.
+    result.push(mergeBatch(batch));
   }
   return result;
 }

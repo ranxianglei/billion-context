@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import {
   buildIntegrityPre,
   buildIntegrityScope,
-  computeIntegrityWithdrawals,
   computeIntegrityWithdrawalsScoped,
+  computeIntegrityWithdrawalsScopedWithCompensation,
+  computeIntegrityWithdrawalsWithCompensation,
 } from "../src/turn-integrity.js";
 import type { CoreMessage } from "../src/types.js";
 
@@ -106,11 +107,15 @@ function runCase(
   const pre = buildIntegrityPre(messages);
   const scope = buildIntegrityScope(messages, invisible);
 
-  const legacy = computeIntegrityWithdrawals(messages, folded, undefined, invisible);
-  const legacyPre = computeIntegrityWithdrawals(messages, folded, pre, invisible);
-  const scoped = computeIntegrityWithdrawalsScoped(messages, folded, pre, invisible, scope);
-  const scopedBare = computeIntegrityWithdrawalsScoped(messages, folded, undefined, invisible, undefined);
-  const scopedCached = computeIntegrityWithdrawalsScoped(messages, folded, pre, invisible, scope);
+  // #10215 方案B: the directional INV1 turn withdrawal moved out of the gate
+  // into the all-or-nothing compensation; the system judgment is gate +
+  // compensation to a fixpoint. Pin that combined judgment (full === scoped)
+  // and its exact hand-derived outcomes — the expected values are unchanged.
+  const legacy = computeIntegrityWithdrawalsWithCompensation(messages, folded, undefined, invisible);
+  const legacyPre = computeIntegrityWithdrawalsWithCompensation(messages, folded, pre, invisible);
+  const scoped = computeIntegrityWithdrawalsScopedWithCompensation(messages, folded, pre, invisible, scope);
+  const scopedBare = computeIntegrityWithdrawalsScopedWithCompensation(messages, folded, undefined, invisible, undefined);
+  const scopedCached = computeIntegrityWithdrawalsScopedWithCompensation(messages, folded, pre, invisible, scope);
 
   const legacyNorm = norm(legacy);
   assert.deepStrictEqual(norm(legacyPre), legacyNorm, label + ": pre is pure");
@@ -216,9 +221,10 @@ const CASES: Case[] = [
   {
     // Pass 1: INV1 stays quiet (the folded call is not "kept" yet), INV2
     // withdraws the split pair tc1+tr1. Pass 2: the stranded call now reads
-    // as kept next to the fold-owned reasoning run -> INV1 withdraws the
-    // whole turn. Two passes, both act; run=0 (no junction fires).
-    label: "multi-pass: INV2 feeds INV1",
+    // as kept next to the fold-owned reasoning run -> the 方案B turn
+    // compensation keeps the whole turn. Two passes, both act; run=0 (no
+    // junction fires).
+    label: "multi-pass: INV2 feeds turn-compensation",
     messages: [reasoning("r1"), toolCall("tc1", "c1"), toolResult("tr1", "c1")],
     folded: new Set(["r1", "tc1"]),
     expected: { withdrawn: ["r1", "tc1", "tr1"], splitTurnCount: 1, splitPairCount: 1, splitRunCount: 0 },
