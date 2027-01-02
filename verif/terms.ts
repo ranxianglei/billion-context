@@ -318,11 +318,29 @@ function bindMethods(ctx: Context): void {
     },
     mod(o) {
       const c = this.ctx ?? ctx;
-      const av = typeof this.c === "number" ? this.c : undefined;
-      const bv = typeof o.c === "number" ? o.c : undefined;
-      if (av !== undefined && bv !== undefined && Number.isInteger(av) && Number.isInteger(bv) && bv !== 0)
-        return lit(c, String(av % bv), "Int", av % bv);
-      return c.app2("mod", this, o, "Int");
+      // SMT-LIB mod is Int-only; a Real-sorted operand can only enter after a
+      // lossless conversion, i.e. when it is an integral constant.
+      const intOf = (t: Term): Term | undefined =>
+        t.sort === "Int" ? t : typeof t.c === "number" && Number.isInteger(t.c) ? c.ToInt(t) : undefined;
+      const a = intOf(this), b = intOf(o);
+      if (a === undefined || b === undefined)
+        throw new TypeError(`mod requires integer operands (got ${this.sort}/${o.sort})`);
+      const av = typeof a.c === "number" ? a.c : undefined;
+      const bv = typeof b.c === "number" ? b.c : undefined;
+      if (bv === 0) throw new TypeError("mod divisor is 0 — JS NaN is not representable");
+      if (av !== undefined && bv !== undefined) return lit(c, String(av % bv), "Int", av % bv);
+      // JS % takes the DIVIDEND's sign; SMT (mod a b) is always non-negative
+      // for b != 0 (0 <= mod(a,b) < |b|; mod(a,0) is underspecified). |a| mod |b| gives the
+      // non-negative magnitude, then the dividend's sign is reapplied.
+      const zero = lit(c, "0", "Int", 0);
+      const nonneg = (t: Term): Term =>
+        typeof t.c === "number" ? lit(c, String(t.c >= 0), "Bool", t.c >= 0) : c.app2(">=", t, zero, "Bool");
+      const negative = (t: Term): Term =>
+        typeof t.c === "number" ? lit(c, String(t.c < 0), "Bool", t.c < 0) : c.app2("<", t, zero, "Bool");
+      const absA = c.If(nonneg(a), a, a.neg());
+      const absB = c.If(nonneg(b), b, b.neg());
+      const r = c.app2("mod", absA, absB, "Int");
+      return c.If(negative(a), r.neg(), r);
     },
     neg() {
       const av = typeof this.c === "number" ? this.c : undefined;

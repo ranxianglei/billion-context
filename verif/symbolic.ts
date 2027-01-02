@@ -2115,8 +2115,10 @@ const mergeBranch = (
               if (bc !== 0 && Number.isInteger(ac) && Number.isInteger(bc) && ac % bc === 0) return { kind: "num", t: num(ctx, ac / bc) };
               return null;
             case ts.SyntaxKind.PercentToken:
-              if (Number.isInteger(ac) && Number.isInteger(bc) && bc !== 0) return { kind: "num", t: num(ctx, ac % bc) };
-              return null;
+              // JS % is exact on any numbers (fractional too) and takes the
+              // dividend's sign; only a zero divisor yields NaN (unrepresentable).
+              if (bc === 0) return null;
+              return { kind: "num", t: num(ctx, ac % bc) };
             case ts.SyntaxKind.LessThanToken: return { kind: "bool", t: bool(ctx, ac < bc) };
             case ts.SyntaxKind.LessThanEqualsToken: return { kind: "bool", t: bool(ctx, ac <= bc) };
             case ts.SyntaxKind.GreaterThanToken: return { kind: "bool", t: bool(ctx, ac > bc) };
@@ -2130,13 +2132,30 @@ const mergeBranch = (
         };
         const f = fold();
         if (f) return f;
+        if (op === ts.SyntaxKind.PercentToken) {
+          degrade(st, at, "remainder by zero (JS NaN)");
+          return { kind: "any" };
+        }
+      }
+      if (op === ts.SyntaxKind.PercentToken) {
+        // At least one operand is symbolic. SMT mod is Int-only and always
+        // non-negative (0 <= mod(a,b) < |b|), so only provably-integral operands get the
+        // exact JS shape (terms.mod builds |a| mod |b| and reapplies a's sign);
+        // everything else degrades rather than emitting a sort-invalid term.
+        if (bc === 0) { degrade(st, at, "remainder by zero (JS NaN)"); return { kind: "any" }; }
+        const aInt = a.sort === "Int" ? a : ac !== undefined && Number.isInteger(ac) ? ctx.ToInt(a) : undefined;
+        const bInt = b.sort === "Int" ? b : bc !== undefined && Number.isInteger(bc) ? ctx.ToInt(b) : undefined;
+        if (aInt === undefined || bInt === undefined) {
+          degrade(st, at, "remainder needs integer operands");
+          return { kind: "any" };
+        }
+        return { kind: "num", t: aInt.mod(bInt) };
       }
       switch (op) {
         case ts.SyntaxKind.PlusToken: return { kind: "num", t: a.add(b) };
         case ts.SyntaxKind.MinusToken: return { kind: "num", t: a.sub(b) };
         case ts.SyntaxKind.AsteriskToken: return { kind: "num", t: a.mul(b) };
         case ts.SyntaxKind.SlashToken: return { kind: "num", t: a.div(b) };
-        case ts.SyntaxKind.PercentToken: return { kind: "num", t: a.mod(b) };
         case ts.SyntaxKind.LessThanToken: return { kind: "bool", t: a.lt(b) };
         case ts.SyntaxKind.LessThanEqualsToken: return { kind: "bool", t: a.le(b) };
         case ts.SyntaxKind.GreaterThanToken: return { kind: "bool", t: a.gt(b) };
