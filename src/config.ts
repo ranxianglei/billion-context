@@ -2678,6 +2678,9 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
+    // #9879: protectedUserPatterns was parseable but missing here, so a misplaced
+    // top-level key got no compress-placement hint.
+    "protectedUserPatterns",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "passiveCompress", "injectTool", "injectNudge",
     "acknowledgePromptsRisk", "absorb", "blockOps", "search",
