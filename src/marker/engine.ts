@@ -104,7 +104,10 @@ function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUser
             // #5812: a latest-user-turn slot that collapses to whitespace was the
             // user's only content (a pasted marker-shaped error line) — restore the
             // original instead of blanking it. Nothing is counted as stripped.
-            if (stripped.length === 0 && opts?.latestUserTurn) return text;
+            // #9924: restore `t` (the anchor-stripped text), not the raw `text`
+            // — the #9036 anchor strip above is unconditional and must not be
+            // discarded by this fail-open return.
+            if (stripped.length === 0 && opts?.latestUserTurn) return t;
             counts.markerLines += countMarkerLines(t);
             t = stripped.length > 0 ? out : " ";
         }
