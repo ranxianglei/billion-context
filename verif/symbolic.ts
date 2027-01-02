@@ -3626,8 +3626,15 @@ const mergeBranch = (
         return { kind: "num", t: ctx.If(f.eq(a[0]), f, f.add(num(ctx, 1))) };
       }
       case "trunc": {
+        const c = numC(a[0]);
+        if (c !== undefined) {
+          const r = Math.trunc(c);
+          return { kind: "num", t: num(ctx, r === 0 ? 0 : r) };
+        }
+        // to_int is floor: negative non-integers need floor+1 (ceil); negative integers stay at floor.
         const tf = ctx.ToReal(ctx.ToInt(a[0]) as never) as Num;
-        return { kind: "num", t: ctx.If(a[0].ge(num(ctx, 0)), tf, tf.add(num(ctx, 1))) };
+        const neg = ctx.If(tf.eq(a[0]), tf, tf.add(num(ctx, 1)));
+        return { kind: "num", t: ctx.If(a[0].ge(num(ctx, 0)), tf, neg) };
       }
       default:
         degrade(st, at, `Math.${meth}`);
