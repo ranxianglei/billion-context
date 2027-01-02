@@ -9,11 +9,13 @@
  *
  * The fix: runCompressLoop emits the receipt anchor on the adapter's REASONING
  * channel (the proven per-turn anchor path, #9036/#9470), which the client
- * persists as a reasoning part and findLastAnchorIndex reads. The visible marker
- * stays heading-only (B#1 intact).
+ * persists as a reasoning part and findLastAnchorIndex reads. B#1 was reversed
+ * (owner 2027-01-02, #10014/#9963): the visible 📦 compress marker also carries
+ * the exact <bili-anchor rid="N"></bili-anchor> line as its last line.
  *
  * Drives the REAL runCompressLoop on an egress session with an openai compress
- * tool call, captures the wire output, and asserts the reasoning anchor frame.
+ * tool call, captures the wire output, and asserts the reasoning anchor frame
+ * and the visible marker anchor line.
  */
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = "/nonexistent-hermetic-9963c.json";
@@ -53,7 +55,7 @@ function hermeticConfig() {
 const frame = (delta: Record<string, unknown>, finishReason?: string) =>
     `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt", choices: [{ index: 0, delta, finish_reason: finishReason ?? null }] })}\n\n`;
 
-test("#9963 Bug C: compress receipt anchor rides the reasoning channel to the client; visible marker stays heading-only (B#1)", async () => {
+test("#9963 Bug C: compress receipt anchor rides the reasoning channel to the client and the visible 📦 marker (B#1 reversed)", async () => {
     const sid = "sess-9963c-receipt-anchor";
     const dir = mkdtempSync(join(tmpdir(), "bili-9963c-"));
     const store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
@@ -92,11 +94,24 @@ test("#9963 Bug C: compress receipt anchor rides the reasoning channel to the cl
             const anchorFrame = reasoningFrames.find((l) => /<bili-anchor rid=\\?"\d+\\?"><\/bili-anchor>/.test(l));
             assert.ok(anchorFrame, "Bug C: a reasoning_content frame must carry the compress receipt <bili-anchor> (got wire: " + wire.slice(0, 600) + ")");
 
-            // B#1: the visible 📦 marker stays heading-only — no anchor in the content frames.
-            const marker = buildVisibilityMarker("compress", "📦 [ACP] Compressed m00001–m00005 → 1 block(s).\n<bili-anchor rid=\"9\"></bili-anchor>");
-            assert.ok(!marker.includes("bili-anchor"), "B#1: buildVisibilityMarker must not leak the anchor into the visible marker");
+            // B#1 REVERSED (owner 2027-01-02, #10014/#9963): the visible 📦 marker
+            // carries the exact receipt anchor line — the client's post-fold
+            // re-anchor cut point.
+            const visibleAnchor = `<bili-anchor rid="9"></bili-anchor>`;
+            const marker = buildVisibilityMarker("compress", `[Compressed m00001–m00005 → 1 block(s).]\n${visibleAnchor}`);
+            assert.equal(
+                marker,
+                `\n📦 [ACP] Compressed m00001–m00005 → 1 block(s).\n${visibleAnchor}\n`,
+                "B#1 reversed: buildVisibilityMarker renders the exact visible receipt anchor line on the compress marker",
+            );
             const contentFrames = wire.split("\n\n").filter((l) => l.startsWith("data: ") && l.includes("📦"));
-            for (const f of contentFrames) assert.ok(!f.includes("bili-anchor"), "B#1: the visible 📦 marker content frame must not carry the anchor");
+            assert.ok(contentFrames.length > 0, "the visible 📦 marker must reach the client as a content frame");
+            const reasoningAnchor = (/<bili-anchor rid="\d{1,15}"><\/bili-anchor>/.exec((JSON.parse(anchorFrame!.slice("data: ".length)) as { choices: Array<{ delta: { reasoning_content: string } }> }).choices[0].delta.reasoning_content) ?? [""])[0];
+            assert.ok(reasoningAnchor, "the reasoning frame carries a well-formed anchor line");
+            for (const f of contentFrames) {
+                const content = (JSON.parse(f.slice("data: ".length)) as { choices: Array<{ delta: { content?: string } }> }).choices[0].delta.content ?? "";
+                assert.ok(content.endsWith(`\n${reasoningAnchor}\n`), "B#1 reversed: the visible 📦 marker content frame ends with the exact receipt anchor line");
+            }
         } finally { globalThis.fetch = origFetch; }
     } finally { store.closeQuietly?.(); rmSync(dir, { recursive: true, force: true }); }
 });
