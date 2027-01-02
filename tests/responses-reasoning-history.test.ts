@@ -456,15 +456,19 @@ test("#9718: preserve native raw items, untagged cross-lane text and signed fore
 });
 
 test("#9963: a final wire stamp on a historical marker preserves local slots", () => {
-    const stamp = '\n<bili-anchor rid="17"></bili-anchor>';
+    const tag = '<bili-anchor rid="17"></bili-anchor>';
     const heading = receipts.compress + " folded at 2027-01-01 20:54:05";
-    const marker = buildVisibilityMarker("compress", heading + stamp);
-    assert.equal(marker, buildVisibilityMarker("compress", heading));
-    for (const text of [marker, buildVisibilityMarker("acp_status", "state\nready")]) {
-        const receipt = { ...progress, content: [{ type: "output_text", text: text + stamp }] };
-        const input = [user, reason("rs_private"), receipt, reason("rs_live"), custom, customOutput];
+    // The stamp used to be appended separately. #10197 puts it on the
+    // marker itself. The reasoning channel can echo the same rid (#10173).
+    const historical = buildVisibilityMarker("compress", heading) + "\n" + tag;
+    const current = buildVisibilityMarker("compress", heading + "\n" + tag);
+    const status = buildVisibilityMarker("acp_status", "state\nready") + "\n" + tag;
+    for (const text of [historical, current, status]) {
+        const receipt = { ...progress, content: [{ type: "output_text", text }] };
+        const anchor = { type: "reasoning", summary: [{ type: "summary_text", text: tag }] };
+        const input = [user, reason("rs_private"), receipt, anchor, reason("rs_live"), custom, customOutput];
         const { msgs, ordered, wire } = replay(input);
-        assert.equal(msgs.length, input.length);
+        assert.equal(msgs.length, 6, "only the standalone unsigned anchor leaves the local history");
         assert.equal(ordered.slots.length, 0);
         assert.deepEqual(wire, [user, reason("rs_live"), custom, customOutput]);
     }
