@@ -162,7 +162,10 @@ test("(b) narrow-read reconstruction deepEquals the pre-drop reference", async (
 
         assert.equal(await turn(store, s), true);
         await store.spillBetweenTurns(s);
+        const revision = s.revisionEpoch;
+        const folded = sessionWeight(s);
         assert.ok((s.blockContents as LazyBlockContents).isDropped);
+        assert.ok(isDroppedMetadata(s.metadata), "weighing must leave metadata folded");
 
         // First touch re-materializes EVERY entry from disk…
         const rebuilt: Record<string, unknown> = {};
@@ -170,10 +173,15 @@ test("(b) narrow-read reconstruction deepEquals the pre-drop reference", async (
         assert.deepEqual(rebuilt, refBlocks, "block contents rebuilt identically from the narrow read");
         assert.equal((s.blockContents as LazyBlockContents).isDropped, false, "materialized for the rest of the burst");
         assert.equal(s.blockContents.size, Object.keys(refBlocks).length);
+        const withBlocks = sessionWeight(s);
+        assert.ok(withBlocks > folded, "the first block read must update the cached weight");
+        assert.ok(isDroppedMetadata(s.metadata), "weighing blocks must leave metadata folded");
 
         // …and metadata re-materializes to the persisted shape.
         void Object.keys(s.metadata);
         assert.deepEqual({ ...s.metadata }, refMeta, "metadata rebuilt identically from the narrow read");
+        assert.ok(sessionWeight(s) > withBlocks, "the first metadata read must update the cached weight");
+        assert.equal(s.revisionEpoch, revision, "re-materialization is not a logical edit");
 
         // A later save persists the SAME full set again (no thinned erase).
         await turn(store, s);
@@ -184,6 +192,13 @@ test("(b) narrow-read reconstruction deepEquals the pre-drop reference", async (
         store.closeQuietly();
         rmrf(dir);
     }
+});
+
+test("the cached weight follows consecutive raw snapshots before markDirty", () => {
+    const s = makeHeavy("rt-snapshot", 0);
+    const full = sessionWeight(s);
+    snapshotMessages(s, rawTail(1));
+    assert.ok(sessionWeight(s) < full, "replacing a raw tail must release the old estimate");
 });
 
 test("(c) hard cap under sustained activity: boundaries drop, in-flight skips, warn throttled", async () => {
@@ -201,7 +216,9 @@ test("(c) hard cap under sustained activity: boundaries drop, in-flight skips, w
             s.inFlight = 1;
             await store.spillBetweenTurns(s);
             s.inFlight = 0;
+            const beforeSpill = sessionWeight(s);
             await store.spillBetweenTurns(s);
+            assert.ok(sessionWeight(s) < beforeSpill, "an idle spill must release the pre-spill estimate");
             assert.ok(s.blockContents instanceof LazyBlockContents && (s.blockContents as LazyBlockContents).isDropped, `boundary ${t}: dropped despite sustained activity`);
             assert.ok(isDroppedMetadata(s.metadata), `boundary ${t}: metadata dropped too`);
             snapshotMessages(s, rawTail(50 + t * 5)); // next turn's fresh tail

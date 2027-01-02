@@ -87,7 +87,7 @@ test("idle save folds metadata to a lazy proxy; access re-materializes the persi
         const keys = Object.keys(readRecord(dir).metadata as object).sort();
         assert.deepEqual(keys, ["biliVersion", "cacheLedger", "effectiveConfig", "foldAnchors", "newKey", "storageMode"]);
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -115,7 +115,7 @@ test("proxy semantics survive the usual record operations after a fold", async (
         const persistedKeys = Object.keys(readRecord(dir).metadata as object).sort();
         assert.ok(persistedKeys.includes("keep") && !persistedKeys.includes("gone"), `delete survived: ${persistedKeys}`);
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });
@@ -138,7 +138,7 @@ test("mid-turn save keeps resident metadata; unrecoverable drop refuses to go em
         const broken = lazyMetadata("no-such-session", { protocol: "openai" }, () => null);
         assert.throws(() => broken.anyKey, /could not be re-materialized/, "missing disk record must fail loudly, not read as empty");
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 });

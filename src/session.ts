@@ -1216,7 +1216,13 @@ const sessions = new Map<string, Session>();
 
 let MAX_SESSIONS = knobMaxSessions();
 let MAX_RESIDENT_BYTES = sessionResidentMaxBytes();
-const residentWeights = new WeakMap<Session, { revision: number; bytes: number }>();
+const residentWeights = new WeakMap<Session, {
+    revision: number;
+    bytes: number;
+    tailFolded: boolean;
+    blocksDropped: boolean;
+    metadataDropped: boolean;
+}>();
 
 // #5782: how long a freshly re-materialized session is exempt from BYTE-budget
 // eviction (see Session.coldLoadedAt). Long enough to ride out an agent work
@@ -1281,10 +1287,18 @@ function deepSizeOf(value: unknown): number {
  * is this resident session right now"). */
 export function sessionWeight(session: Session): number {
     const revision = session.revisionEpoch ?? 0;
+    // An idle spill and the first real read change residency without a
+    // logical edit. Check the shells without loading or retaining their data.
+    const tailFolded = session.lastMessagesFolded === true;
+    const blocksDropped = session.blockContents instanceof LazyBlockContents && session.blockContents.isDropped;
+    const metadataDropped = isDroppedMetadata(session.metadata);
     const cached = residentWeights.get(session);
-    if (cached?.revision === revision) return cached.bytes;
+    if (cached?.revision === revision && cached.tailFolded === tailFolded &&
+        cached.blocksDropped === blocksDropped && cached.metadataDropped === metadataDropped) {
+        return cached.bytes;
+    }
     const bytes = deepSizeOf(session);
-    residentWeights.set(session, { revision, bytes });
+    residentWeights.set(session, { revision, bytes, tailFolded, blocksDropped, metadataDropped });
     return bytes;
 }
 
@@ -1735,6 +1749,8 @@ export function snapshotMessages(session: Session, messages: CoreMessage[]): voi
     if (messages.length > 0) {
         session.lastMessages = messages;
         session.lastMessagesFolded = false;
+        // A fresh raw snapshot can replace another raw tail in the same epoch.
+        residentWeights.delete(session);
         delete session.metadata.handoffResponse;
     }
 }
@@ -2240,6 +2256,9 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     if (!oldestId) return false;
     const s = sessions.get(oldestId)!;
     const graceOverride = isColdLoadGraced(s);
+    // flushSync can fold the live view. #3918 diagnoses the pressure that
+    // triggered eviction, so capture it before the flush and stamp on success.
+    const liveBytes = sessionWeight(s);
     const ok = getStore().flushSync(s);
     if (!ok) {
         // A prior save does not contain the latest mutations. Keep newer
@@ -2247,12 +2266,12 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
-    stampEvictedWeight(oldestId, sessionWeight(s));
+    stampEvictedWeight(oldestId, liveBytes);
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
     // view self-heals only on the next model request). Log it so operators can
     // correlate ctx=0 receipts with the exact moment a session left memory.
-    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${sessionWeight(s)} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
+    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${liveBytes} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
     return true;
 }
 
