@@ -1299,11 +1299,11 @@ export function resolveAnchorSlot(opts: {
     const legitimate = st.egressFlowHasRid?.(sessionId, anchorRid) ?? false;
     if (!legitimate) return { kind: "forged" };
     // Position = the anchor's relations in the FLOW: the fold D-range that
-    // retired it. When several ranges claim it (impossible by construction —
-    // retired rids leave the view and later folds retire only survivors, so
-    // ranges are disjoint), the smallest end is the conservative pick: the
-    // earliest retirement that covers the anchor keeps the most live rows in
-    // the seed.
+    // retired it. Ranges are disjoint by construction (retired rids leave the
+    // view and later folds retire only survivors), so at most one range
+    // claims any rid; the smallest-end tie-break is purely defensive — an
+    // overlapping pair could only arise from divergence, and the earliest
+    // retirement covering the anchor then places the cut at the smallest seed.
     let cover: { start: number; end: number } | undefined;
     for (const range of st.egressFoldRanges?.(sessionId) ?? []) {
         if (range.start <= anchorRid && anchorRid <= range.end) {
@@ -1518,7 +1518,13 @@ export function assembleIncrementalView(opts: {
                 // [coverStart, coverEnd] retired it).
                 if (view.length === 0) {
                     // Legitimate but the live view is empty — there is no live row to cut a
-                    // seed from. Hard fail (rule 0: never a false resolution).
+                    // seed from. Hard fail (rule 0: never a false resolution). Asymmetry
+                    // note (#10137 review): the anchor-lost path PROCEEDS on an empty
+                    // view (its contract is "find ANY usable cut rid" and an empty
+                    // seed is legitimate there — defect 3), while here a legitimate
+                    // rid with an EMPTY view is a state/flow divergence — the flow's
+                    // birth row implies the state row (unreachable in production:
+                    // state rebuilds from flow) — so it fails loud (#9963).
                     log("error", `[incr] anchor rid ${hit.anchorRid} is dead but the live view is empty — hard fail`);
                     throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is dead but the live egress view is empty — there is no live row to seed from (#9963)`);
                 }

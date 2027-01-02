@@ -566,6 +566,12 @@ CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
+-- #10137: partial index for the dead-anchor position probe (egressFoldRanges:
+-- WHERE session_id = ? AND row_type = 'D'). No existing index covers row_type
+-- (idx_egress_flow_type is the CONTENT type) — without this the probe reads
+-- EVERY flow row of the session. One D row per fold; the partial index keeps
+-- the probe a few-row index scan on flows of any size.
+CREATE INDEX IF NOT EXISTS idx_egress_flow_drow ON egress_flow (session_id) WHERE row_type = 'D';
 `;
 
 // egress_debug (wire evidence table, 2026-11-29 owner ruling, renamed
@@ -850,6 +856,16 @@ export function migrateSchema(db: {
     // idempotent step here; a fresh db gets it from the DDL above.
     if (egressCols.length > 0) {
         db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
+    }
+    // #10137: the dead-anchor position probe (UnifiedStore.egressFoldRanges)
+    // reads the session's fold D rows (WHERE session_id = ? AND row_type =
+    // 'D') — no index covers row_type, so without this the probe full-scans
+    // the session's flow rows per dead-anchor probe. Same probe-first
+    // discipline as #9127 above: a db that already carries the new-shape
+    // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
+    // idempotent step; a fresh db gets it from the DDL above.
+    if (egressFlowCols.length > 0) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_flow_drow ON egress_flow (session_id) WHERE row_type = 'D'");
     }
     // #7577: the block lifecycle log — own probe (same discipline, no bump).
     // Usage event stream (owner ruling 2026-11-27): third table of the

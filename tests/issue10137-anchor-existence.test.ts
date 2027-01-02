@@ -279,3 +279,79 @@ test("assemble: #9496 anchor-lost — an ISSUED-but-unlocatable cut rid (no D-ra
         "an issued-but-unlocatable cut rid must hard-fail on the anchor-lost path too (#10137)",
     );
 });
+
+test("assemble: #10137 — a slot whose resident is a HEAD row (carrier-less fold retired everything below the anchor) skips reconcile and self-heals", () => {
+    // #8312-flagged folds book NO carrier (src/egress-fold-booking.ts:343-346).
+    // If such a fold retires everything below the anchor, the cut scan's first
+    // above-range non-carrier row can be view[1] → cutIdx = 0 (system row) →
+    // residentRid = 0 (< 1) → no live row to scope the orphan band → reconcile
+    // skipped with a warn, plain upsert, self-heal on the next save()'s fresh
+    // anchor. The empty seed (defect 3) proceeds — no wedge.
+    const rows = [systemRow("SYS")];
+    const st = mockStore(rows, new Set([1, 2]), [{ start: 1, end: 2 }]);
+    const v = assembleIncrementalView({
+        hit: manualHit(1), st, sessionId: "s", log: LOG(), lastAnchorRid: 2,
+    });
+    assert.ok(v, "assemble proceeds (no wedge)");
+    assert.ok(!v.reconcile, "no resident live row → reconcile skipped (self-heal)");
+    assert.equal(v.seedCount, 0, "the whole prefix was folded — an empty seed is legitimate (defect 3)");
+});
+
+test("assemble: #10137 — a NESTED fold (the covering carrier itself later retired) resolves through the live view; reconcile scopes to the LATEST carrier (slot resident)", () => {
+    // History: rows 1..105 born; fold-one retired [3,4] → carrier C1(101);
+    // fold-two retired [101,105] (C1 + rows 102..105) → carrier C2(106)
+    // spliced at C1's position. The client's dead anchor (3) is covered by
+    // fold-one's range [3,4] — whose carrier C1 is GONE (retired by fold-two).
+    // The resolver scans LIVE rows only, so it lands on C2 (the chain's latest
+    // carrier at that position) and reconcile scopes to C2's rid — the e2e
+    // dead-anchor-with-carrier reconcile pin.
+    const rows: MockRow[] = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "row1text", "req"),
+        coreRow(2, "a2", "assistant", "row2text", "res"),
+        carrierRow(106, "fold2", "nested-fold carrier summary"),
+        coreRow(5, "u5", "user", "row5text", "req"),
+        coreRow(6, "a6", "assistant", "row6text", "res"),
+    ];
+    const issued = new Set([1, 2, 3, 4, 5, 6, 101, 102, 103, 104, 105, 106]);
+    const st = mockStore(rows, issued, [{ start: 3, end: 4 }, { start: 101, end: 105 }]);
+    // Resolver: covering range [3,4] ([101,105] does not cover 3); the first
+    // live NON-CARRIER above it is row 5 → cutIdx = C2's index (3), resident
+    // = C2's rid (106).
+    const slot = resolveAnchorSlot({ view: rows as never, st, sessionId: "s", anchorRid: 3 });
+    assert.deepEqual(slot, { kind: "folded", cutIdx: 3, residentRid: 106, coverStart: 3, coverEnd: 4 });
+    // Assemble: dead anchor 3 behind last-issued 6 → reconcile fires, scoped
+    // to the resident C2(106) — a LIVE row, so buildReconcileOps (which
+    // requires a live anchor row) can scope the orphan band after it.
+    const v = assembleIncrementalView({
+        hit: manualHit(3), st, sessionId: "s", log: LOG(), lastAnchorRid: 6,
+    });
+    assert.ok(v, "assemble proceeds");
+    assert.equal(v.reconcile, true, "dead anchor reconciles (defect 2)");
+    assert.equal(v.reconcileAnchorRid, 106, "reconcile scoped to the LATEST carrier (slot resident), not the dead rid");
+    const seedDump = v.seed.map((m: unknown) => JSON.stringify(m)).join("\n");
+    assert.ok(/nested-fold carrier summary/.test(seedDump), "seed carries the chain's latest carrier");
+    assert.ok(/row1text/.test(seedDump) && /row2text/.test(seedDump), "seed keeps the pre-anchor live rows");
+    assert.ok(!/row5text/.test(seedDump), "post-anchor live rows are NOT in the seed (orphan band's domain)");
+});
+
+test("assemble: #10137 — a FORWARD-dead anchor (rid above every live row) seeds the whole view and proceeds (no reconcile)", () => {
+    // History: rows 1..5 born; the fold retired [3,5]. The client's last-seen
+    // anchor (5) is dead AND above every live rid → nothing lives above the
+    // range → the cut lands at the view end: seed = the whole view, no
+    // reconcile (the anchor is not behind last-issued), proceed.
+    const rows: MockRow[] = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "row1text", "req"),
+        coreRow(2, "a2", "assistant", "row2text", "res"),
+    ];
+    const st = mockStore(rows, new Set([1, 2, 3, 4, 5]), [{ start: 3, end: 5 }]);
+    const slot = resolveAnchorSlot({ view: rows as never, st, sessionId: "s", anchorRid: 5 });
+    assert.deepEqual(slot, { kind: "folded", cutIdx: 2, residentRid: 2, coverStart: 3, coverEnd: 5 });
+    const v = assembleIncrementalView({
+        hit: manualHit(5), st, sessionId: "s", log: LOG(), lastAnchorRid: 5,
+    });
+    assert.ok(v, "assemble proceeds");
+    assert.ok(!v.reconcile, "anchor not behind last-issued → no reconcile");
+    assert.equal(v.seedCount, 2, "seed = the whole live view (both rows precede the anchor's flow position)");
+});

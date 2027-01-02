@@ -3265,9 +3265,12 @@ export class UnifiedStore {
      *  was retired from — the live view (egress_state) cannot answer that (a
      *  fold carrier takes the current max rid while sitting mid-view, so view
      *  rids are not monotonic and a positional scan of the view cannot locate a
-     *  retired anchor). Scans D rows only (one per fold — bounded; never loads
-     *  the whole flow). Malformed / inverted ranges are skipped, mirroring the
-     *  retired-rid expansion convention. */
+     *  retired anchor). Reads ONLY this session's D-row payloads (one per
+     *  fold) through the partial index idx_egress_flow_drow — the
+     *  MATERIALIZATION is bounded and the query plan never touches the rest
+     *  of the flow (#10137 review: without that index this would full-scan
+     *  the session's flow rows). Malformed / inverted ranges are skipped,
+     *  mirroring the retired-rid expansion convention. */
     egressFoldRanges(sessionId: string): Array<{ start: number; end: number }> {
         const rows = this.db
             .prepare(`SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D'`)
