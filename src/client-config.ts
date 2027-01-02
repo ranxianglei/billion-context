@@ -721,7 +721,7 @@ export function parseCodexToml(text: string): CodexConfig {
         if (tableMatch) {
             table = tableMatch[1].trim();
             curProvider = table.startsWith("model_providers.")
-                ? table.slice("model_providers.".length).trim()
+                ? unquoteTomlValue(table.slice("model_providers.".length))
                 : null;
             if (curProvider && !result.providers[curProvider]) {
                 result.providers[curProvider] = {};
