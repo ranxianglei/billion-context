@@ -696,6 +696,20 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     }
     if (a.kind === "undef" && b.kind !== "undef") return mergeVal(cond.not(), b, { kind: "undef" }) === null ? { kind: "any" } : b;
     if (b.kind === "undef" && a.kind !== "undef") return a;
+    // Except scalar returns (the sibling rule to the undef arm above):
+    // `cond ? "a" : null` is a real JS null on one path — dropping the null
+    // arm folds the value to "a" and downstream consumers (join, truthiness)
+    // never see it. Track it as nullUnder on the scalar instead.
+    if (a.kind === "null" && (b.kind === "num" || b.kind === "str" || b.kind === "bool")) {
+      const bn = (b as { nullUnder?: Bool<"main"> }).nullUnder;
+      const nn = bn ? orFold(cond, bn) : cond;
+      return { ...(b as object), nullUnder: nn } as SymVal;
+    }
+    if (b.kind === "null" && (a.kind === "num" || a.kind === "str" || a.kind === "bool")) {
+      const an = (a as { nullUnder?: Bool<"main"> }).nullUnder;
+      const nn = an ? orFold(notFold(cond), an) : notFold(cond);
+      return { ...(a as object), nullUnder: nn } as SymVal;
+    }
     if (a.kind === "null" && b.kind !== "null") return b;
     if (b.kind === "null" && a.kind !== "null") return a;
     if (a.kind !== b.kind) {
@@ -3032,17 +3046,49 @@ const mergeBranch = (
           return { kind: "arr", elems, len: other ? recv.len.add(other.len) : recv.len };
         }
         case "join": {
-          // Only when every element is a concrete/str; else degrade.
-          // part[k] = elems[k] + (sep when more in-bounds elements follow).
-          const sepS = strArgOrEmpty(args[0]);
-          const parts: SymVal[] = [];
-          for (let k = 0; k < recv.elems.length; k++) {
-            const ek = recv.elems[k]!;
-            const withSep: SymVal = isStr(ek) ? { kind: "str", t: ek.t.concat(sepS) } : ek;
-            parts.push(iteVal(recv.len.gt(num(ctx, k + 1)), withSep, ek));
+          const sepArg = args[0];
+          let sepS: Str;
+          if (sepArg === undefined || sepArg.kind === "undef") {
+            sepS = ctx.String.val(",");
+          } else if (isStr(sepArg)) {
+            sepS = sepArg.t;
+          } else if (sepArg.kind === "null") {
+            sepS = ctx.String.val("null");
+          } else if (sepArg.kind === "num" && numC(sepArg.t) !== undefined) {
+            sepS = ctx.String.val(String(numC(sepArg.t)));
+          } else if (sepArg.kind === "bool" && boolConst.get(sepArg.t) !== undefined) {
+            sepS = ctx.String.val(String(boolConst.get(sepArg.t)));
+          } else {
+            degrade(st, at, "join with non-string separator");
+            return { kind: "any" };
           }
-          if (parts.some((p) => !isStr(p))) { degrade(st, at, "join with degraded parts"); return { kind: "any" }; }
-          return parts.reduce<SymVal>((a, b) => (isStr(a) && isStr(b) ? { kind: "str" as const, t: a.t.concat(b.t) } : { kind: "any" as const }), { kind: "str" as const, t: ctx.String.val("") });
+          const parts: Str[] = [];
+          for (let k = 0; k < recv.elems.length; k++) {
+            const inBounds = recv.len.gt(num(ctx, k));
+            const inBoundsC = constBool(inBounds);
+            if (inBoundsC === false) continue;
+            const ek = recv.elems[k]!;
+            let piece: Str;
+            if (ek.kind === "str") {
+              // JS join renders both null and undefined elements as "" — a
+              // scalar carrying a conditional nullish tag (ternary/branch
+              // merge with a null/undefined arm) must keep the guard instead
+              // of folding to its concrete arm.
+              const absent = orFold(
+                (ek as { undefUnder?: Bool<"main"> }).undefUnder,
+                (ek as { nullUnder?: Bool<"main"> }).nullUnder,
+              );
+              piece = absent ? ctx.If(absent, ctx.String.val(""), ek.t) : ek.t;
+            } else if (ek.kind === "null" || ek.kind === "undef") {
+              piece = ctx.String.val("");
+            } else {
+              degrade(st, at, "join with degraded parts");
+              return { kind: "any" };
+            }
+            const withSep = k > 0 ? sepS.concat(piece) : piece;
+            parts.push(inBoundsC === true ? withSep : ctx.If(inBounds, withSep, ctx.String.val("")));
+          }
+          return { kind: "str", t: parts.reduce((a, b) => a.concat(b), ctx.String.val("")) };
         }
         default:
           degrade(st, at, `array method .${m}`);
@@ -3278,9 +3324,6 @@ const mergeBranch = (
     degrade(st, at, `method .${m} on ${recv.kind}`);
     return { kind: "any" };
   };
-
-  const strArgOrEmpty = (v: SymVal | undefined): Str =>
-    v && isStr(v) ? v.t : ctx.String.val("");
 
   const countTrueBelow = (bs: Bool<"main">[], k: number): Num => {
     let acc = num(ctx, 0);
