@@ -3090,17 +3090,20 @@ async function forwardCapturedInner(
                     // old in-memory re-render stamped fresh acp tags (dir defaulted to
                     // req) over rows the ledger had booked dir=res, so every fold/no-op
                     // round rewrote the frozen prefix (one cache miss per compress). The
-                    // compress receipt is booked as a durable row before this refresh
-                    // (see runCompressLoop), so it rides the served view and the
-                    // next turn serves the identical bytes. The current loop round's
-                    // own output (acp_loop_* reasoning/text) is not booked yet (deferred
-                    // to res-done) and rides on top — including the compress
-                    // call/result frames, which are ephemeral and NEVER booked
-                    // (owner ruling 2027-01-03, #10297): booking them stored the fold
-                    // summary a second time (the acp_summary carrier / receipt row IS
-                    // the durable tail, KDD #7). They ride only this re-request; the
-                    // next turn serves the ledger view without them — a one-time
-                    // tail re-pay per compress event, the pre-#10210 status quo.
+                    // compress output is booked before this refresh (see runCompressLoop)
+                    // — a durable STUB pair for fold/no-op/refused results, a receipt row
+                    // for FAILED ones — so it rides the served view and the next turn
+                    // serves the identical bytes. The current loop round's own output
+                    // (acp_loop_* reasoning/text) is not booked yet (deferred to res-done)
+                    // and rides on top — including the compress call/result frames, which
+                    // stay ephemeral on the wire: the durable tail is the booked STUB pair
+                    // (acp_stub_tc_ / acp_stub_tool_ — fixed pointer args + the real
+                    // result, #10297/#10210). Booking the FULL frames stored the fold
+                    // summary a second time (the acp_summary carrier is the summary's
+                    // durable home, KDD #7); the stub keeps the tail byte-stable with
+                    // zero summary. The frames ride only this re-request; the next turn
+                    // serves the ledger view with the stub pair in their place —
+                    // byte-identical, no tail re-pay.
                     let viewed: BiliMessage[] = [];
                     let servedFromLedger = false;
                     if (egMode) {

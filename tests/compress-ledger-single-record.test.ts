@@ -5,11 +5,12 @@
 // ("重复压缩记录重复存储"), every served request paid the full summary a second
 // time, and the rows accumulated forever (covered ranges never retire them).
 // This test pins the ledger + wire shape: one fold = exactly one summary copy
-// (the acp_summary carrier), no compress tool-call/tool-result rows booked, the
-// no-op receipt booked once, and the wire never ACCUMULATES the summary — the
-// fold round's own re-request legitimately carries it twice (booked carrier +
-// the model's ephemeral compress tool-call arguments riding on top, #9882's
-// contract), every later served body carries it at most once.
+// (the acp_summary carrier), the durable compress rows are STUB pairs (fixed
+// pointer args + the real result — byte-stable tail per #10210, zero summary),
+// the no-op text is stored once (its stub tool row — no separate receipt row,
+// that was the double-text), and the wire never carries the summary twice: the
+// stub pair replaces the full frames on the wire (#9882: the re-request still
+// carries the executed compress tool_result, under the model's real callId).
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -44,7 +45,7 @@ const SUMMARY_TEXT = "This fold compresses the first turn exchange";
 let foldIssued = false;
 let noopIssued = false;
 
-test("one compress fold stores the summary exactly once (no tool-call frame rows)", async () => {
+test("one compress fold stores the summary exactly once (durable stub pair, no full frames)", async () => {
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
@@ -59,7 +60,13 @@ test("one compress fold stores the summary exactly once (no tool-call frame rows
             let foldArgs: string | undefined;
             if (turn === FOLD_TURN && !foldIssued) {
                 foldIssued = true;
-                foldArgs = JSON.stringify({ content: [{ ...FOLD_RANGE, topic: "turn 1", summary: SUMMARY_TEXT + ": the user request, the assistant reply and the shell tool output, keeping the key decisions." }] });
+                // The stored summary must EXCEED the receipt fingerprint's reach
+                // (head 30 + " … " + tail 100 ≈ 131 chars, src/stream.ts
+                // summaryFingerprintLine): above that the fingerprint can never
+                // contain it verbatim, so the "summary stored once" assertions
+                // below pin a real guarantee — a ≤131-char summary WOULD fit the
+                // excerpt (bounded per block, see the core.ts comment).
+                foldArgs = JSON.stringify({ content: [{ ...FOLD_RANGE, topic: "turn 1", summary: SUMMARY_TEXT + ": the user request, the assistant reply and the shell tool output, keeping the key decisions, the exact file paths and error strings, and the version numbers and thresholds later turns need to verify the fold was stored intact." }] });
             }
             // NOOP_TURN: re-compress the SAME already-folded range -> idempotent
             // "applied" no-op (#9963 covered retry), folds nothing.
@@ -128,40 +135,45 @@ test("one compress fold stores the summary exactly once (no tool-call frame rows
         await Promise.allSettled([once(server, "close"), once(upstream, "close")]);
     }
 
-    // --- Ledger shape: the fold booked exactly ONE summary copy. ---
+    // --- Ledger shape: ONE summary copy + a durable STUB pair per compress event. ---
     const egStore = store.egressOpLogStore();
     assert.ok(egStore, "unified egress lane must be live for this regression to be meaningful");
     const view = egStore.egressStateView(sessionId);
     assert.ok(view.some((r) => r.bytes.includes(SUMMARY_TEXT)), "the fold carrier must be booked");
-    // (1) No compress tool-call / tool-result frame rows — the bug's two extra rows.
+    // (1) The booked compress rows are STUBS: the bug's double store was booking
+    // the model's FULL arguments (which carry the summary). Stub rows must not.
     const toolRows = view.filter((r) => {
         try { const b = JSON.parse(r.bytes) as { toolName?: string }; return b.toolName === "compress"; } catch { return false; }
     });
-    assert.equal(toolRows.length, 0, `compress tool-call/tool-result frames must not be booked; found rids: ${toolRows.map((r) => r.rid).join(", ")}`);
+    const summaryToolRows = toolRows.filter((r) => r.bytes.includes(SUMMARY_TEXT));
+    assert.equal(summaryToolRows.length, 0, `compress tool rows must not carry the fold summary; found rids: ${summaryToolRows.map((r) => r.rid).join(", ")}`);
+    // The stub pair IS booked (byte-stable tail, #10210): fold + no-op → ≥2 pairs.
+    const stubTcRows = toolRows.filter((r) => r.bytes.includes("archived in the block ledger"));
+    assert.ok(stubTcRows.length >= 2, `the durable stub pair must be booked (fold + no-op → ≥2 stub tc rows); found ${stubTcRows.length} of ${toolRows.length} compress rows`);
     // (2) The fold summary lives in exactly ONE ledger row (the acp_summary carrier).
     const summaryRows = view.filter((r) => r.bytes.includes(SUMMARY_TEXT));
     assert.equal(summaryRows.length, 1, `fold summary must be stored once; found in rids: ${summaryRows.map((r) => r.rid).join(", ")}`);
-    // (3) The no-op receipt is booked exactly once (durable receipt row, no frames).
-    // buildVisibilityMarker renders it as "📦 [ACP] Compression no-op: …" (bracket stripped).
+    // (3) The no-op text is stored exactly ONCE — its stub tool row (the real
+    // result). No separate receipt row for no-ops anymore: that was the
+    // double-text (receipt row + ephemeral tool frame, owner report 2027-01-03).
     const noopRows = view.filter((r) => r.bytes.includes("Compression no-op"));
-    assert.equal(noopRows.length, 1, `no-op receipt must be stored once; found in rids: ${noopRows.map((r) => r.rid).join(", ")}`);
+    assert.equal(noopRows.length, 1, `no-op text must be stored once; found in rids: ${noopRows.map((r) => r.rid).join(", ")}`);
 
-    // --- Wire shape (#10297, frames ride ephemerally, never booked). ---
-    // The fold round's OWN re-request legitimately carries the summary twice: the
-    // booked carrier plus the model's compress tool-call arguments riding on top
-    // (#9882: "the re-request carries the executed compress tool_result"). Every
-    // OTHER served body must carry it at most once, and the LAST body must carry
-    // it at most once — that is the accumulation net: booking the frames (the
-    // #10210 shape this PR removes) would make every body from the fold onward
-    // carry the summary twice, forever.
+    // --- Wire shape: the stub pair rides the re-request; summary NEVER doubles. ---
+    // (#9882: "the re-request carries the executed compress tool_result" — under
+    // the model's real callId, as the stub pair.) The summary lives only in the
+    // carrier, so NO served body may carry it twice — the accumulation net: the
+    // #10210 frame-booking shape would make every body from the fold onward
+    // carry it twice, forever.
+    const bodies = captured.map((b) => JSON.parse(b) as { messages: Array<Record<string, unknown>> });
     const doubleWire: number[] = [];
-    for (let i = 0; i < captured.length; i++) {
-        const ms = (JSON.parse(captured[i]!) as { messages: unknown[] }).messages;
-        const hits = ms.filter((m) => JSON.stringify(m).includes(SUMMARY_TEXT)).length;
+    for (let i = 0; i < bodies.length; i++) {
+        const hits = bodies[i]!.messages.filter((m) => JSON.stringify(m).includes(SUMMARY_TEXT)).length;
         if (hits > 1) doubleWire.push(i);
     }
-    assert.ok(doubleWire.length <= 1, `more than one served body carried the summary twice (frames leaking into the steady view?): bodies ${doubleWire.join(", ")}`);
-    const lastMs = (JSON.parse(captured[captured.length - 1]!) as { messages: unknown[] }).messages;
-    const lastHits = lastMs.filter((m) => JSON.stringify(m).includes(SUMMARY_TEXT)).length;
-    assert.ok(lastHits <= 1, `the last served body still carries the summary ${lastHits}× — frames are accumulating across turns (booked again?)`);
+    assert.equal(doubleWire.length, 0, `no served body may carry the summary twice (the stub pair replaces the full frames on the wire); bodies: ${doubleWire.join(", ")}`);
+    // The exchange rides the wire as the stub pair: real receipt (tool row) +
+    // pointer args (assistant tool-call).
+    assert.ok(bodies.some((b) => b.messages.some((m) => m.role === "tool" && JSON.stringify(m).includes("[Compressed m00002"))), "the fold receipt must ride the wire as the stub tool row (#9882)");
+    assert.ok(bodies.some((b) => b.messages.some((m) => JSON.stringify(m).includes("archived in the block ledger"))), "the stub tool-call (pointer args) must ride the wire");
 });
