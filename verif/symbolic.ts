@@ -1903,6 +1903,10 @@ const mergeBranch = (
       return v ?? { kind: "undef" };
     }
     if (obj.kind === "null" || obj.kind === "undef") return { kind: "undef" };
+    if (obj.kind === "any") {
+      degrade(st, at, `member .${name} on any`);
+      return { kind: "any" };
+    }
     return bad(at, `member on ${obj.kind}`);
   };
 
@@ -3236,15 +3240,45 @@ const mergeBranch = (
           return { kind: "str", t: ctx.If(need, chosen!.concat(recv.t), recv.t) };
         }
         case "split": {
-          // Concrete fast-path: str.split("") → the array of single chars
-          // (module-init char permutation loops use exactly this). Symbolic
-          // split stays unsupported (string theory has no split).
-          const sepC = isStr(args[0]) ? strConst.get(args[0].t) : undefined;
+          // JS String.prototype.split: fold exactly when the receiver,
+          // separator and limit are compile-time constants. The real JS call
+          // applies JS's own coercions and regex semantics, so every constant
+          // shape agrees with node — "" separator, empty receiver, absent
+          // separator, no-match single-element array and limit included.
           const recvC2 = strConst.get(recv.t);
-          if (recvC2 !== undefined && sepC === "") {
-            const chars = [...recvC2].map((ch) => ({ kind: "str" as const, t: ctx.String.val(ch) }));
-            return { kind: "arr", elems: chars, len: num(ctx, chars.length) };
+          const jsConst = (v: SymVal | undefined): { known: boolean; value: unknown } => {
+            if (v === undefined || v.kind === "undef") return { known: true, value: undefined };
+            if (v.kind === "null") return { known: true, value: null };
+            if (v.kind === "num") {
+              const c = numC(v.t);
+              return c === undefined ? { known: false, value: undefined } : { known: true, value: c };
+            }
+            if (v.kind === "bool") {
+              const b = boolConst.get(v.t);
+              return b === undefined ? { known: false, value: undefined } : { known: true, value: b };
+            }
+            if (v.kind === "str") {
+              const c = strConst.get(v.t);
+              return c === undefined ? { known: false, value: undefined } : { known: true, value: c };
+            }
+            if (isObj(v) && v.fields.has("__regex")) {
+              if (v.fields.has("__regexCtor")) return { known: false, value: undefined };
+              const raw = strConst.get((v.fields.get("__regex")! as { kind: "str"; t: Str }).t);
+              const m = raw !== undefined ? /^\/(.*)\/([a-z]*)$/.exec(raw) : null;
+              if (!m) return { known: false, value: undefined };
+              try { return { known: true, value: new RegExp(m[1]!, m[2]) }; } catch { return { known: false, value: undefined }; }
+            }
+            return { known: false, value: undefined };
+          };
+          const sep = jsConst(args.length >= 1 ? args[0] : undefined);
+          const lim = jsConst(args.length >= 2 ? args[1] : undefined);
+          if (recvC2 !== undefined && sep.known && lim.known) {
+            const parts = recvC2
+              .split(sep.value as string | RegExp, lim.value as number | undefined)
+              .map((ch) => ({ kind: "str" as const, t: ctx.String.val(ch) }));
+            return { kind: "arr", elems: parts, len: num(ctx, parts.length) };
           }
+          degrade(st, at, "String.prototype.split with non-constant operand");
           return { kind: "any" };
         }
         default:
@@ -3582,7 +3616,13 @@ const mergeBranch = (
       // regex carried as an object; .test/.replace on it use the anchored-
       // prefix over-approximation at the call sites (see callMethod).
       const p0 = call.arguments?.[0];
-      return { kind: "obj", fields: new Map([["__regex", p0 ? evalExpr(p0, frame, st, depth) : { kind: "str", t: ctx.String.val("") }]]) };
+      return {
+        kind: "obj",
+        fields: new Map([
+          ["__regex", p0 ? evalExpr(p0, frame, st, depth) : { kind: "str", t: ctx.String.val("") }],
+          ["__regexCtor", { kind: "bool", t: ctx.Bool.val(true) }],
+        ]),
+      };
     }
     if (name === "Error" || name === "RangeError" || name === "TypeError") {
       return { kind: "obj", fields: new Map([["message", call.arguments?.[0] ? evalExpr(call.arguments[0], frame, st, depth) : { kind: "str", t: ctx.String.val("") }]]) };
