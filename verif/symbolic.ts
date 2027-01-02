@@ -203,20 +203,26 @@ function constBool(t: Bool<"main"> | null | undefined): boolean | null {
 
 
 function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
-  // undefUnder: a scalar that is `return undefined` on some path is falsy
-  // on that path — the guard condition must survive truthiness reads.
-  const uuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
-  if (uuNum) {
-    const core = truthyCore(ctx, v);
-    if (core === null) return null;
-    const tc = boolConst.get(uuNum);
-    const uuOk = tc === undefined ? uuNum.not() : bool(ctx, !tc);
-    // inline and-fold (module scope has no andFold)
-    const okC = boolConst.get(uuOk), coreC = boolConst.get(core);
-    if (okC === true) return core;
-    if (okC === false || coreC === false) return bool(ctx, false);
-    if (coreC === true) return uuOk;
-    return uuOk.and(core);
+  // undefUnder/nullUnder: a scalar that is `return undefined` / null on some
+  // path is falsy on that path — the guard condition must survive truthiness.
+  const tags: Array<Bool<"main"> | undefined> = (v.kind === "num" || v.kind === "str" || v.kind === "bool")
+    ? [(v as { undefUnder?: Bool<"main"> }).undefUnder, (v as { nullUnder?: Bool<"main"> }).nullUnder]
+    : [];
+  if (tags.some((t) => t !== undefined)) {
+    let out = truthyCore(ctx, v);
+    if (out === null) return null;
+    for (const tag of tags) {
+      if (tag === undefined) continue;
+      const tc = boolConst.get(tag);
+      const ok = tc === undefined ? tag.not() : bool(ctx, !tc);
+      // inline and-fold (module scope has no andFold)
+      const okC = boolConst.get(ok), outC = boolConst.get(out);
+      if (okC === true) continue;
+      if (okC === false || outC === false) return bool(ctx, false);
+      if (outC === true) out = ok;
+      else out = ok.and(out);
+    }
+    return out;
   }
   return truthyCore(ctx, v);
 }
@@ -638,7 +644,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       //   mergeValStrict(cond, null, obj) → nullUnder = cond
       const side = aIsObj ? notFold(cond) : cond;
       const prev = (objSide as { nullUnder?: Bool<"main"> }).nullUnder;
-      const tag = prev ? orFold(prev, side) : side;
+      const tag = prev ? orFold(side, andFold(notFold(side), prev)) : side;
       return objSide.kind === "obj"
         ? { kind: "obj", fields: objSide.fields, presence: objSide.presence, nullUnder: tag }
         : { kind: "arr", elems: objSide.elems, len: objSide.len, nullUnder: tag };
@@ -654,10 +660,14 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const scalarIsA = a === scalarSide;
         const side = scalarIsA ? notFold(cond) : cond; // undefined exactly when side
         const isNullTag = nullish.kind === "null";
-        const prev = isNullTag ? (scalarSide as { nullUnder?: Bool<"main"> }).nullUnder : (scalarSide as { undefUnder?: Bool<"main"> }).undefUnder;
-        const tag = prev ? orFold(prev, side) : side;
+        const oN = (scalarSide as { nullUnder?: Bool<"main"> }).nullUnder;
+        const oU = (scalarSide as { undefUnder?: Bool<"main"> }).undefUnder;
+        const otherSide = notFold(side);
+        const nullTag = orFold(isNullTag ? side : undefined, oN ? andFold(otherSide, oN) : undefined);
+        const undefTag = orFold(isNullTag ? undefined : side, oU ? andFold(otherSide, oU) : undefined);
         const base: Record<string, unknown> = { kind: scalarSide.kind, t: scalarSide.t };
-        base[isNullTag ? "nullUnder" : "undefUnder"] = tag;
+        if (nullTag !== undefined) base.nullUnder = nullTag;
+        if (undefTag !== undefined) base.undefUnder = undefTag;
         return base as unknown as SymVal;
       }
     }
@@ -912,6 +922,65 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     }
     if (a.kind === "undef" && b.kind === "undef") return a;
     return mergeVal(cond, a, b);
+  };
+
+  // #10125 — ternary with a symbolic condition: mergeVal's null/undefined-
+  // loses rule erased the nullish arm, so `(c ? null : 5) === null` folded to
+  // const false. Keep the arm on the existing nullUnder/undefUnder tags where
+  // they model it exactly; a pair the tags cannot represent (obj/arr vs
+  // undefined, null vs undefined, nullish vs non-scalar) degrades LOUDLY.
+  const ternaryVal = (st: RunState, node: ts.Node, cond: Bool<"main">, a: SymVal, b: SymVal): SymVal => {
+    if (a === b) return a;
+    const aNullish = a.kind === "null" || a.kind === "undef";
+    const bNullish = b.kind === "null" || b.kind === "undef";
+    if (aNullish || bNullish) {
+      if (aNullish && bNullish) {
+        if (a.kind === b.kind) return a;
+        degrade(st, node, `ternary cannot represent ${a.kind}/${b.kind} branches`);
+        return { kind: "any" };
+      }
+      const nullish = aNullish ? a : b;
+      const other = aNullish ? b : a;
+      const side = aNullish ? cond : notFold(cond);
+      const isNull = nullish.kind === "null";
+      const scalar = other.kind === "num" || other.kind === "str" || other.kind === "bool";
+      if (scalar || (isNull && (other.kind === "obj" || other.kind === "arr"))) {
+        const oN = (other as { nullUnder?: Bool<"main"> }).nullUnder;
+        const oU = (other as { undefUnder?: Bool<"main"> }).undefUnder;
+        const otherSide = notFold(side);
+        const nullTag = orFold(isNull ? side : undefined, oN ? andFold(otherSide, oN) : undefined);
+        const undefTag = orFold(isNull ? undefined : side, oU ? andFold(otherSide, oU) : undefined);
+        const out: Record<string, unknown> = { ...(other as object) };
+        if (nullTag !== undefined) out.nullUnder = nullTag; else delete out.nullUnder;
+        if (undefTag !== undefined) out.undefUnder = undefTag; else delete out.undefUnder;
+        return out as unknown as SymVal;
+      }
+      degrade(st, node, `ternary cannot represent ${nullish.kind}/${other.kind} branches`);
+      return { kind: "any" };
+    }
+    const merged = iteVal(cond, a, b);
+    const tagOf = (v: SymVal): { n?: Bool<"main">; u?: Bool<"main"> } =>
+      (v.kind === "num" || v.kind === "str" || v.kind === "bool" || v.kind === "obj" || v.kind === "arr")
+        ? { n: (v as { nullUnder?: Bool<"main"> }).nullUnder, u: (v as { undefUnder?: Bool<"main"> }).undefUnder }
+        : {};
+    const ta = tagOf(a), tb = tagOf(b);
+    const nullTag = orFold(
+      ta.n ? andFold(cond, ta.n) : undefined,
+      tb.n ? andFold(notFold(cond), tb.n) : undefined,
+    );
+    const undefTag = orFold(
+      ta.u ? andFold(cond, ta.u) : undefined,
+      tb.u ? andFold(notFold(cond), tb.u) : undefined,
+    );
+    if (nullTag === undefined && undefTag === undefined) return merged;
+    if (merged.kind !== "num" && merged.kind !== "str" && merged.kind !== "bool" && merged.kind !== "obj" && merged.kind !== "arr") {
+      degrade(st, node, `ternary merges ${a.kind}/${b.kind} branches with nullish tags`);
+      return { kind: "any" };
+    }
+    const out: Record<string, unknown> = { ...(merged as object) };
+    if (nullTag !== undefined) out.nullUnder = nullTag; else delete out.nullUnder;
+    if (undefTag !== undefined) out.undefUnder = undefTag; else delete out.undefUnder;
+    return out as unknown as SymVal;
   };
 
   /** JS ?: on symbolic values. */
@@ -1640,7 +1709,7 @@ const mergeBranch = (
       if (cb === false) return evalExpr(expr.whenFalse, frame, st, depth);
       const a = evalExpr(expr.whenTrue, frame, st, depth);
       const b = evalExpr(expr.whenFalse, frame, st, depth);
-      return iteVal(c, a, b);
+      return ternaryVal(st, expr, c, a, b);
     }
     if (ts.isTemplateExpression(expr)) {
       const parts: SymVal[] = [{ kind: "str", t: ctx.String.val(expr.head.text) }];
@@ -2203,14 +2272,14 @@ const mergeBranch = (
       const taggedSide = scalar ?? objSide;
       const other = taggedSide === l ? r : l;
       if (taggedSide && (other.kind === "undef" || other.kind === "null")) {
-        const uu = (taggedSide as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }).undefUnder
-          ?? (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
-        if (uu) {
-          const kindMatch = other.kind === "undef" ? (taggedSide as { undefUnder?: unknown }).undefUnder !== undefined : (taggedSide as { nullUnder?: unknown }).nullUnder !== undefined;
-          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
-            return { kind: "bool", t: kindMatch ? uu : bool(ctx, false) };
-          }
-          return { kind: "bool", t: kindMatch ? notFold(uu) : bool(ctx, true) };
+        const vu = (taggedSide as { undefUnder?: Bool<"main"> }).undefUnder;
+        const vn = (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
+        if (vu || vn) {
+          const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+          const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+          const tag = loose ? orFold(vu, vn) : other.kind === "null" ? vn : vu;
+          const result = tag ?? bool(ctx, false);
+          return { kind: "bool", t: isEq ? result : notFold(result) };
         }
       }
     }
