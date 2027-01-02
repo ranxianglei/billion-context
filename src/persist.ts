@@ -3183,6 +3183,20 @@ export class SessionStore {
         }
     }
 
+    /** In SQLite-only mode an attempted write is not a durability proof.
+     *  Dual writers still have the envelope and async backends only enqueue. */
+    private recordRows(id: string, ...args: Parameters<UnifiedShadow["record"]>): void {
+        const shadow = this.shadow;
+        if (!shadow) return;
+        const committed = shadow.record(...args);
+        if (this.writerOffActive() && !shadow.isAsyncBackend && committed !== true) {
+            this.durabilityArms.delete(id);
+            this.durableRevision.delete(id);
+            this.lastSaveLanded.set(id, false);
+            throw new Error("SQLite session write did not commit");
+        }
+    }
+
     private guardedBuild(session: Session): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
@@ -3206,7 +3220,7 @@ export class SessionStore {
                 // re-ingests forever. buildRecord omits it, so the disk file
                 // never carries it.
                 const payload = session.decompositionLog;
-                if (payload !== undefined) session.decompositionLog = undefined;
+
                 // #2960 ⑤: the table holds the RAW tail (full fidelity); the
                 // envelope keeps its bounded folded view for legacy readers.
                 // ②a caveat: once foldResidentTail has folded the resident
@@ -3221,11 +3235,12 @@ export class SessionStore {
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
-                    this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+                    this.recordRows(session.id, payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                             : undefined);
                 }
+                if (payload !== undefined && session.decompositionLog === payload) session.decompositionLog = undefined;
                 this.noteOwnCommit(session.id, record);
                 return record;
             }
@@ -3245,7 +3260,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session)) this.recordRows(session.id, disk);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3401,18 +3416,19 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                this.recordRows(session.id, disk);
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
             const payload = session.decompositionLog;
-            if (payload !== undefined) session.decompositionLog = undefined;
+
             const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-            this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+            this.recordRows(session.id, payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                     : undefined);
+            if (payload !== undefined && session.decompositionLog === payload) session.decompositionLog = undefined;
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
