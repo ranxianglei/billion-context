@@ -1785,15 +1785,17 @@ const mergeBranch = (
       if (ts.isElementAccessExpression(t)) {
         const base = evalExpr(t.expression, frame, st, depth);
         const idx = evalExpr(t.argumentExpression, frame, st, depth);
-        if (isObj(base) && isStr(idx)) {
+        if (isObj(base)) {
+          const key = objKeyString(idx, t.argumentExpression, st, "object key delete");
+          if (key === null) return { kind: "bool", t: bool(ctx, true) };
           const fields = new Map(base.fields);
           // presence: a symbolic-key delete makes each key absent exactly
           // when the index equals it — `in` must not report a deleted key.
           const presence = base.presence ? new Map(base.presence) : new Map<string, Bool<"main">>();
-          for (const key of [...fields.keys()]) {
-            fields.set(key, iteVal(idx.t.eq(ctx.String.val(key)), { kind: "undef" }, fields.get(key)!));
-            const g = andFold(presence.get(key), notFold(idx.t.eq(ctx.String.val(key))));
-            if (g !== undefined) presence.set(key, g);
+          for (const fk of [...fields.keys()]) {
+            fields.set(fk, iteVal(key.eq(ctx.String.val(fk)), { kind: "undef" }, fields.get(fk)!));
+            const g = andFold(presence.get(fk), notFold(key.eq(ctx.String.val(fk))));
+            if (g !== undefined) presence.set(fk, g);
           }
           // symbolic-key delete: drop symFields entries whose key matches the
           // index term (structural identity) — the merge machinery then folds
@@ -1802,7 +1804,7 @@ const mergeBranch = (
           if (base.symFields) {
             symFields = new Map(base.symFields);
             for (const kt of [...symFields.keys()]) {
-              if (kt === idx.t || (kt.hash !== undefined && idx.t.hash !== undefined && kt.hash() === idx.t.hash())) {
+              if (kt === key || (kt.hash !== undefined && key.hash !== undefined && kt.hash() === key.hash())) {
                 symFields.delete(kt);
               }
             }
@@ -1907,6 +1909,27 @@ const mergeBranch = (
   };
 
 
+  /** JS ToPropertyKey for object keys in the modeled subset: string keys
+   *  pass through; numeric CONSTANT keys normalize through String(n)
+   *  (obj[1] ≡ obj["1"], obj[1.5] ≡ obj["1.5"]). Symbolic numeric keys and
+   *  non-string/non-number keys (bool/null/undefined/any) have no exact
+   *  model — degrade loudly rather than silently dropping or misreading. */
+  const objKeyString = (idx: SymVal, at: ts.Node, st: RunState, what: string): Str | null => {
+    if (isStr(idx)) return idx.t;
+    if (isNum(idx)) {
+      const c = numC(idx.t);
+      if (c !== undefined) {
+        if (Number.isFinite(c)) return strc(ctx, String(c));
+        degrade(st, at, `${what} with non-finite numeric key`);
+        return null;
+      }
+      degrade(st, at, `${what} with symbolic numeric key`);
+      return null;
+    }
+    degrade(st, at, `${what} with ${idx.kind} key`);
+    return null;
+  };
+
   const elementAccess = (obj: SymVal, idx: SymVal, at: ts.Node, st: RunState): SymVal => {
     if (isArr(obj) && isNum(idx)) {
       const ic = numC(idx.t);
@@ -1921,7 +1944,9 @@ const mergeBranch = (
       }
       return acc;
     }
-    if (isObj(obj) && isStr(idx)) {
+    if (isObj(obj)) {
+      const key = objKeyString(idx, at, st, "element access on object");
+      if (key === null) return { kind: "any" };
       // Dynamic key: pick by string equality over known keys — concrete
       // fields first, then symbolic-key bindings (symFields). Layers merge
       // via iteStrict (tagged-strict): a non-matching fan leaves the value
@@ -1929,12 +1954,12 @@ const mergeBranch = (
       // typeof) consult the tag, concrete reads use the value.
       let acc: SymVal = { kind: "undef" };
       const fanLayer = (c: Bool<"main">, v: SymVal, accv: SymVal): SymVal => iteStrict(c, v, accv);
-      for (const [key, v] of obj.fields) {
-        acc = fanLayer(strEqF(ctx, idx.t, ctx.String.val(key)), v, acc);
+      for (const [fk, v] of obj.fields) {
+        acc = fanLayer(strEqF(ctx, key, ctx.String.val(fk)), v, acc);
       }
       if (obj.symFields) {
         for (const [kt, e] of obj.symFields) {
-          acc = fanLayer(andFold(idx.t.eq(kt), e.g)!, e.v, acc);
+          acc = fanLayer(andFold(key.eq(kt), e.g)!, e.v, acc);
         }
       }
       return acc;
@@ -2046,7 +2071,9 @@ const mergeBranch = (
         const grown = iteVal(idx.t.gt(base.len), { kind: "num", t: idx.t.add(num(ctx, 1)) }, { kind: "num", t: base.len });
         return writeLValue(target.expression, { kind: "arr", elems, len: (grown as { t: Num }).t } as never, frame, st, depth);
       }
-      if (isObj(base) && isStr(idx)) {
+      if (isObj(base)) {
+        const key = objKeyString(idx, target.argumentExpression, st, "object key write");
+        if (key === null) return false;
         // Record write: obj[key] = v. Const keys (the common case — ids,
         // refs) write the field directly. Symbolic keys fan out over the
         // fields that already exist AND record a symFields binding so the
@@ -2055,20 +2082,20 @@ const mergeBranch = (
         const fields = new Map(base.fields);
         const p = base.presence ? new Map(base.presence) : undefined;
         let symFields: Map<Term, { g: Bool<"main">; v: SymVal }> | undefined;
-        const idxC = idx.t.c;
-        if (typeof idxC === "string" && idx.t.sort === "String" && (idx.t.kids?.length ?? 0) === 0) {
+        const idxC = key.c;
+        if (typeof idxC === "string" && key.sort === "String" && (key.kids?.length ?? 0) === 0) {
           fields.set(idxC, value);
           p?.delete(idxC);
         } else {
-          for (const key of [...fields.keys()]) {
-            fields.set(key, iteVal(strEqF(ctx, idx.t, ctx.String.val(key)), value, fields.get(key)!));
+          for (const fk of [...fields.keys()]) {
+            fields.set(fk, iteVal(strEqF(ctx, key, ctx.String.val(fk)), value, fields.get(fk)!));
           }
           symFields = new Map(base.symFields ?? []);
           // same key-TERM: the new write replaces it (last write wins for
           // identical terms); equal-but-distinct terms resolve via the read
           // fan's guard, which falls through dead writes.
-          symFields.delete(idx.t);
-          symFields.set(idx.t, { g: bool(ctx, true), v: value });
+          symFields.delete(key);
+          symFields.set(key, { g: bool(ctx, true), v: value });
         }
         const newObj: SymVal = { kind: "obj", fields, ...(p ? { presence: p } : {}), ...(symFields ? { symFields } : {}) };
         if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
