@@ -666,6 +666,12 @@ function rangeChars(r: CompressibleRange): number {
  *  recommend == apply (#847 invariant preserved). The displayed .chars field
  *  stays visible-only (rangeChars). */
 function reclaimableChars(r: CompressibleRange): number {
+  // #10284: visible chars + reasoning sidecar mass. Kernel-built ranges always
+  // set `chars` (visible) and carry `reasoningTokens` separately, so there is
+  // no double-count: `tokens` already includes thinking, but we add reasoning
+  // to `chars` (visible), not to `tokens*4`. The chars-less legacy fallback
+  // (rangeChars=tokens*4) only fires for hand-built ranges, which never set
+  // reasoningTokens — so the fallback never double-counts either.
   return rangeChars(r) + (r.reasoningTokens ?? 0) * 4;
 }
 

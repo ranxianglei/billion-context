@@ -100,7 +100,7 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
     const hardOverflow = (turn.nudge.contextUsage ?? 0) >= 1.0;
     return {
         nudge: turn.nudge,
-        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
+        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || hardOverflow || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minChars), ctx.session.state.deadRefs)),
     };
 }
 

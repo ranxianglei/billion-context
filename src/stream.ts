@@ -156,7 +156,7 @@ function compressionRecovery(ctx: RewriteCtx, rejected: Array<{ startRef: string
             // model sees the island in the nudge but not in the retry hint.
             const hardOverflow = (last.contextUsage ?? 0) >= 1.0;
             const submitGate = (r: CompressibleRangeItem): boolean =>
-                minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars;
+                minChars <= 0 || hardOverflow || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minChars;
             const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs).filter((r) => !overlapsRejected(r));
             if (ranges.length > 0) {
                 const formatted = formatRanges(ranges, []).replace(/\s*\n\s*/g, " ");
@@ -903,7 +903,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     // the recommend/offer/fold sides use), so the tail advice matches the offer.
     const hardOverflow = (ctx.lastNudge?.contextUsage ?? 0) >= 1.0;
     const submitGate = (r: CompressibleRangeItem): boolean =>
-        minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars;
+        minChars <= 0 || hardOverflow || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minChars;
     let base: CompressibleRangeItem[];
     let tier: number | null;
     if (ctx.lastNudge) {
@@ -1343,7 +1343,7 @@ function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
     const hardOverflow = (ctx.lastNudge?.contextUsage ?? 0) >= 1.0;
     const out: Array<[number, number]> = [];
     for (const r of ranges ?? []) {
-        if (!hardOverflow && minChars > 0 && (r.chars ?? r.tokens * 4) < minChars) continue;
+        if (!hardOverflow && minChars > 0 && ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) < minChars) continue;
         const s = refToIndex(r.startRef);
         const e = refToIndex(r.endRef);
         if (s !== null && e !== null && s <= e) out.push([s, e]);

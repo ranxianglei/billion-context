@@ -732,11 +732,12 @@ export interface CompressibleRange {
   endRef: string;
   count: number;
   tokens: number;
-  /** Range size in characters (sum of message text lengths). The apply-side
-   *  minCompressRange gate counts raw `msg.text.length`, so recommend-side
-   *  gates must use this field — NOT `tokens` — or the two sides disagree
-   *  whenever a host injects a tokenizer where tokens != chars/4 (e.g. a
-   *  CJK-aware estimator: 1 token per char, making `tokens*4` a ~4x
+  /** Range size in VISIBLE characters (sum of message text lengths). The
+   *  apply-side minCompressRange gate counts reclaimable mass = visible chars
+   *  + reasoningTokens*4 (#10284), so recommend-side gates must use this field
+   *  plus the reasoning sidecar — NOT `tokens` alone — or the two sides
+   *  disagree whenever a host injects a tokenizer where tokens != chars/4
+   *  (e.g. a CJK-aware estimator: 1 token per char, making `tokens*4` a ~4x
    *  overestimate). Always set on ranges produced by buildCompressibleRanges
    *  / mergeRangesToThreshold; hand-built ranges without it fall back to the
    *  historical tokens*4 estimate for backwards compat. */

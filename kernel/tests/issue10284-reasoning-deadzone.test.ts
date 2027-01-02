@@ -12,9 +12,11 @@ import type { Config, CoreMessage } from "../src/types.js";
 // suppressed the nudge while ~50% of the context was reclaimable reasoning.
 // The egress plane has no emergency-truncate valve (#9235), so suppression in
 // the over-limit band had no fallback -> explosion. Fix: the floor measures
-// reclaimable mass = max(visible chars, total tokens*4) consistently across
-// recommend (mergeRangesToThreshold), nudge (pendingByTier) and apply
+// ADDITIVE reclaimable mass = visible chars + reasoningTokens*4 consistently
+// across recommend (mergeRangesToThreshold), nudge (pendingByTier) and apply
 // (evaluateCompressRangeGate), so reasoning mass counts and the nudge fires.
+// Additive (not max(chars,tokens*4)) preserves the #57/#70 CJK real-chars
+// caliber for pure visible text.
 
 const R = 8000; // reasoning tokens per call (host-projected thinkingTokens)
 
@@ -113,6 +115,10 @@ test("#10284: apply gate accepts a reasoning-heavy range (recommend == apply, #8
     messages,
     ranges: [{ startRef: range!.startRef, endRef: range!.endRef, summary: "folded reasoning turn ".repeat(20) }],
   });
-  const rejected = (applied.diagnostics ?? []).some((d: { kind?: string }) => d.kind === "below-min");
-  assert.equal(rejected, false, "reasoning-heavy range must not be rejected below-min");
+  // Assert the REAL outcome (Review B #1): a size-gate rejection surfaces as
+  // result.errors ["Total compressible content too small ..."], not a
+  // diagnostics field. The offered reasoning-heavy range must actually commit.
+  assert.equal(applied.result.blocksCreated, 1, "reasoning-heavy range must fold (blocksCreated=1)");
+  assert.deepEqual(applied.result.errors, [], "reasoning-heavy range must not be rejected below-min");
+  assert.notEqual(applied.result.noop, true, "the fold must do real work, not no-op");
 });

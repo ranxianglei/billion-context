@@ -2268,7 +2268,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       const segMsgs = contextRanges.compressible.reduce((s, r) => s + r.count, 0);
       const minChars = ctx.config.compress.minCompressRange;
       const subGate = contextRanges.compressible.filter(
-        (r) => (r.chars ?? r.tokens * 4) < minChars,
+        (r) => (r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4 < minChars,
       ).length;
       warnScreenDrop(
         warn,
@@ -3386,7 +3386,7 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
   // token comparison was ~4x too strict and left [5000 chars, 5000 tok) gaps
   // stranded (the leak class only partially closed).
   const strandedChars = strandedRanges.reduce(
-    (s, r) => s + (r.chars ?? r.tokens * 4),
+    (s, r) => s + (r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4,
     0,
   );
   const strandedBackfillReady =
