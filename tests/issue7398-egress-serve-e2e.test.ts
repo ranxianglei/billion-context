@@ -25,6 +25,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 const MODEL = "gpt-test";
 
@@ -57,8 +58,11 @@ async function runSession(
     captured: string[],
 ): Promise<void> {
     const ctrl = new AbortController();
+    let lastAnchor: string | null = null;
     try {
         for (const turn of script) {
+            const msgs = turn.messages.map((m) => ({ ...(m as object) })) as Array<{ role: string; content: string }>;
+            if (lastAnchor) { for (let i = msgs.length - 1; i >= 0; i--) { if (msgs[i].role === "assistant") { msgs[i] = { ...msgs[i], content: msgs[i].content + " " + lastAnchor }; break; } } }
             const res = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
                 // The server only honors opts.sessionHeader ("x-acp-session");
@@ -67,12 +71,15 @@ async function runSession(
                 // x-bili-plugin turns on pluginMode so the declared biliMsgIds
                 // are honored (the pin gate requires pluginMode || wireNative).
                 headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName, "x-bili-plugin": "dsh" },
-                body: buildBody(turn.messages, sessionName),
+                body: buildBody(msgs, sessionName),
                 signal: ctrl.signal,
             });
             const t = await res.text();
             assert.equal(res.status, 200, `turn failed: ${res.status} ${t.slice(0, 200)}`);
             captured.push(t);
+            const reply = clientReplyFromProxy("openai", t, false) as { reasoning_content?: string } | null;
+            const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(reply?.reasoning_content ?? "");
+            lastAnchor = m ? m[0] : null;
         }
     } finally {
         ctrl.abort();

@@ -13,6 +13,7 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // #3617-F: the PTC shape end-to-end. PTC presets collapse EVERY tool into a
 // single `run_code` omnibus, so a live PTC session's requests declare exactly
@@ -50,8 +51,8 @@ function wireTools(wire: Wire): unknown {
 
 // Same arming recipe as lane-decisions-matrix.test.ts: long compressible text
 // outside the preserve zone + filler past preserveRecentMessages/Tokens.
-function historyTexts(): string[] {
-    const out: string[] = ["hello", "ok", "continue", "y".repeat(20_000)];
+function historyTexts(anchor?: string | null): string[] {
+    const out: string[] = ["hello", anchor ? `ok ${anchor}` : "ok", "continue", "y".repeat(20_000)];
     for (let i = 1; i <= 12; i++) {
         out.push(`q${i} ` + "f".repeat(997));
         out.push(`a${i} ` + "e".repeat(997));
@@ -151,6 +152,17 @@ async function harness(wire: Wire, mode: Mode) {
         });
         const bodyText = await r.text();
         assert.equal(r.status, 200, bodyText);
+        const reply = clientReplyFromProxy(wire, bodyText, false) as any;
+        let anchor: string | null = null;
+        const re = /<bili-anchor rid="(\d+)"><\/bili-anchor>/;
+        if (wire === "anthropic" && Array.isArray(reply?.content)) {
+            for (const c of reply.content) { const m = re.exec(c?.thinking ?? c?.text ?? ""); if (m) { anchor = m[0]; break; } }
+        } else if (wire === "responses" && Array.isArray(reply)) {
+            for (const it of reply) { for (const c of (it?.summary ?? [])) { const m = re.exec(c?.text ?? ""); if (m) { anchor = m[0]; break; } } if (anchor) break; for (const c of (it?.content ?? [])) { const m = re.exec(c?.text ?? ""); if (m) { anchor = m[0]; break; } } if (anchor) break; }
+        } else if (wire === "google" && Array.isArray(reply)) {
+            for (const pt of reply) { const m = re.exec(pt?.text ?? ""); if (m) { anchor = m[0]; break; } }
+        } else { const m = re.exec(reply?.reasoning_content ?? ""); if (m) anchor = m[0]; }
+        return anchor;
     };
     const close = async () => {
         store.cancelAll();
@@ -222,8 +234,8 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
     test(`PTC shape [${wire}] plugin mode: run_code-only request keeps the surface alive and the host tool table intact (#3617-F)`, { timeout: 60_000 }, async () => {
         const h = await harness(wire, "plugin");
         try {
-            await h.send(["hello"]);
-            await h.send(historyTexts());
+            const a1 = await h.send(["hello"]);
+            await h.send(historyTexts(a1));
             assert.equal(h.forwarded.length, 2, "both turns forwarded");
             const body = h.forwarded[1]!;
             // Plugin mode owns nothing: the outbound table is EXACTLY the
@@ -239,8 +251,8 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
     test(`PTC shape [${wire}] proxy control: run_code survives the merge and bili still injects its compress tool (#3617-F)`, { timeout: 60_000 }, async () => {
         const h = await harness(wire, "proxy");
         try {
-            await h.send(["hello"]);
-            await h.send(historyTexts());
+            const a1 = await h.send(["hello"]);
+            await h.send(historyTexts(a1));
             assert.equal(h.forwarded.length, 2, "both turns forwarded");
             const body = h.forwarded[1]!;
             const names = outboundToolNames(wire, body);
