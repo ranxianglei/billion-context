@@ -133,6 +133,16 @@ function renderMessage(
       escapeRegex(TAG_CLOSE) +
       "\\n?",
   );
+  // #10210: preserve the row's egress direction across a re-render. The steady
+  // serve leg books reply rows with dir="res" (egress-record stampedText); a
+  // secondary processTurn re-render (refreshFolded on a fold / no-op) used to
+  // strip the tag and re-stamp the default dir="req", flipping EVERY reply row
+  // mid-history and breaking the provider prefix cache on each fold/no-op round.
+  // Carry the existing own-tag dir forward so the re-render is byte-identical.
+  const ownTag = (message.text || "").match(ownTagRe)?.[0];
+  const preservedDir = ownTag
+    ? (/dir="(req|res)"/.exec(ownTag)?.[1] as "req" | "res" | undefined)
+    : undefined;
   const cleanText = (message.text || "").replace(ownTagRe, "");
 
   // Snapshot mode: token count is fixed at first render (stable prefix cache).
@@ -149,7 +159,7 @@ function renderMessage(
   // messageTimestamps / BILI_MESSAGE_TIMESTAMPS) — absent for pre-feature
   // messages AND for every message while the flag is off, so off renders
   // byte-identical to pre-#4313 masters even when ts values are hydrated.
-  const prefix = acpTag(ref, tokens, type, timestamps ? message.ts : undefined) + "\n";
+  const prefix = acpTag(ref, tokens, type, timestamps ? message.ts : undefined, preservedDir) + "\n";
 
   if (!cleanText) return { ...message, text: prefix };
   return { ...message, text: prefix + cleanText };
