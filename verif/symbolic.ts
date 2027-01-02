@@ -2083,23 +2083,44 @@ const mergeBranch = (
   };
 
   const applyBinop = (op: ts.SyntaxKind, l: SymVal, r: SymVal, at: ts.Node, st: RunState): SymVal => {
-    // JS equality with undefined/null: a phantom-slot read (out-of-range
-    // index of a symbolic-length array) compares FALSE against any concrete
-    // value — it must not degrade the surrounding condition.
+    // JS equality with undefined/null: loose ==/!= treat null and undefined
+    // as one nullish class, strict ===/!== distinguishes them; maybe-nullish
+    // values consult their undefUnder/nullUnder tags. A phantom-slot read
+    // (out-of-range index of a symbolic-length array) compares FALSE against
+    // any concrete value — it must not degrade the surrounding condition.
     {
-      const lu = (l as { kind?: string }).kind, ru = (r as { kind?: string }).kind;
-      // TAGGED maybe-undefined/null values fall through to the tagged
-      // handler below — this kind-only fold would otherwise force
-      // `taggedX === undefined` to const-false and delete the guard.
-      const lTag = (l as { undefUnder?: unknown; nullUnder?: unknown }).undefUnder ?? (l as { nullUnder?: unknown }).nullUnder;
-      const rTag = (r as { undefUnder?: unknown; nullUnder?: unknown }).undefUnder ?? (r as { nullUnder?: unknown }).nullUnder;
-      if (!lTag && !rTag && (lu === "undef" || lu === "null" || ru === "undef" || ru === "null")) {
-        const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
-        const isNe = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
-        if (isEq || isNe) {
-          const same = lu === ru;
+      const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      const isNe = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      const lNullish = l.kind === "null" || l.kind === "undef";
+      const rNullish = r.kind === "null" || r.kind === "undef";
+      if ((isEq || isNe) && (lNullish || rNullish)) {
+        const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+        if (lNullish && rNullish) {
+          const same = loose ? true : l.kind === r.kind;
           return { kind: "bool", t: bool(ctx, isEq ? same : !same) };
         }
+        const lit = lNullish ? l : r;
+        const v = lNullish ? r : l;
+        const vu = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+        const vn = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+        if (!vu && !vn) {
+          if (v.kind === "any") {
+            degrade(st, at, "equality with unknown value");
+            return { kind: "any" };
+          }
+          return { kind: "bool", t: bool(ctx, isEq ? false : true) };
+        }
+        let tag: Bool<"main"> | undefined;
+        if (loose) tag = orFold(vu, vn);
+        else if (lit.kind === "null") tag = vn;
+        else if (v.kind === "obj" || v.kind === "arr") {
+          // mergeValStrict folds obj/arr nullish arms into nullUnder without
+          // distinguishing null from undefined — strict vs undefined is undecidable.
+          degrade(st, at, "ambiguous obj/arr nullish strict equality");
+          return { kind: "any" };
+        } else tag = vu;
+        const result = tag ?? bool(ctx, false);
+        return { kind: "bool", t: isEq ? result : notFold(result) };
       }
     }
     if (isNum(l) && isNum(r)) {
@@ -2174,46 +2195,7 @@ const mergeBranch = (
       const rs = numToStringStrFor(r.t);
       return { kind: "str", t: l.t.concat(rs.t) };
     }
-    // Mixed equality against null/undefined — TAGGED scalars must consult
-    // their undefUnder/nullUnder tag first: the plain kind comparison below
-    // folds `taggedX === undefined` to const-false BEFORE the tagged handler
-    // runs, silently deleting the maybe-undefined guard (phantom Map.get hits).
-    {
-      const tl = (l as { undefUnder?: unknown; nullUnder?: unknown }).undefUnder ?? (l as { nullUnder?: unknown }).nullUnder;
-      const tr = (r as { undefUnder?: unknown; nullUnder?: unknown }).undefUnder ?? (r as { nullUnder?: unknown }).nullUnder;
-      const eitherTagged = (l.kind === "null" || l.kind === "undef" || r.kind === "null" || r.kind === "undef") && (tl || tr);
-      if (!eitherTagged && ((l.kind === "null" || l.kind === "undef") || (r.kind === "null" || r.kind === "undef"))) {
-        if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
-          return { kind: "bool", t: bool(ctx, l.kind === r.kind) };
-        }
-        if (op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
-          return { kind: "bool", t: bool(ctx, l.kind !== r.kind) };
-        }
-      }
-    }
-    // Tagged maybe-undefined/null scalars vs the literal: `x !== undefined`
-    // must consult the undefUnder/nullUnder tag (Map.get fan results).
-    // OBJ/ARR with a nullUnder tag (post-splice/post-merge slots, strict
-    // branch merges) need the same consult: `rec === null` on a maybe-null
-    // object folds to If(nullUnder, true, false), not a constant — folding
-    // it to const-false deleted the null guard and degraded the whole `if`.
-    {
-      const scalar = isNum(l) || isStr(l) || isBool(l) ? l : isNum(r) || isStr(r) || isBool(r) ? r : null;
-      const objSide = l.kind === "obj" || l.kind === "arr" ? l : r.kind === "obj" || r.kind === "arr" ? r : null;
-      const taggedSide = scalar ?? objSide;
-      const other = taggedSide === l ? r : l;
-      if (taggedSide && (other.kind === "undef" || other.kind === "null")) {
-        const uu = (taggedSide as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }).undefUnder
-          ?? (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
-        if (uu) {
-          const kindMatch = other.kind === "undef" ? (taggedSide as { undefUnder?: unknown }).undefUnder !== undefined : (taggedSide as { nullUnder?: unknown }).nullUnder !== undefined;
-          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
-            return { kind: "bool", t: kindMatch ? uu : bool(ctx, false) };
-          }
-          return { kind: "bool", t: kindMatch ? notFold(uu) : bool(ctx, true) };
-        }
-      }
-    }
+
     // `K in obj` (const key): a plain fields entry means the key was written
     // (present); a merged object carries a per-field presence guard; a key
     // known absent (deleted) is const-false. Symbolic keys / dynamic
