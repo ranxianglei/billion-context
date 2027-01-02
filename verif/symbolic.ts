@@ -203,20 +203,27 @@ function constBool(t: Bool<"main"> | null | undefined): boolean | null {
 
 
 function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
-  // undefUnder: a scalar that is `return undefined` on some path is falsy
-  // on that path — the guard condition must survive truthiness reads.
-  const uuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
-  if (uuNum) {
-    const core = truthyCore(ctx, v);
-    if (core === null) return null;
-    const tc = boolConst.get(uuNum);
-    const uuOk = tc === undefined ? uuNum.not() : bool(ctx, !tc);
-    // inline and-fold (module scope has no andFold)
-    const okC = boolConst.get(uuOk), coreC = boolConst.get(core);
-    if (okC === true) return core;
-    if (okC === false || coreC === false) return bool(ctx, false);
-    if (coreC === true) return uuOk;
-    return uuOk.and(core);
+  // undefUnder/nullUnder: a scalar that is `return undefined` / null on some
+  // path is falsy on that path — the guard condition must survive truthiness
+  // reads (#10126).
+  const tags: Array<Bool<"main"> | undefined> = (v.kind === "num" || v.kind === "str" || v.kind === "bool")
+    ? [(v as { undefUnder?: Bool<"main"> }).undefUnder, (v as { nullUnder?: Bool<"main"> }).nullUnder]
+    : [];
+  if (tags.some((t) => t !== undefined)) {
+    let out = truthyCore(ctx, v);
+    if (out === null) return null;
+    for (const tag of tags) {
+      if (tag === undefined) continue;
+      const tc = boolConst.get(tag);
+      const ok = tc === undefined ? tag.not() : bool(ctx, !tc);
+      // inline and-fold (module scope has no andFold)
+      const okC = boolConst.get(ok), outC = boolConst.get(out);
+      if (okC === true) continue;
+      if (okC === false || outC === false) return bool(ctx, false);
+      if (outC === true) out = ok;
+      else out = ok.and(out);
+    }
+    return out;
   }
   return truthyCore(ctx, v);
 }
@@ -915,9 +922,9 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
   };
 
   /** JS ?: on symbolic values. */
-  const jsOr = (a: SymVal, b: () => SymVal): SymVal => {
+  const jsOr = (a: SymVal, b: () => SymVal, at: ts.Node, st: RunState): SymVal => {
     const t = truthy(ctx, a);
-    if (t === null) return { kind: "any" };
+    if (t === null) { degrade(st, at, "|| on unknown truthiness"); return { kind: "any" }; }
     // JS || short-circuits: provably-true left → a (right never evaluated).
     const tf = constBool(t);
     if (tf === true) return a.kind === "bool" ? { kind: "bool", t } : a;
@@ -927,9 +934,9 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     // (a || b): if a truthy → a else b
     return iteVal(t, av.kind === "bool" ? { kind: "bool", t: t } : av, bv);
   };
-  const jsAnd = (a: SymVal, b: () => SymVal): SymVal => {
+  const jsAnd = (a: SymVal, b: () => SymVal, at: ts.Node, st: RunState): SymVal => {
     const t = truthy(ctx, a);
-    if (t === null) return { kind: "any" };
+    if (t === null) { degrade(st, at, "&& on unknown truthiness"); return { kind: "any" }; }
     // JS && short-circuits: a provably-false left operand must NOT evaluate
     // the right (the whole reason dead guards like Array.isArray(x) && x.some(...)
     // stay translatable without touching the right side's degradations).
@@ -968,10 +975,10 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       return v;
     }
     if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-      return jsAnd(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
+      return jsAnd(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth), expr, st);
     }
     if (expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-      return jsOr(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
+      return jsOr(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth), expr, st);
     }
     if (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
       return jsNullish(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
@@ -1621,8 +1628,9 @@ const mergeBranch = (
       if (expr.operator === ts.SyntaxKind.ExclamationToken) {
         const v = evalExpr(expr.operand, frame, st, depth);
         const t = truthy(ctx, v);
+        if (t === null) { degrade(st, expr, "! on unknown truthiness"); return { kind: "any" }; }
         // const leaves (op:"true"/"false") carry no .not() — notFold folds them.
-        return t ? { kind: "bool", t: notFold(t) } : { kind: "any" };
+        return { kind: "bool", t: notFold(t) };
       }
       if (expr.operator === ts.SyntaxKind.MinusToken) {
         const v = evalExpr(expr.operand, frame, st, depth);
