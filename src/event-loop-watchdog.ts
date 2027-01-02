@@ -19,10 +19,9 @@
  * process.exit() ends only the worker, so the wedged proxy used to survive its
  * own watchdog and run on unwatched. SIGKILL needs nothing from the blocked
  * main thread (a JS SIGTERM listener would never run); on Windows
- * process.kill maps to TerminateProcess. Legit work never blocks the loop for
- * five straight minutes — compression runs in sync slices that complete in
- * seconds to minutes and yield between requests — so the hard threshold is
- * deadlock detection, not load detection.
+ * process.kill maps to TerminateProcess. During synchronous SQLite open only,
+ * rebuilding a large WAL index can outlast the deadline. The worker samples
+ * index growth until that open returns. Serving uses heartbeats alone.
  *
  * Scope discipline: plugin-injection mode (dist/agent/*) never calls
  * startServer, so a wedged HOST process is never at risk of being killed by
@@ -60,6 +59,8 @@ export function watchdogVerdict(gapMs: number, warned: boolean, softWarnMs: numb
 }
 
 interface EventLoopWatchdogHandle {
+    /** Call the returned function when the synchronous SQLite open finishes. */
+    watchSqliteOpen(dbPath: string): () => void;
     /** Stop heartbeating and terminate the worker. Idempotent. */
     stop(): void;
 }
@@ -100,18 +101,15 @@ interface WatchdogInitMsg {
     fatalMode: "exit" | "report";
     stderrTty: boolean;
 }
-interface WatchdogBeatMsg {
-    type: "beat";
-}
-type WatchdogToWorker = WatchdogInitMsg | WatchdogBeatMsg;
+type WatchdogToWorker = { type: "beat" } | { type: "opening-store"; path: string } | { type: "open-finished" };
 interface WatchdogTripMsg {
     type: "trip";
     gapMs: number;
 }
 
 // The worker runs as inline code (eval): dist/index.js is a SINGLE bundled
-// file, so the worker cannot reference a sibling module path. Its only import
-// is a GUARDED require of node:worker_threads — the parentPort global does not
+// file, so the worker cannot reference a sibling module path. It uses a
+// guarded require of node:worker_threads — the parentPort global does not
 // exist in eval workers (ReferenceError, verified on Node 22), so the port
 // must be fetched from the module itself.
 const WORKER_CODE = [
@@ -127,6 +125,40 @@ const WORKER_CODE = [
     "let tripped = false;",
     "let timer = null;",
     "let emitStderr = false;",
+    "let recovery = null;",
+    "",
+    "function beginRecovery(path) {",
+    "  try {",
+    "    const fs = require(\"fs\");",
+    "    const walBytes = fs.statSync(path + \"-wal\").size;",
+    "    if (walBytes < 64 * 1024 * 1024) return null;",
+    "    const shm = path + \"-shm\";",
+    "    const high = fs.statSync(shm, { throwIfNoEntry: false })?.size ?? 0;",
+    "    return { shm, walBytes, high, start: Date.now(), progress: null, reset: false, reported: false };",
+    "  } catch { return null; }",
+    "}",
+    "",
+    "function recoveryActive(now, gap) {",
+    "  if (!recovery || now - recovery.start >= 2 * 60 * 60 * 1000) return false;",
+    "  let size;",
+    "  try { size = require(\"fs\").statSync(recovery.shm).size; } catch { return false; }",
+    // SQLite may truncate a stale -shm once before rebuilding. After the first
+    // growth, a reset/replay of the same regions cannot renew the deadline.
+    "  if (size < recovery.high && !recovery.reset && recovery.progress === null) {",
+    "    recovery.reset = true;",
+    "    recovery.high = size;",
+    "  }",
+    "  if (size > recovery.high) {",
+    "    recovery.high = size;",
+    "    recovery.progress = now;",
+    "  }",
+    "  if (recovery.progress === null || now - recovery.progress >= hardTimeoutMs) return false;",
+    "  if (gap >= hardTimeoutMs && !recovery.reported) {",
+    "    recovery.reported = true;",
+    "    line(\"warn\", \"[event-loop-watchdog] WAL recovery progressing before listen; WAL bytes=\" + recovery.walBytes + \" shm bytes=\" + size + \" stall deadline=\" + fmt(hardTimeoutMs));",
+    "  }",
+    "  return true;",
+    "}",
     "",
     "function verdict(gap) {",
     "  if (gap >= hardTimeoutMs) return \"trip\";",
@@ -150,12 +182,15 @@ const WORKER_CODE = [
     "}",
     "",
     "function tick() {",
-    "  const gap = Date.now() - lastBeat;",
+    "  const now = Date.now();",
+    "  const gap = now - lastBeat;",
+    "  const active = recoveryActive(now, gap);",
     "  const v = verdict(gap);",
     "  if (v === \"warn\") {",
     "    warned = true;",
-    "    line(\"warn\", \"[event-loop-watchdog] main event loop silent for \" + fmt(gap) + \" (soft threshold \" + fmt(softWarnMs) + \") — self-exit after \" + fmt(hardTimeoutMs) + \" of continuous block (#4762)\");",
-    "  } else if (v === \"trip\" && !tripped) {",
+    "    const condition = recovery ? \" without WAL index growth\" : \" of continuous block\";",
+    "    line(\"warn\", \"[event-loop-watchdog] main event loop silent for \" + fmt(gap) + \" (soft threshold \" + fmt(softWarnMs) + \") — self-exit after \" + fmt(hardTimeoutMs) + condition + \" (#4762)\");",
+    "  } else if (v === \"trip\" && !tripped && !active) {",
     "    tripped = true;",
     "    line(\"error\", \"[event-loop-watchdog] FATAL: main event loop silent for \" + fmt(gap) + \" (hard threshold \" + fmt(hardTimeoutMs) + \") — exiting so the spawner can respawn onto the freed port (#4762)\");",
     "    try { parentPort.postMessage({ type: \"trip\", gapMs: gap }); } catch (e) {}",
@@ -176,8 +211,10 @@ const WORKER_CODE = [
     "    warned = false;",
     "    tripped = false;",
     "    if (timer === null) timer = setInterval(tick, Math.max(10, Number(m.checkIntervalMs) || 5000));",
-    "  } else if (m.type === \"beat\") {",
+    "  } else if (m.type === \"beat\" || m.type === \"opening-store\" || m.type === \"open-finished\") {",
     "    lastBeat = Date.now();",
+    "    if (m.type === \"opening-store\") recovery = beginRecovery(m.path);",
+    "    if (m.type === \"open-finished\") recovery = null;",
     "    warned = false;",
     "    tripped = false;",
     "  }",
@@ -201,14 +238,15 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     }
 
     let stopped = false;
-    const beatTimer = setInterval(() => {
+    function post(message: WatchdogToWorker): void {
         if (stopped) return;
         try {
-            worker.postMessage({ type: "beat" } satisfies WatchdogToWorker);
+            worker.postMessage(message);
         } catch {
             // worker already gone — nothing left to heartbeat to.
         }
-    }, heartbeatMs);
+    }
+    const beatTimer = setInterval(() => post({ type: "beat" }), heartbeatMs);
     // #4762 review follow-up: unref like the worker below — a ref'd heartbeat
     // keeps every startServer caller (incl. all 362 test files that drive it)
     // alive forever after their last real handle closed. Retention-only change:
@@ -253,6 +291,10 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     worker.unref?.();
 
     return {
+        watchSqliteOpen(dbPath: string): () => void {
+            post({ type: "opening-store", path: dbPath });
+            return () => post({ type: "open-finished" });
+        },
         stop(): void {
             if (stopped) return;
             stopped = true;

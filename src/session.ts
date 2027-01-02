@@ -2,7 +2,7 @@ import { BLOCKED_REF, assignRefs, createInitialState, defaultConfig, highestUsed
 import type { EgressViewRow } from "./storage/egress-state.js";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
-import { getStore, effectiveFileStorageMode } from "./persist.js";
+import { getStore, effectiveFileStorageMode, type WatchSqliteOpen } from "./persist.js";
 import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
@@ -1417,10 +1417,10 @@ let initialized = false;
 
 /** Index persisted history before listening and warm a small bounded cache.
  * Older live and archived sessions reload on demand. Idempotent. */
-export async function initSessions(): Promise<void> {
+export async function initSessions(watchSqliteOpen?: WatchSqliteOpen): Promise<void> {
     if (initialized) return;
     initialized = true;
-    const store = getStore();
+    const store = getStore(watchSqliteOpen);
     if (!store.enabled) return;
     const loaded = await store.boot({ maxSessions: Math.min(MAX_SESSIONS, sessionWarmMax()), maxBytes: sessionWarmMaxBytes() });
     for (const [id, s] of loaded) sessions.set(id, s);

@@ -102,7 +102,7 @@ import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut,
 import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
-import { getStore, setGlobalSessionCommitListener } from "./persist.js";
+import { getStore, setGlobalSessionCommitListener, type WatchSqliteOpen } from "./persist.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
@@ -521,7 +521,7 @@ export interface EngineContext {
     adminCtx: Parameters<typeof handleAdminRoute>[2];
 }
 
-export async function createEngineContext(opts: ProxyOptions): Promise<EngineContext> {
+export async function createEngineContext(opts: ProxyOptions, watchSqliteOpen?: WatchSqliteOpen): Promise<EngineContext> {
     // Resolve the private-log retention policy BEFORE the logger opens a file:
     // this is the acyclic startup boundary (config.ts + knobs.ts import logger.ts,
     // so the logger can never read them itself). Env > config file > default.
@@ -598,7 +598,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // Reload persisted compression state before accepting traffic so sessions
     // that survived a restart keep their folded view (otherwise long sessions
     // re-send oversized raw history and hang).
-    await initSessions();
+    await initSessions(watchSqliteOpen);
     // No-degradation policy (2026-10-30): an ASYNC storage backend (mysql)
     // attaches after construction; awaiting here makes "backend never came up"
     // refuse at boot BEFORE listen() instead of surfacing on the first request
@@ -756,7 +756,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // plugin-injection mode never calls startServer, so the host process can
     // still never trip the self-exit.
     const watchLogFile = configureLogger(opts.logFile ?? defaultLogFile());
-    armEventLoopWatchdog({
+    const loopWatchdog = armEventLoopWatchdog({
         logFile: watchLogFile,
         version: VERSION,
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
@@ -823,7 +823,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         await exitBeforePersistence(` — port ${opts.port} is still held by a same-build bili instance (pid ${presentTwin.pid}, lane ${launcherLane}) whose health probe is silent while its socket accepts connections: it is dying or event-loop-wedged (#3654), not serving — exiting before persistence initialization instead of opening index.db under it (#3923/#3959 two-writer window); the spawner reads this exit as an adopt signal and retries once the port frees (#4811/#4977).`);
     }
 
-    const engine = await createEngineContext(opts);
+    const engine = await createEngineContext(opts, loopWatchdog?.watchSqliteOpen);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
 
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
