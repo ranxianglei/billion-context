@@ -2232,6 +2232,36 @@ const mergeBranch = (
 
   /* ---------------- calls ---------------- */
 
+  /**
+   * #10070 — `Number.isFinite` / `Number.isInteger` are typeof checks (no
+   * ToNumber coercion): a PROVABLY non-number argument (string/bool/null/
+   * undefined/object/function/array) folds false, and a number yields a
+   * value-dependent predicate (isFinite = finite in the Real model; isInteger
+   * = is_int), AND-ed with ¬undefUnder/¬nullUnder when the value is only
+   * maybe-a-number on that path. An UNKNOWN (`any`) argument degrades loudly:
+   * folding false there is a silent wrong constant whenever the value really
+   * is a number — `Number.isFinite(Number(s))` with a symbolic string `s`
+   * (true for s="12") used to fold false and gate whole paths away.
+   */
+  const numberPredicate = (st: RunState, node: ts.Node, meth: "isFinite" | "isInteger", v: SymVal | undefined): SymVal => {
+    if (v === undefined) return { kind: "bool", t: bool(ctx, false) }; // missing argument = undefined
+    if (v.kind === "any") {
+      degrade(st, node, `Number.${meth} on degraded value`);
+      return { kind: "any" };
+    }
+    if (!isNum(v)) return { kind: "bool", t: bool(ctx, false) }; // definitely non-number
+    const c = numC(v.t);
+    const base: Bool<"main"> = meth === "isFinite" ? bool(ctx, c === undefined || Number.isFinite(c)) : ctx.IsInt(v.t);
+    const tags = [
+      (v as { nullUnder?: Bool<"main"> }).nullUnder,
+      (v as { undefUnder?: Bool<"main"> }).undefUnder,
+    ].filter((t): t is Bool<"main"> => t !== undefined);
+    if (tags.length === 0) return { kind: "bool", t: base };
+    let t = base;
+    for (const tag of tags) t = andFold(notFold(tag), t)!;
+    return { kind: "bool", t };
+  };
+
   let reTestN = 0;
   const evalCall = (call: ts.CallExpression, frame: Frame, st: RunState, depth: number): SymVal => {
     // Spread arguments: flatten arrays of args (rare in guarded code).
@@ -2254,12 +2284,7 @@ const mergeBranch = (
       const ns = calleeExpr.expression.text;
       const meth = calleeExpr.name.text;
       if (ns === "Number") {
-        if (meth === "isInteger" && isNum(argVals[0])) {
-          return { kind: "bool", t: ctx.IsInt(argVals[0].t) };
-        }
-        if (meth === "isFinite" && isNum(argVals[0])) return { kind: "bool", t: bool(ctx, true) };
-        if (meth === "isFinite" && !isNum(argVals[0])) return { kind: "bool", t: bool(ctx, false) };
-        if (meth === "isInteger" && !isNum(argVals[0])) return { kind: "bool", t: bool(ctx, false) };
+        if (meth === "isFinite" || meth === "isInteger") return numberPredicate(st, call, meth, argVals[0]);
         if ((meth === "parseInt" || meth === "parseFloat") && isStr(argVals[0])) {
           return { kind: "num", t: argVals[0].t.toInt() };
         }
@@ -2340,12 +2365,7 @@ const mergeBranch = (
 
     // Builtins with exact translation
     if (name === "Number.isInteger" || name === "Number.isFinite") {
-      const a0 = argVals[0];
-      if (isNum(a0)) {
-        if (name === "Number.isInteger") return { kind: "bool", t: ctx.IsInt(a0.t) };
-        return { kind: "bool", t: bool(ctx, true) }; // finite within Real model
-      }
-      return { kind: "bool", t: bool(ctx, false) }; // undefined/null/non-number
+      return numberPredicate(st, call, name === "Number.isInteger" ? "isInteger" : "isFinite", argVals[0]);
     }
     if (name === "Number" || name === "String") {
       const a0 = argVals[0];
