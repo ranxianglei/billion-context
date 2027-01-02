@@ -5,7 +5,7 @@
 export const value = 1;
 export const label = "module";
 export const computed = 10 + 5;
-export const arrowPick = () => 7;
+const arrowPick = () => 7;
 
 export function callModuleValue(): number {
   return value;
