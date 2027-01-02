@@ -99,16 +99,6 @@ import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeT
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
-// #10210: the compress call/result frames the loop pushes (acp_loop_r*_asst_tc_*
-// and acp_loop_r*_tool_*) are server-side proxy records the client never echoes.
-// The booked receipt now carries them in the served ledger view, so they are
-// dropped from the refreshFolded overlay — keeping them would re-introduce the
-// ephemeral-frame prefix break on the next turn.
-function isCompressLoopFrame(m: BiliMessage): boolean {
-    if (typeof m.id !== "string" || !m.id.startsWith("acp_loop_")) return false;
-    return m.toolName === "compress" && (m.contentType === "tool-call" || m.contentType === "tool-result");
-}
-
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
     const { window, requestedTotal: total, requestedMessages: input, requestedCompletion: output } = info;
@@ -3101,11 +3091,16 @@ async function forwardCapturedInner(
                     // req) over rows the ledger had booked dir=res, so every fold/no-op
                     // round rewrote the frozen prefix (one cache miss per compress). The
                     // compress receipt is booked as a durable row before this refresh
-                    // (see runCompressLoop #10210), so it rides the served view and the
+                    // (see runCompressLoop), so it rides the served view and the
                     // next turn serves the identical bytes. The current loop round's
                     // own output (acp_loop_* reasoning/text) is not booked yet (deferred
-                    // to res-done) and rides on top; the compress call/result frames are
-                    // dropped because the booked receipt now carries them.
+                    // to res-done) and rides on top — including the compress
+                    // call/result frames, which are ephemeral and NEVER booked
+                    // (owner ruling 2027-01-03, #10297): booking them stored the fold
+                    // summary a second time (the acp_summary carrier / receipt row IS
+                    // the durable tail, KDD #7). They ride only this re-request; the
+                    // next turn serves the ledger view without them — a one-time
+                    // tail re-pay per compress event, the pre-#10210 status quo.
                     let viewed: BiliMessage[] = [];
                     let servedFromLedger = false;
                     if (egMode) {
@@ -3146,7 +3141,7 @@ async function forwardCapturedInner(
                         // threshold was being straddled (probe: cache-seam-probes).
                         viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens) as BiliMessage[];
                     }
-                    const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_") && !isCompressLoopFrame(m));
+                    const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
                     // #9176: no host-side strip — the acp_summary anchor rides as the kernel emitted it.
                     // The main serve leg no longer strips either, so the folded round-2 and the steady
                     // path render the same bytes; nothing is dropped, so the #1548 byte-prefix concern

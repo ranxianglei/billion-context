@@ -38,7 +38,7 @@ import { recordCompressAttempt } from "../compress-result.js";
 // state table — the unified state-table render (no ephemeral in-memory receipt
 // that the next turn silently replaces with the model reply).
 import { preFlushEgressPendingForFold } from "../egress-fold-booking.js";
-import { recordEgressGenerationOrphanEx, type EgressSourceMsg } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx } from "../storage/egress-record.js";
 import { getStore } from "../persist.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -1787,7 +1787,6 @@ export async function* runCompressLoop(
                         preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
                         for (const pr of compressResults) {
                             const isFold = pr.result.includes("[Compressed");
-                            const failed = proxyToolResultFailed(pr.result);
                             // no-op / refused / error: the streamed receipt marker becomes a
                             // durable assistant row (a successful fold books its own carrier).
                             if (!isFold) {
@@ -1804,41 +1803,17 @@ export async function* runCompressLoop(
                                 });
                                 if (booked) bookedCompressReceiptTag = booked.tag;
                             }
-                            // #10210: a non-failed compress (fold OR no-op) also books its
-                            // tool-call + tool-result frames. They used to ride the re-request
-                            // as ephemeral acp_loop_* records the client never echoes, so the
-                            // NEXT turn dropped them and rewrote the frozen prefix. Booked, the
-                            // ledger serves the SAME frames every turn (stable compression tail);
-                            // refreshFolded's isCompressLoopFrame filter then reads them from the
-                            // ledger instead of re-appending the ephemeral copies.
-                            if (!failed) {
-                                recordEgressGenerationOrphanEx({
-                                    store: receiptStore,
-                                    sessionId: ctx.session.id,
-                                    message: {
-                                        id: `acp_frame_tc_${pr.callId}`,
-                                        role: "assistant",
-                                        contentType: "tool-call",
-                                        toolName: pr.name,
-                                        toolCallId: pr.callId,
-                                        text: pr.wireArguments,
-                                    } as EgressSourceMsg,
-                                    nowMs: Date.now(),
-                                });
-                                recordEgressGenerationOrphanEx({
-                                    store: receiptStore,
-                                    sessionId: ctx.session.id,
-                                    message: {
-                                        id: `acp_frame_tr_${pr.callId}`,
-                                        role: "tool",
-                                        contentType: "tool-result",
-                                        toolName: pr.name,
-                                        toolCallId: pr.callId,
-                                        text: pr.result,
-                                    } as EgressSourceMsg,
-                                    nowMs: Date.now(),
-                                });
-                            }
+                            // The compress tool-call / tool-result frames are NEVER booked:
+                            // a fold's summary already lives in its acp_summary carrier and a
+                            // no-op's text in the receipt row above. Booking the frames too
+                            // stored the SAME summary a second time in the ledger (owner
+                            // report 2027-01-03): every served request then carried the full
+                            // summary twice — once per compress, forever, because covered
+                            // ranges never retire the frames. The proxy-mode doctrine (KDD #7)
+                            // keeps the tool call ephemeral; the carrier / receipt row IS the
+                            // durable compression tail, and it is already byte-stable across
+                            // turns (booked before the round-2 refresh), so the #10210 prefix
+                            // stability does not depend on the frames.
                         }
                     }
                 }
