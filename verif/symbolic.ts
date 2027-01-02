@@ -1509,10 +1509,68 @@ const mergeBranch = (
   };
 
   const valEq = (a: SymVal, b: SymVal): Bool<"main"> | null => {
+    // #10188 — conditional undefined/null presence: a value tagged with
+    // undefUnder/nullUnder is the payload only when both tags are false and
+    // is the nullish literal under the matching tag. Strict / SameValueZero
+    // equality must honor that instead of comparing payloads blindly.
+    if (a === b) return bool(ctx, true);
+    const ka: string = (a as { kind: string }).kind, kb: string = (b as { kind: string }).kind;
+    const aU = (a as { undefUnder?: Bool<"main"> }).undefUnder;
+    const aN = (a as { nullUnder?: Bool<"main"> }).nullUnder;
+    const bU = (b as { undefUnder?: Bool<"main"> }).undefUnder;
+    const bN = (b as { nullUnder?: Bool<"main"> }).nullUnder;
+    if (aU !== undefined || aN !== undefined || bU !== undefined || bN !== undefined) {
+      const aNullish = ka === "undef" || ka === "null";
+      const bNullish = kb === "undef" || kb === "null";
+      if (aNullish && bNullish) return bool(ctx, ka === kb);
+      if (aNullish || bNullish) {
+        const litKind = aNullish ? ka : kb;
+        const tag = litKind === "null" ? (aNullish ? bN : aN) : (aNullish ? bU : aU);
+        return tag ?? bool(ctx, false);
+      }
+      if (ka === "any" || kb === "any") return null;
+      // Both operands can be the SAME nullish literal at once (both
+      // undefined / both null) — equality holds there even when the payload
+      // kinds differ or the payload comparison is unmodelable.
+      const bothAbsent = orFold(
+        aU && bU ? andFold(aU, bU) : undefined,
+        aN && bN ? andFold(aN, bN) : undefined,
+      );
+      const present = (u: Bool<"main"> | undefined, n: Bool<"main"> | undefined): Bool<"main"> | undefined => {
+        const notU = u ? notFold(u) : undefined;
+        const notN = n ? notFold(n) : undefined;
+        return notU && notN ? andFold(notU, notN) : (notU ?? notN);
+      };
+      let payload: Bool<"main"> | null = null;
+      if (ka === kb) {
+        if (isNum(a) && isNum(b)) {
+          const ac = numC(a.t), bc = numC(b.t);
+          payload = ac !== undefined && bc !== undefined ? bool(ctx, ac === bc) : a.t.eq(b.t);
+        } else if (isStr(a) && isStr(b)) {
+          const ac = strConst.get(a.t), bc = strConst.get(b.t);
+          if (ac !== undefined && bc !== undefined) payload = bool(ctx, ac === bc);
+          else if (typeof (a.t as { eq?: unknown }).eq !== "function" || typeof (b.t as { eq?: unknown }).eq !== "function") payload = null;
+          else payload = a.t.eq(b.t);
+        } else if (isBool(a) && isBool(b)) {
+          const ac = boolConst.get(a.t), bc = boolConst.get(b.t);
+          payload = ac !== undefined && bc !== undefined ? bool(ctx, ac === bc) : a.t.eq(b.t);
+        }
+      }
+      if (payload === null) {
+        // Different concrete kinds: the payload arms are provably unequal,
+        // so only the both-absent term survives. Same-kind containers
+        // (obj/arr/fn) have unknown payload equality: degrade unless the
+        // both-absent term already decides the comparison.
+        if (ka !== kb) return bothAbsent ?? bool(ctx, false);
+        const bothAbsentC = bothAbsent === undefined ? null : constBool(bothAbsent);
+        if (bothAbsentC === true) return bothAbsent!;
+        return null;      }
+      const presentEq = andFold(andFold(present(aU, aN), present(bU, bN)), payload);
+      return orFold(bothAbsent, presentEq) ?? bool(ctx, false);
+    }
     // undefined / null never equal anything: a switch over an out-of-range
     // slot read (phantom tail of a symbolic-length array) must simply not
     // match its cases — NOT degrade the whole statement.
-    const ka: string = (a as { kind: string }).kind, kb: string = (b as { kind: string }).kind;
     if (ka === "undef" || ka === "null" || kb === "undef" || kb === "null") {
       return bool(ctx, ka === kb);
     }
