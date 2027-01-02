@@ -228,6 +228,11 @@ export const LIVE_FILES = [
     // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
     // no ports); zone band is belt-and-braces — the entry is for the tripwire
     "tests/egress-dupwrite-guard.test.ts",
+    // #9998: spawns only a fake `git` PATH shim (a no-op `git.cmd` on Windows)
+    // via the plugin-spec child_process path; each fixture is mkdtemp-isolated
+    // (its own XDG dirs), binds no ports, no network, no real user config —
+    // the entry is for the SPAWN_RE tripwire alone.
+    "tests/plugin-install-git-ref-validation.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
