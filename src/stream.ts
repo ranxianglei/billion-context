@@ -111,12 +111,28 @@ function refNum(ref: string): number {
  *  retry loop without another round-trip. Boundary counts ACTIVE blocks
  *  only — after a decompress (blocks inactive) the restored span shows as
  *  compressible again, which is exactly the recoverable truth. */
-function compressionRecovery(ctx: RewriteCtx): { hint: string; canRetry: boolean } {
+function compressionRecovery(ctx: RewriteCtx, rejected: Array<{ startRef: string; endRef: string }> = []): { hint: string; canRetry: boolean } {
+    // #9963 (no-op loop): the recovery offer must NEVER re-advertise a span that
+    // overlaps the range the model just tried and the kernel refused. The hint
+    // text said "do not repeat the rejected call" but the OFFERED refs still
+    // listed the identical dead span (live: m00247–m00307 no-op storm — the
+    // receipt re-recommended exactly what it rejected), and the model obeys the
+    // refs ("use these refs exactly as listed") over the prose. Enforce the
+    // no-repeat structurally: drop any offered range overlapping a rejected one.
+    const refNumOf = (ref: string): number => Number(ref.replace(/\D/g, ""));
+    const overlapsRejected = (r: { startRef: string; endRef: string }): boolean => {
+        const lo = refNumOf(r.startRef), hi = refNumOf(r.endRef);
+        return rejected.some((x) => {
+            const a = refNumOf(x.startRef), b = refNumOf(x.endRef);
+            return Math.max(lo, Math.min(a, b)) <= Math.min(hi, Math.max(a, b));
+        });
+    };
     try {
         const live = liveCompressionRanges(ctx);
         if (live) {
-            if (live.ranges.length > 0) {
-                const ranges = formatRanges(live.ranges, []).replace(/\s*\n\s*/g, " ");
+            const eligible = live.ranges.filter((r) => !overlapsRejected(r));
+            if (eligible.length > 0) {
+                const ranges = formatRanges(eligible, []).replace(/\s*\n\s*/g, " ");
                 return { hint: ` Current compressible ranges (use these refs exactly as listed): ${ranges} Do not repeat the rejected call unchanged; use only the eligible ranges listed here.`, canRetry: true };
             }
             if (live.nudge.tier !== null && live.nudge.tier >= 2) {
@@ -136,7 +152,7 @@ function compressionRecovery(ctx: RewriteCtx): { hint: string; canRetry: boolean
             const minChars = ctx.config.compress.minCompressRange;
             const submitGate = (r: CompressibleRangeItem): boolean =>
                 minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
-            const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+            const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs).filter((r) => !overlapsRejected(r));
             if (ranges.length > 0) {
                 const formatted = formatRanges(ranges, []).replace(/\s*\n\s*/g, " ");
                 return { hint: ` Current compressible ranges from the last compression check (use these refs exactly as listed; recheck acp_status if one is rejected): ${formatted} Do not repeat the rejected call unchanged.`, canRetry: true };
@@ -1936,7 +1952,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // resend" but never says what TO do, which is how the retry
                 // loops persisted (#4521). eligibilityFailure stays guarded by
                 // compressionRecovery itself (never a guessed span).
-                const recovery = compressionRecovery(ctx);
+                const recovery = compressionRecovery(ctx, ranges);
                 // #9570 review (BLOCKER): the no-op carries the kernel's counter
                 // (always 0 here — nothing was folded). Omitting it made the
                 // loud recordCompressAttempt validation throw on EVERY no-op on
