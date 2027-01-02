@@ -2038,13 +2038,29 @@ const mergeBranch = (
       const base = evalExpr(target.expression, frame, st, depth);
       const idx = evalExpr(target.argumentExpression, frame, st, depth);
       if (isArr(base) && isNum(idx)) {
-        const elems = base.elems.map((e, k) => iteVal(numEq(ctx, idx.t, num(ctx, k)), value, e));
-        if (base.elems.length < N) {
-          elems.push(iteVal(numEq(ctx, idx.t, num(ctx, base.elems.length)), value, { kind: "undef" }));
+        const idxC = numC(idx.t);
+        const lenC = numC(base.len);
+        // JS array-index assignment: i < len overwrites, i == len appends,
+        // i > len extends the array to i+1 with holes (undefined slots).
+        // Exact modeling needs a non-negative integer index within the slot
+        // budget N; anything else degrades loudly.
+        if (idxC === undefined) { degrade(st, target, "array element write with symbolic index"); return false; }
+        if (!Number.isInteger(idxC) || idxC < 0) { degrade(st, target, "array element write with non-array-index numeric key"); return false; }
+        if (idxC >= N) { degrade(st, target, `array element write index ${idxC} exceeds modeled capacity ${N}`); return false; }
+        const elems = base.elems.slice();
+        if (lenC !== undefined) {
+          for (let k = lenC; k < idxC; k++) { while (elems.length <= k) elems.push({ kind: "undef" }); elems[k] = { kind: "undef" }; }
         }
-        // a[i] = v with i ≥ len grows the array to i+1
-        const grown = iteVal(idx.t.gt(base.len), { kind: "num", t: idx.t.add(num(ctx, 1)) }, { kind: "num", t: base.len });
-        return writeLValue(target.expression, { kind: "arr", elems, len: (grown as { t: Num }).t } as never, frame, st, depth);
+        while (elems.length <= idxC) elems.push({ kind: "undef" });
+        elems[idxC] = value;
+        if (lenC !== undefined) {
+          const grownLen = idxC < lenC ? lenC : idxC + 1;
+          if (grownLen > N) { degrade(st, target, `array element write length ${grownLen} exceeds modeled capacity ${N}`); return false; }
+          return writeLValue(target.expression, { kind: "arr", elems, len: num(ctx, grownLen) } as never, frame, st, depth);
+        }
+        const ge = notFold(numGt(ctx, base.len, idx.t)!);
+        const grown = iteVal(ge, { kind: "num", t: num(ctx, idxC + 1) }, { kind: "num", t: base.len }) as { kind: "num"; t: Num };
+        return writeLValue(target.expression, { kind: "arr", elems, len: grown.t } as never, frame, st, depth);
       }
       if (isObj(base) && isStr(idx)) {
         // Record write: obj[key] = v. Const keys (the common case — ids,
