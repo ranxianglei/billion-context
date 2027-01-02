@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// #9568: built-in preflight runs on the non-egress path.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // Fail fast on 4xx retries so the #663 learn path exercises immediately
 // instead of burning the default replay attempts.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
@@ -215,7 +218,8 @@ test("e2e #663 (order A, stream-first): learn both rejections, summary recovers,
 
         const sess = listSessions().find((s) => s.id.includes("s663-resp-a"));
         assert.ok(sess, "session recorded");
-        assert.equal(sess?.metadata?.preflightStreamSummary, true, "stream preference learned on the session");
+        const streamKey = "sha256:" + createHash("sha256").update(learnKey(upstreamUrl, "gpt-6-astra")).digest("hex");
+        assert.deepEqual(sess.metadata.preflightStreamSummaryByRoute, { [streamKey]: true });
         const learned = sess?.metadata?.preflightNoMaxOutputTokens as Record<string, unknown> | undefined;
         assert.ok(learned && typeof learned === "object", "max_output_tokens rejection learned on the session");
         assert.equal(learned?.[learnKey(upstreamUrl, "gpt-6-astra")], true, "learning scoped to upstream URL + model");
@@ -332,7 +336,7 @@ test("e2e #663 (standard provider): max_output_tokens retained, no capability le
         assert.ok(sess, "session recorded");
         assert.notEqual(sess?.metadata?.preflightNoMaxOutputTokens, true, "no max_output_tokens learning for a standard provider");
         assert.equal((sess?.metadata?.preflightNoMaxOutputTokens as Record<string, unknown> | undefined)?.[learnKey(`http://127.0.0.1:${upstreamPort}/responses`, "gpt-6-astra")], undefined, "no per-endpoint learning recorded");
-        assert.equal(sess?.metadata?.preflightStreamSummary, undefined, "no stream learning for a standard provider");
+        assert.equal(sess.metadata.preflightStreamSummaryByRoute, undefined, "no stream learning for a standard provider");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();

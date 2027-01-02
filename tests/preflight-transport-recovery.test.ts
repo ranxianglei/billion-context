@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, test } from "node:test";
 import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
+import { withFetchTransport } from "../src/fetch-transport.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -26,7 +27,6 @@ afterEach(() => {
 function fixture(url: string, signal?: AbortSignal) {
     const logs: string[] = [];
     const session = getSession(`transport-${randomUUID()}`);
-    session.metadata.preflightStreamSummary = true;
     const messages: CoreMessage[] = [
         { id: "first", role: "user", contentType: "text", text: "Keep the task goal and acceptance criteria." },
         { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(4000) },
@@ -36,7 +36,7 @@ function fixture(url: string, signal?: AbortSignal) {
         core: createCore(), session,
         config: defaultConfig(6000, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
         prompts: defaultPrompts, protocol: "responses", url,
-        headers: {}, model: "test-model", signal,
+        headers: {}, model: "test-model", signal, forceStreamSummary: true,
         log: (_level, message) => { logs.push(message); },
     };
     return { deps, messages, logs, session };
@@ -76,6 +76,107 @@ async function withUpstream(handler: (res: http.ServerResponse, attempt: number)
         server.closeAllConnections();
         await closed;
     }
+}
+
+const streamRejection = { error: { code: "unsupported_parameter", param: "stream" } };
+
+async function runRejection(reply: (attempt: number) => Response,
+    mode: Pick<PreflightDeps, "forceStreamSummary" | "streamSummaryOff"> = {}) {
+    const { deps, messages, session, logs } = fixture("https://example.invalid/v1/responses");
+    // Several messages fit into a chunk above the halving floor (#1993).
+    deps.config.modelContextLimit = 10000;
+    messages.splice(1, 1, ...Array.from({ length: 12 }, (_, index) => ({
+        ...messages[1], id: "part-" + index, text: "FILLER_".repeat(800),
+    })));
+    const modes: boolean[] = [];
+    const sizes: number[] = [];
+    const result = await withFetchTransport(async (_, init) => {
+        const body = String(init.body);
+        modes.push(JSON.parse(body).stream);
+        sizes.push(body.length);
+        return reply(modes.length);
+    }, () => preflightCompress({ ...deps, forceStreamSummary: false, ...mode }, messages));
+    assert.equal(session.metadata.preflightStreamSummaryByRoute, undefined);
+    return { result, modes, sizes, logs };
+}
+
+for (const [name, mode, genericFirst, expected] of [
+    ["normal", {}, false, [false]],
+    ["forced SSE", { forceStreamSummary: true }, false, [true]],
+    ["streaming off", { streamSummaryOff: true }, false, [false]],
+    ["after an unknown 400", {}, true, [false, true]],
+] as const) {
+    test("preflight stops on an explicit stream rejection: " + name, async () => {
+        const { result, modes } = await runRejection(n => Response.json(
+            genericFirst && n === 1 ? { error: "gateway policy", metadata: { retryable: true } } : streamRejection,
+            { status: 400 }), mode);
+        assert.deepEqual(modes, expected);
+        assert.equal(result.failure?.status, 400);
+        assert.equal(result.failure?.retryable, false);
+    });
+}
+
+test("preflight shrinks a size rejection even with retryable metadata", async () => {
+    const { modes, sizes } = await runRejection(n => n === 1
+        ? Response.json({ error: { code: "context_length_exceeded" }, metadata: { retryable: true } }, { status: 400 })
+        : Response.json(streamRejection, { status: 400 }));
+    assert.deepEqual(modes, [false, false]);
+    assert.ok(sizes[1] < sizes[0], "the second request must cover a smaller span: " + sizes);
+});
+
+test("preflight ignores retryable metadata on an unknown 400 during a slow socket probe", async t => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const { modes, result } = await runRejection(n => {
+        if (n === 1) {
+            now += 60000;
+            throw new TypeError("fetch failed", { cause: { code: "UND_ERR_SOCKET" } });
+        }
+        return Response.json({ error: "gateway policy", metadata: { retryable: true } }, { status: 400 });
+    });
+    assert.deepEqual(modes, [false, true]);
+    assert.equal(result.failure?.status, 400);
+    assert.equal(result.failure?.retryable, false);
+});
+
+test("preflight exhausts a retryable HTTP 400 without a new SSE budget", async () => {
+    const { modes, result } = await runRejection(() => Response.json(
+        { error: { code: "access_denied", retryable: true } }, { status: 400 }));
+    assert.deepEqual(modes, [false, false, false]);
+    assert.equal(result.failure?.status, 400);
+    assert.equal(result.failure?.retryable, true);
+});
+
+test("preflight preserves the #1993 HTTP 401 diagnostic without echoing credentials", async () => {
+    const { result, modes, logs } = await runRejection(() => Response.json(
+        { error: { code: "invalid_api_key", message: PARTIAL } }, { status: 401 }));
+    assert.deepEqual(modes, [false]);
+    assert.equal(result.failure?.retryable, false);
+    assert.ok(result.failure?.detail.includes("rejected by the upstream (HTTP 401)"));
+    assert.ok(!result.failure?.detail.includes(PARTIAL));
+    assert.ok(logs.every(line => !line.includes(PARTIAL)));
+});
+
+for (const [status, error] of [
+    [503, new DOMException(PARTIAL, "TimeoutError")],
+    [504, new TypeError("terminated", { cause: new DOMException(PARTIAL, "AbortError") })],
+    [524, new DOMException(PARTIAL, "AbortError")],
+] as const) {
+    test("preflight stops on an interrupted HTTP " + status + " error body without retrying or learning SSE", async () => {
+        const { result, modes, logs } = await runRejection(n => {
+            if (n > 1) return Response.json({ output_text: SUMMARY });
+            return new Response(new ReadableStream({
+                start(controller) { controller.enqueue(Buffer.from(PARTIAL)); },
+                pull(controller) { controller.error(error); },
+            }), { status });
+        });
+        assert.deepEqual(modes, [false]);
+        assert.equal(result.compressedRanges, 0);
+        assert.equal(result.failure?.status, status);
+        assert.equal(result.failure?.retryable, false);
+        assert.ok(!result.failure?.detail.includes(PARTIAL));
+        assert.ok(logs.every(line => !line.includes(PARTIAL)));
+    });
 }
 
 test("preflight retries a 200 summary body socket reset, applying only the complete retry", async () => {
@@ -313,12 +414,13 @@ test("preflight non-streaming summary learns SSE on tightened first-byte timeout
     assert.ok(address && typeof address === "object");
     try {
         const f = fixture(`http://127.0.0.1:${address.port}/responses`);
-        delete f.session.metadata.preflightStreamSummary;
+        delete f.deps.forceStreamSummary;
         const result = await preflightCompress(f.deps, f.messages);
         assert.equal(result.fitsWindow, true, result.failure?.detail);
         assert.equal(nonStreamHits, 1, "surfaces immediately after 1 non-streaming first-byte timeout");
         assert.ok(streamHits >= 1, "falls back to SSE immediately");
-        assert.equal(f.session.metadata.preflightStreamSummary, true, "learns SSE for the session");
+        const key = "sha256:" + createHash("sha256").update(f.deps.url + "\0" + f.deps.model).digest("hex");
+        assert.deepEqual(f.session.metadata.preflightStreamSummaryByRoute, { [key]: true });
     } finally {
         if (prevFirstByte === undefined) delete process.env.BILI_UPSTREAM_FIRST_BYTE_MS;
         else process.env.BILI_UPSTREAM_FIRST_BYTE_MS = prevFirstByte;
