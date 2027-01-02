@@ -1217,8 +1217,11 @@ export function recordEgressFoldDelta(args: {
  *  turn's flow batch is booked (the nudge block in src/server/lane-run.ts
  *  runs after recordEgressLaneTurn), so the injection has no flow row of its
  *  own: the record is queued at the injection seam (pushNudgeInject) and
- *  stamped onto the NEXT turn-append's FIRST flow row — the next-row rule —
- *  as `{...NudgeState, injectRecord}` in that row's nudge column. */
+ *  stamped onto the FIRST message flow row written after the injection — the
+ *  next-row rule — as `{...NudgeState, injectRecord}` in that row's nudge
+ *  column. Which turn's batch that is depends on the arm (a normal deferred
+ *  turn rides its own request batch; a passive compress rides the next turn's
+ *  batch) — see docs/egress-plane.md. */
 export interface NudgeInjectRecord {
     /** The recommended compressible ranges at injection time — the turn's
      *  NudgeDecision.compressibleRanges, verbatim (mref endpoints + tokens +
@@ -1246,9 +1249,11 @@ export interface NudgeInjectRecord {
  *  record drops with a loud warn (rule 0: no silent loss, rate-limited to one
  *  warn per session per 60s so a stuck queue cannot spam the log). Lifecycle:
  *  process-local — a session that injects and is then deleted leaves ≤64
- *  records behind until restart, and a fork does NOT carry the queue
- *  (egressFork copies flow ROWS). Bounded per session by design; no eviction
- *  seam is wired (the store has no per-session hook this could ride). */
+ *  records behind until restart (plus its rate-limit entry in
+ *  nudgeInjectWarnState, one tiny {at, dropped} object), and a fork does NOT
+ *  carry the queue (egressFork copies flow ROWS). Bounded per session by
+ *  design; no eviction seam is wired (the store has no per-session hook this
+ *  could ride). */
 const NUDGE_INJECT_QUEUE_CAP = 64;
 const nudgeInjectQueue = new Map<string, NudgeInjectRecord[]>();
 const nudgeInjectWarnState = new Map<string, { at: number; dropped: number }>();
@@ -1336,13 +1341,17 @@ export function appendEgressTurnBatch(args: {
     // append. Since #8312 the appendFold call below IS the single write path
     // (a block-plane store always has the fold methods), so the record rides
     // it too — but ONLY when row 0 is a MESSAGE row: `foldPlan === null` AND
-    // the first op is an insert. A reconcile/re-anchor batch is D-first
-    // (buildReconcileOps puts the orphan-band deletion ahead of the upserts)
-    // and a real fold's first row is a deletion turn — neither stamps nor
-    // consumes (the record rides the next message batch). Review round 2
-    // (issue #10288): the op-type gate closes that D-row hole.
+    // the first op is a MESSAGE insert (rid >= 1). A reconcile/re-anchor batch
+    // is D-first (buildReconcileOps puts the orphan-band deletion ahead of the
+    // upserts) and a real fold's first row is a deletion turn — neither stamps
+    // nor consumes (the record rides the next message batch). Review round 2
+    // (issue #10288): the op-type gate closes that D-row hole. Review round 3:
+    // the rid gate (>= 1) makes "MESSAGE row" literal — the system/tools head
+    // rows carry sentinel rids 0/-1, so a head-row insert leading a batch no
+    // longer takes the stamp either.
     const pendingInject = ops.length > 0 ? peekNudgeInject(sessionId) : undefined;
-    const stampable = ops.length > 0 && ops[0]!.type === "I";
+    const firstOp = ops[0];
+    const stampable = firstOp !== undefined && firstOp.type === "I" && firstOp.rid >= 1;
     const row0NudgeJson = pendingInject !== undefined && stampable ? mergeNudgeInject(args.nudgeJson, pendingInject) : undefined;
     // discussions/8312 (the table-as-input-domain flip): with a block ledger
     // present AND a store that supports the fold write, the message batch and

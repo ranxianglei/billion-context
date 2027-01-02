@@ -682,14 +682,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") {
         recordNudgeInject(session, nudge);
-        // #10288: the injection happened in the gap AFTER this turn's flow
-        // batch was booked (deferred arm: buffered, not yet flushed — the
-        // flush lands after this seam, so the record rides THAT flush; the
-        // passive arm pre-flushes, so its record rides the next turn) — the
-        // injection has no flow row of its own. Queue the record; the next
-        // flow-row write (appendEgressTurnBatch) stamps it onto that batch's
-        // FIRST message row (the next-row rule). Plane off → no flow rows
-        // exist to ride, so nothing is queued.
+        // #10288: the injection has no flow row of its own (the nudge text is
+        // wire-level — appended by the outbound adapter, never a conversation
+        // row), so the record is queued here and rides the next flow-row write.
+        // Which write that is depends on the arm: the deferred arm's batch is
+        // buffered, not yet flushed — the flush lands after this seam, so the
+        // record rides THAT flush; the passive arm pre-flushes, so its record
+        // rides the next turn. The next flow-row write (appendEgressTurnBatch)
+        // stamps it onto that batch's FIRST message row (the next-row rule).
+        // Plane off → no flow rows exist to ride, so nothing is queued.
         if (egressPlaneGateOn()) {
             pushNudgeInject(sessionId, {
                 ranges: nudge?.compressibleRanges ?? [],

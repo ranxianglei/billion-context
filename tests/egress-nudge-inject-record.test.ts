@@ -28,7 +28,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, type EgressOp, type InsertOp } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, EGRESS_SYSTEM_MSGID, type EgressOp, type InsertOp } from "../src/storage/egress-state.ts";
 import { appendEgressTurnBatch, peekNudgeInject, pushNudgeInject, takeNudgeInject, type EgressOpLogStore, type NudgeInjectRecord } from "../src/storage/egress-record.ts";
 import { type EgressBlockLedgerInput, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 
@@ -295,6 +295,38 @@ test("#10288: D-first batch (reconcile/re-anchor shape) — row 0 is a deletion,
             assert.equal((JSON.parse(r.nudge!) as Record<string, unknown>).injectRecord, undefined, "no row carries the record — the D-first batch refused to stamp");
         }
         assert.deepEqual(peekNudgeInject(S), r1, "the D-first batch does NOT consume — the record rides the next message batch");
+    } finally {
+        close(H);
+    }
+});
+
+test("#10288: a head-row insert (system sentinel rid 0) leading a batch is NOT a message row — no stamp, no consume (review round 3)", () => {
+    const H = open();
+    try {
+        const S = "sess-headrow";
+        const ops1 = insOps(2, null);
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: ops1, baseSeq: undefined, nowMs: 1000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        const r1 = rec({ at: 777 });
+        pushNudgeInject(S, r1);
+        // The system/tools head rows carry sentinel rids (system = 0, tools =
+        // -1, egressHeadRowRid); a message row is an insert with rid >= 1. A
+        // batch whose first op is a head-row INSERT passes the op-type gate
+        // but the rid gate refuses it — the record waits for a message batch.
+        const headOp: EgressOp = { type: "I", msgid: EGRESS_SYSTEM_MSGID, rid: 0, after: null, tokens: 5, typeTag: "system", bytes: JSON.stringify({ role: "system", content: "sys" }) };
+        const tail = insOps(1, (ops1[1] as InsertOp).rid);
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: [headOp, ...tail], baseSeq: undefined, nowMs: 2000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        let rows = flowRows(H, S);
+        assert.equal(rows.length, 4, "turn 1 (2 message rows) + turn 2 (head-row insert + message row)");
+        for (const r of rows) {
+            assert.equal((JSON.parse(r.nudge!) as Record<string, unknown>).injectRecord, undefined, "no row carries the record — the head-row insert refused to stamp");
+        }
+        assert.deepEqual(peekNudgeInject(S), r1, "the head-row batch does NOT consume — the record rides the next MESSAGE batch");
+        // a subsequent message batch (row 0 rid >= 1) stamps + consumes
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: insOps(1, (tail[0] as InsertOp).rid), baseSeq: undefined, nowMs: 3000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        rows = flowRows(H, S);
+        assert.equal(rows.length, 5);
+        assert.deepEqual((JSON.parse(rows[4].nudge!) as Record<string, unknown>).injectRecord, r1, "the message batch stamps its row 0");
+        assert.equal(peekNudgeInject(S), undefined, "queue drained");
     } finally {
         close(H);
     }

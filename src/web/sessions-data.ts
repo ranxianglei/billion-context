@@ -1913,7 +1913,7 @@ function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
     if (r.nudge !== null) {
         try {
             const parsed = JSON.parse(r.nudge) as { injectRecord?: unknown } | null;
-            if (parsed !== null && typeof parsed === "object" && parsed.injectRecord !== undefined) nudgeInject = true;
+            if (parsed !== null && typeof parsed === "object" && parsed.injectRecord !== null && typeof parsed.injectRecord === "object") nudgeInject = true;
         } catch (err) {
             loggerLog("warn", `[egress-flow] unparseable nudge column on flow row op_seq ${r.opSeq} — nudgeInject flag left off (the point read shows the raw column): ${err instanceof Error ? err.message : String(err)}`);
         }
