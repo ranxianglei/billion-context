@@ -2,14 +2,14 @@
 // patch-gate.mjs — runtime shims for scripts/release-gate-local.mjs so the gate
 // works against KEYED public model APIs, not just keyless local sglang.
 //
-// Every patch is GUARDED: applied only when the exact upstream pattern is found
-// exactly once; otherwise it prints SKIPPED (upstream already has the feature,
-// or the script changed shape — fail loudly in the summary, never silently).
-//
-// Upstream PR (to make these shims unnecessary) should add:
-//   GATE_PRIMARY_KEY (default "gate-local") fed into BILI_GATE_KEY, and
-//   reachability-based probes (any HTTP response counts — 401/404 still proves
-//   the endpoint is alive; only network errors mean "service down").
+// Newer upstreams implement keyed-API support NATIVELY (GATE_PRIMARY_KEY fed
+// into BILI_GATE_KEY + reachability-based probes: any HTTP response counts —
+// 401/404 still proves the endpoint is alive; only network errors mean
+// "service down"). When the target already carries that wiring, no shims are
+// applied. For older revisions the guarded shims below apply; every patch is
+// STRICT — pattern missing AND replacement missing means the target drifted:
+// FAIL loudly (exit 1), never silently SKIP, so the container build can never
+// run half-shimmed.
 import fs from "node:fs";
 
 const file = process.argv[2];
@@ -20,10 +20,27 @@ if (!file || !fs.existsSync(file)) {
 let src = fs.readFileSync(file, "utf8");
 let fail = 0;
 
+// Native keyed-API support (GATE_PRIMARY_KEY credential + reachability
+// probes) present → the shims below are unneeded. Partial wiring = drift →
+// fail loudly rather than shim a half-native script.
+if (src.includes("GATE_PRIMARY_KEY") && src.includes("res.status > 0")) {
+  console.log("patch-gate: upstream has native keyed-API support (GATE_PRIMARY_KEY + reachability probes) — no shims needed");
+  process.exit(0);
+}
+if (src.includes("GATE_PRIMARY_KEY") || src.includes("res.status > 0")) {
+  console.log("patch-gate: FAIL target has partial keyed-API wiring (drift) — refusing to shim a half-native script");
+  process.exit(1);
+}
+
 function patchOnce(name, find, replace) {
+  if (src.includes(replace)) {
+    console.log(`patch-gate: already applied ${name}`);
+    return;
+  }
   const n = src.split(find).length - 1;
   if (n === 0) {
-    console.log(`patch-gate: SKIP ${name} (pattern not present — already patched upstream?)`);
+    console.log(`patch-gate: FAIL ${name} (pattern not present and replacement not found — target drifted; refusing to run half-shimmed)`);
+    fail++;
     return;
   }
   if (n > 1) {

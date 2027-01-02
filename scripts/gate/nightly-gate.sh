@@ -3,23 +3,27 @@
 #
 # Runs a compact cross-host subset of the cell matrix against the local
 # model and appends one TSV line per cell to gate-reports/nightly/.
-# Exits 0 always (cron must not page on a red verdict — the report file IS
-# the verdict); "env-blocked" lines record days the model was down.
+# Exits 0 on verdicts (cron must not page on a red verdict — the report file
+# IS the verdict); "env-blocked" lines record days the model was down. A
+# MISSING model configuration is not a verdict — it exits 2 loudly.
 #
 # Cron (user crontab, installed 2026-12-01):
 #   30 4 * * * /home/dog/tmp/biligate/scripts/gate/nightly-gate.sh >> /home/dog/tmp/biligate/gate-reports/nightly/cron.log 2>&1
 #
-# Env overrides (all optional):
-#   GATE_SGLANG_URL (default http://127.0.0.1:8299)
-#   GATE_SGLANG_MODEL (default qwen3.8-27b-w8a16)
+# Env (GATE_SGLANG_URL and GATE_SGLANG_MODEL are REQUIRED — no defaults: a
+# retired port/model would env-block every cell while the report looks like a
+# normal red day; set them in the cron environment or a sourced env file):
 #   GATE_PI_BIN (default /home/dog/.local/bin/pi)
 #   NIGHTLY_CELLS (default "dsh-IC-IC-S0-CA dsh-IC-IC-S4-CB pi-IC-IC-S0-CA")
 
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.."
 export PATH="/home/dog/.local/lib/node/bin:/home/dog/.local/bin:$PATH"
-export GATE_SGLANG_URL="${GATE_SGLANG_URL:-http://127.0.0.1:8299}"
-export GATE_SGLANG_MODEL="${GATE_SGLANG_MODEL:-qwen3.8-27b-w8a16}"
+if [ -z "${GATE_SGLANG_URL:-}" ] || [ -z "${GATE_SGLANG_MODEL:-}" ]; then
+  echo "FATAL: GATE_SGLANG_URL and GATE_SGLANG_MODEL must be set explicitly (no defaults — a retired port/model silently env-blocks every cell)." >&2
+  exit 2
+fi
+export GATE_SGLANG_URL GATE_SGLANG_MODEL
 export GATE_PI_BIN="${GATE_PI_BIN:-/home/dog/.local/bin/pi}"
 CELLS="${NIGHTLY_CELLS:-dsh-IC-IC-S0-CA dsh-IC-IC-S4-CB pi-IC-IC-S0-CA}"
 

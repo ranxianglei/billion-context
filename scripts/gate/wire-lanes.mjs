@@ -184,7 +184,7 @@ const transcript = []; // { id, text, role: "user" | "assistant" }
 let idSeq = 0;
 const nid = () => `gate-w-${String(++idSeq).padStart(4, "0")}`;
 
-// A thinking model (qwen4 on :8399) spends its whole completion budget on
+// A thinking model spends its whole completion budget on
 // reasoning before any text: at max_tokens=1024 the t3 recall turn returned
 // ZERO text blocks (stop_reason=max_tokens), which both fails the recall and
 // orphans a whitespace ledger row downstream. 1024 was sized for a

@@ -114,9 +114,11 @@ The Agent does steps 1–6, the human does step 7 (merge).
    proxy recognizes its dsh-managed install and reads `latest` from the
    configured update registry. Everything is hermetic (own `DSH_HOME`,
    `BILI_CONFIG_FILE`, sessions/XDG dirs, ports); it never touches `~/.dsh` or
-   running proxies. Prerequisites are probed and missing lanes are skipped
-   with a warning — see the header of `scripts/release-gate-local.mjs` for all
-   `GATE_*` knobs. Windows-specific update lanes (global installer,
+   running proxies. Prerequisites are probed and a dead prerequisite fails the
+   run loudly with its exact URL and reason — lanes are skipped only with an
+   explicit `--skip`, and any HTTP response (401/404 included, from keyed
+   gateways) counts as "endpoint alive" — see the header of
+   `scripts/release-gate-local.mjs` for all `GATE_*` knobs. Windows-specific update lanes (global installer,
    desktop-profile in-place swap, doctor) stay on the Win10 VM checklist below.
 6. **Commit, push, open PR** — release-commit convention:
    - Message: `release v{VERSION}`

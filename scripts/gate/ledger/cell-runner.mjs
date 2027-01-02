@@ -19,9 +19,9 @@
 //   0 pass · 1 verdict red · 2 driver not built yet · 3 unknown/N/A cell
 //   4 env preflight failed · 5 crash
 //
-// Env (defaults): GATE_SGLANG_URL http://127.0.0.1:8299 (operator's gate
-// model; 8299 = qwen3.8-27b-w8a16 deployment) · GATE_SGLANG_MODEL
-// "qwen3.8-27b-w8a16" · GATE_DSH_BIN dsh · GATE_PNPM_BIN pnpm ·
+// Env (GATE_SGLANG_URL + GATE_SGLANG_MODEL are REQUIRED outside stub mode —
+// no defaults: a retired endpoint would env-block every cell silently) ·
+// GATE_DSH_BIN dsh · GATE_PNPM_BIN pnpm ·
 // GATE_TURN_TIMEOUT_MS 300000 · GATE_SMALL_WINDOW 16384 · GATE_BIG_WINDOW
 // 262144 · GATE_CORPUS_TOKENS 9000 · GATE_PREFLIGHT_BUDGET_MS 30000 ·
 // GATE_STUB 1 = Tier-1 model-free mode (shared stub upstream; model-behavior
@@ -55,11 +55,19 @@ async function main() {
     process.exit(2);
   }
 
+  // No dead defaults for the model endpoint: a retired port/model would
+  // env-block every cell while the nightly report reads like a normal red
+  // day. Require explicit configuration outside stub mode — fail loudly.
+  if (env("GATE_STUB", "") !== "1" && (!env("GATE_SGLANG_URL") || !env("GATE_SGLANG_MODEL"))) {
+    console.error("cell-runner: GATE_SGLANG_URL and GATE_SGLANG_MODEL are required outside stub mode (no defaults — retired endpoints env-block every cell silently)");
+    process.exit(4);
+  }
+
   const G = {
     dshBin: env("GATE_DSH_BIN", "dsh"),
     pnpmBin: env("GATE_PNPM_BIN", "pnpm"),
-    sglangUrl: env("GATE_SGLANG_URL", "http://127.0.0.1:8299"),
-    sglangModel: env("GATE_SGLANG_MODEL", "qwen3.8-27b-w8a16"),
+    sglangUrl: env("GATE_SGLANG_URL", ""),
+    sglangModel: env("GATE_SGLANG_MODEL", ""),
     turnTimeout: Number(env("GATE_TURN_TIMEOUT_MS", 300_000)),
     smallWindow: Number(env("GATE_SMALL_WINDOW", 16384)),
     bigWindow: Number(env("GATE_BIG_WINDOW", 262144)),
