@@ -69,6 +69,10 @@ On **every model request** the plugin sends:
 
 - `x-bili-plugin-agent: main` (optional) — vetoes side-request demotion for this one request. Requests are otherwise demoted to the verbatim side lane when they look like auxiliary traffic (#388: small `max_tokens`, or a known side persona such as opencode's title generator). A full main turn that re-sends the conversation can still trip those heuristics; stamping `main` keeps it on the kernel path so it captures history, stays compressible and remains forkable. Any other value declares the side persona id itself (it is then matched against the known side-request persona set, not treated as `main`).
 
+For DSH, `x-bili-folded: 1` on a successful model response identifies a summary or retained compression call in that request's outgoing view. The proxy strips upstream copies. The ACP bridge uses the matching committed attempt's disjoint input, cache read, cache write and output counters for occupancy. Without this evidence it keeps the host meter. This header carries no token counts or session history.
+
+DSH 成功响应中的 `x-bili-folded: 1` 表示本次出站上下文含折叠摘要或保留的压缩调用。代理剥离上游同名头。ACP 仅在匹配到已提交请求时，按互不重叠的输入、缓存读写和输出计算占用，否则沿用宿主计量。该响应头不携带用量或会话内容。
+
 Every proxied 2xx response carries `x-bili-session: <server-side session id>` (#4082) — the id the proxy itself keys this conversation by. A client that keeps its own conversation object may store it from any response and send it back as `x-bili-plugin-conversation` on later requests (retries, model switches, resends after resume), keeping identity stable even when the request is driven from an execution context the plugin cannot attribute. The dsh bridge does this automatically in-process (it learns the mapping while attribution works and re-stamps when it breaks); other hosts may adopt the header directly.
 
 Effects on the proxy for that session:

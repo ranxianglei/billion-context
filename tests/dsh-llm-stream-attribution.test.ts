@@ -39,6 +39,7 @@ import { _resetSessionGateForTest, configureSessionGate, readSessionGateRemote }
 import { installNativeFetchIntercept, _resetForTest as resetFetchIntercept } from "../src/agent/native-intercept.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
+import { apply as applyGate } from "../src/agent/dsh-compaction-gate.ts";
 import { WebSocket, WebSocketServer } from "ws";
 
 const MODEL_URL = "https://api.anthropic.com/v1/messages";
@@ -672,5 +673,81 @@ test("side dispatches (declared purpose) ride verbatim; the main turn rides the 
             assert.equal(sideBody["biliMsgIds"], undefined, "side turn: no legacy id stamp either (nothing on that lane reads it)");
             assert.deepEqual(sideBody["messages"], [{ role: "user", content: "title me" }], "side turn: full vendor body rides verbatim");
         });
+    });
+});
+
+// Mirror the DSH loop's start → iterate → append → end ordering. The ACP
+// bridge schedules its measurement on outputTail *before* end is published.
+test("ACP uses only the matching folded response, even with delayed delivery", async () => {
+    await withSetup(async ({ ctx, events }) => {
+        type Session = { id: string };
+        const sessions = new Map<string, Session>();
+        const services = new Map<string, unknown>();
+        const raw = 310_007;
+        const stock = { measure: () => ({ totalTokens: raw }) };
+        const hooks = new Map<string, (...args: any[]) => unknown>();
+        const on = (key: string, fn: (...args: any[]) => unknown) => { hooks.set(key, fn); };
+        applyGate({ on, get: () => stock });
+        ctx.get = key => services.get(key);
+        const host = {
+            fiber: { entry: { options: { name: "@deepseek-ai/dsh-acp", isolate: { tokenMeter: true } } } },
+            on, sessions, provide: (key: string, value: unknown) => services.set(key, value),
+        };
+        const meter = () => services.get("tokenMeter") as { measure(session: Session): { totalTokens: number } };
+        const listen = hooks.get("internal/listener")!;
+        listen.call({ ...host, fiber: {} }, "session/event", () => {}, {});
+        assert.equal(services.size, 0, "unrelated listeners never install the ACP meter");
+        listen.call(host, "session/event", async (session: Session, event: { data: { usage?: unknown } }) => {
+            await Promise.resolve();
+            assert.equal(stock.measure().totalTokens, raw);
+            return event.data.usage ? meter().measure(session).totalTokens : undefined;
+        }, {});
+        const frame = (session: Session, data: object) => hooks.get("agent/assistant-stream")!({ agent: { session }, frame: data });
+        let serial = 0;
+        function start(session: Session, folded: boolean, status = 200, purpose?: string) {
+            sessions.set(session.id, session);
+            const attemptId = String(++serial);
+            const stream = runWaterfall(events, { sessionId: session.id, purpose }, async function* () {
+                _nativeStateForTest().onResponse!(MODEL_URL, new Response(null, {
+                    status, headers: folded ? { "x-bili-folded": "1" } : {},
+                }), { "x-bili-plugin-conversation": session.id });
+                yield 1;
+            });
+            frame(session, { type: "start", attemptId });
+            const it = stream[Symbol.asyncIterator]();
+            return async (usage?: object, outcome = "assistant/message", interrupted = false) => {
+                await it.next();
+                await it.next();
+                const seq = ++serial;
+                const result = outcome === "assistant/message" ? hooks.get("session/event")!(session, {
+                    seq, type: outcome, data: { usage, interrupted },
+                }) : undefined;
+                frame(session, { type: "end", attemptId, outcome: { kind: "committed", eventType: outcome, seq } });
+                return result;
+            };
+        }
+        const a = { id: "A" }, b = { id: "B" };
+        const usage = { inputTokens: 11, cacheReadTokens: 90_000, cacheWriteTokens: 83, outputTokens: 6, reasoningTokens: 4, totalTokens: 90_100 };
+        assert.equal(await start(a, false)(usage), raw);
+        assert.equal(await start(a, true)(usage), 90_100);
+        const old = start(a, true), other = start(b, false), recent = start(a, true);
+        assert.deepEqual(await Promise.all([recent({ inputTokens: 300, outputTokens: 7 }), other(usage), old(usage)]), [307, raw, 90_100]);
+        assert.equal(await start(a, true)(), undefined);
+        assert.equal(await start(a, true)(usage, "assistant/attempt"), undefined);
+        assert.equal(await start(a, true)(usage, "assistant/message", true), raw);
+        assert.equal(await start(a, true, 503)(usage), raw);
+        assert.equal(await start(a, false)(usage), raw);
+        assert.equal(await start(a, true, 200, "session-title")(usage), raw);
+        for (const bad of [{ ...usage, totalTokens: 3 }, { inputTokens: 0, outputTokens: 2 }, { ...usage, cacheWriteTokens: -1 }]) {
+            assert.equal(await start(a, true)(bad), raw);
+        }
+        const bridge = services.get("biliAcpUsage");
+        services.delete("biliAcpUsage");
+        assert.equal(await start(a, true)(usage), raw, "a missing bridge keeps the stock reading");
+        services.set("biliAcpUsage", bridge);
+        const restored = { id: a.id };
+        assert.equal(await start(restored, false)(usage), raw);
+        assert.equal(await start(restored, true)(usage), 90_100);
+        assert.equal(meter().measure(a).totalTokens, raw);
     });
 });

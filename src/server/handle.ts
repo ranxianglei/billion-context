@@ -1598,7 +1598,8 @@ async function handleRequest(
         // mode from then on, keyed by the registered conversation id, and the
         // binding sticks via session.metadata.pluginAgent. stats.requests
         // increments inside prepare() below, so === 0 here means first sight.
-        let pluginAgent = pluginAgentHeader(req.headers);
+        const announcedPlugin = pluginAgentHeader(req.headers);
+        let pluginAgent = announcedPlugin;
         let pluginConversation = pluginConversationHeader(req.headers);
         // The client's own conversation header (x-session-id / x-session-affinity
         // / x-opencode-session / x-acp-session) is the STRONGEST signal that two
@@ -3934,6 +3935,7 @@ async function handleRequest(
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
                         compactionForm: clientCompactionForm,
+                        pluginHeaderMatchesSession: announcedPlugin !== undefined && announcedPlugin === session.metadata.pluginAgent,
                         // zed cloud-wire lane: tool-injection suppression is a
                         // client-entry fact (the zed lane rides NDJSON
                         // byte-passthrough) — published here so the spine never

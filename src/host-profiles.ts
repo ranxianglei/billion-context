@@ -19,6 +19,8 @@
 // environment/profile/request belongs in the WireObservation layer instead.
 export interface HostProfile {
     readonly identity: string;
+    /** The host consumes per-request fold evidence for its ACP display meter. */
+    readonly reportsFoldedUsage?: boolean;
     /**
      * Declared default: does this host register bili's ACP tools host-scope
      * (invisible to the model) by default? dsh does (#3177: 0/3939 preset
@@ -86,7 +88,7 @@ export interface HostProfile {
 }
 
 const PROFILES: Record<string, HostProfile> = {
-    dsh: { identity: "dsh", toolsHostScopedByDefault: true, wantsBillingBlock: true, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: true, envelopeAtFetchLayer: false },
+    dsh: { identity: "dsh", reportsFoldedUsage: true, toolsHostScopedByDefault: true, wantsBillingBlock: true, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: true, envelopeAtFetchLayer: false },
     // #4344: zcode reaches the ACP tools ONLY through its MCP bridge
     // (mcp__bili__* names), and bridge delivery is environmental — zcode's
     // agent modes gate MCP tools, and the degraded shim path serves an EMPTY

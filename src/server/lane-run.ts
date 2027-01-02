@@ -11,7 +11,7 @@
 // outbound protocol without touching this spine.
 
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText } from "acp-kernel";
+import { baseIdOf, renderNudgeText, summaryBlockIdOf } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
@@ -27,6 +27,7 @@ import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
+import { FOLDED_USAGE_HEADER } from "./headers.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName } from "../absorb.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
@@ -168,6 +169,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let contents: unknown[] = inboundConversation(parsed);
     let egressRecordOk = false;
+    let reportFoldedUsage = false;
     let egressArmed = false;
     let toolsOut: unknown = parsed.tools;
     let nudgeText: string | undefined;
@@ -496,6 +498,24 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // same serveSource gate); this guard only stops the delta lane from making
         // it worse with an empty-input CONTINUE.
         if (incrView !== undefined && serveSource === null && relayDecision !== undefined) relayDecision.tailDelta = undefined;
+        // Reconciliation can retire a kernel block once the authoritative
+        // flow has replaced its inputs. Match the booked summary or
+        // retained compression call in this request's outgoing view.
+        if (pluginMode && !isTitleGen && session.state.blocks.length && a.pluginHeaderMatchesSession && laneDecisions.profile.reportsFoldedUsage) {
+            const live = new Set(recorded?.filter(row => row.type === "acp_summary").map(row => row.rid));
+            const visible = new Set(processedMessages.map(m => baseIdOf(m.id)));
+            const summaries = new Set<string>();
+            const calls = new Set<string>();
+            for (const block of session.state.blocks) {
+                if (block.retired || !block.effectiveMessageIds.length) continue;
+                if (block.active || (block.carrierRid !== undefined && live.has(block.carrierRid))) summaries.add(block.blockId);
+                if (block.active && block.compressCallId && !block.effectiveMessageIds.some(id => visible.has(baseIdOf(id)))) {
+                    calls.add(block.compressCallId);
+                }
+            }
+            reportFoldedUsage = processedMessages.some(m => summaries.has(summaryBlockIdOf(m.id) ?? "")
+                || (m.contentType === "tool-call" && calls.has(m.toolCallId ?? "")));
+        }
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
         // Tools — outbound-protocol-specific construction.
@@ -671,6 +691,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
+    if (reportFoldedUsage && processedMessages.length > 0) (responseHeaders ??= {})[FOLDED_USAGE_HEADER] = "1";
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, laneState, opts, upstreamOrigin };
     return {
         body: JSON.stringify(rebuilt),

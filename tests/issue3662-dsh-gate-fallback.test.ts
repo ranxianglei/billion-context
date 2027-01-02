@@ -148,6 +148,9 @@ test("#3662: both patch carriers mount the gate entry alongside bili-native", ()
         assert.ok(file, "writeDshAcpPatch must produce the overlay file");
         const overlay = fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
         assert.ok(overlay.includes(GATE_INSERT));
+        for (const patch of [bundle, overlay]) {
+            assert.ok(patch.includes("- id: acp\n  name: '@deepseek-ai/dsh-acp'\n  inject: [acpAppStartup, biliBasicCompactionPolicy]\n  isolate:\n    tokenMeter: true\n"));
+        }
         // launcher overlay, URL lane (no shim): the gate rides the same dist root
         const file2 = writeDshAcpPatch(home, "file:///does/not/matter/agent/dsh-native.js");
         assert.ok(file2);

@@ -60,6 +60,8 @@ export interface LaneArgs {
      *  is about to be replaced by the forge, not folded into. Undefined for
      *  every ordinary turn. */
     compactionForm?: "trigger" | "prompt";
+    /** The request explicitly announced the session's plugin. A restored binding alone is insufficient. */
+    pluginHeaderMatchesSession?: boolean;
     /** zed cloud-wire lane: tool-injection suppression is a CLIENT-ENTRY fact (the zed lane
      *  rides NDJSON byte-passthrough — its model-side compress surface is off):
      *  the client entry (handle.ts) resolves the wire family and publishes the
