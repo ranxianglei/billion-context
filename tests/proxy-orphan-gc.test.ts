@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { reapOrphanBlocks } from "../src/orphan-gc.ts";
 import { deactivateBlock, createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
-import type { Session } from "../src/session.ts";
+import { dropSessionForGc, getSession, _resetSessionsForTest, type Session } from "../src/session.ts";
 
 function makeSession(): Session {
     return {
@@ -21,7 +21,7 @@ function makeSession(): Session {
 }
 
 /** Build a visible context where a block's effectiveMessageIds are absent. */
-function sessionWithOrphanBlock(): { session: Session; orphanBlockId: string } {
+function sessionWithOrphanBlock(): { session: Session; orphanBlockId: string; core: ReturnType<typeof createCore>; config: ReturnType<typeof defaultConfig>; renderedView: CoreMessage[] } {
     const session = makeSession();
     const core = createCore();
     const config = defaultConfig(200000);
@@ -45,7 +45,12 @@ function sessionWithOrphanBlock(): { session: Session; orphanBlockId: string } {
     });
     session.state = res.state;
     const block = session.state.blocks[session.state.blocks.length - 1];
-    return { session, orphanBlockId: block.blockId };
+    // Rendered post-fold view (summary placeholder plus surviving messages),
+    // with the block's effective ids removed: the client deleted the folded
+    // range, so production turns see this shape.
+    const rendered = core.processTurn({ messages: msgs, state: res.state, config, tokenCount: 9999, renderTags: "text-only" });
+    const renderedView = rendered.messages.filter((m) => !block.effectiveMessageIds.includes(m.id));
+    return { session, orphanBlockId: block.blockId, core, config, renderedView };
 }
 
 test("reapOrphanBlocks: active block with hits is never reaped", () => {
@@ -114,4 +119,67 @@ test("reapOrphanBlocks: reaping also clears the blockContents cache entry", () =
     reapOrphanBlocks(session, orphanVisible, deactivateBlock);
     reapOrphanBlocks(session, orphanVisible, deactivateBlock);
     assert.ok(!session.blockContents.has(orphanBlockId), "cache entry deleted alongside block deactivation");
+});
+
+test("reapOrphanBlocks: orphan is reaped under production timing (processTurn between reaps)", () => {
+    const { session, orphanBlockId, core, config, renderedView } = sessionWithOrphanBlock();
+    for (let turn = 1; turn <= 3; turn++) {
+        const t = core.processTurn({ messages: renderedView, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+        session.state = t.state;
+        const { reaped } = reapOrphanBlocks(session, renderedView, deactivateBlock);
+        const block = session.state.blocks.find((b) => b.blockId === orphanBlockId);
+        if (turn < 3) {
+            assert.equal(block?.active, true, `still active on orphan turn ${turn}`);
+        } else {
+            assert.ok(reaped.includes(orphanBlockId), "orphan block reaped by the third orphan turn");
+            assert.equal(block?.active, false, "deactivated after reap");
+        }
+    }
+});
+
+test("reapOrphanBlocks: dropping a session clears its orphan streak", () => {
+    _resetSessionsForTest();
+    const { session: fixture, orphanBlockId } = sessionWithOrphanBlock();
+    const session = getSession(fixture.id);
+    session.state = fixture.state;
+    session.blockContents = fixture.blockContents;
+    const visible: CoreMessage[] = [{ id: "h_other", role: "user", contentType: "text", text: "x" }];
+
+    reapOrphanBlocks(session, visible, deactivateBlock);
+    reapOrphanBlocks(session, visible, deactivateBlock);
+    assert.equal(session.state.blocks.find((b) => b.blockId === orphanBlockId)?.active, true, "still active before drop (streak 2 < 3)");
+
+    assert.equal(dropSessionForGc(session.id), true, "session dropped");
+    const afterDrop = reapOrphanBlocks(session, visible, deactivateBlock);
+    assert.deepEqual(afterDrop.reaped, [], "drop cleared the streak, so the next orphan turn restarts at 1");
+    assert.equal(session.state.blocks.find((b) => b.blockId === orphanBlockId)?.active, true, "not reaped immediately after drop");
+
+    reapOrphanBlocks(session, visible, deactivateBlock);
+    const reaped = reapOrphanBlocks(session, visible, deactivateBlock);
+    assert.ok(reaped.reaped.includes(orphanBlockId), "reaped after three fresh orphan turns");
+    _resetSessionsForTest();
+});
+
+test("reapOrphanBlocks: streak keys cannot collide across session and block boundaries", () => {
+    const first = sessionWithOrphanBlock();
+    const second = sessionWithOrphanBlock();
+    first.session.id = "a:b";
+    second.session.id = "a";
+    const firstBlock = first.session.state.blocks.find((b) => b.blockId === first.orphanBlockId)!;
+    const secondBlock = second.session.state.blocks.find((b) => b.blockId === second.orphanBlockId)!;
+    firstBlock.blockId = "c";
+    secondBlock.blockId = "b:c";
+    const visible: CoreMessage[] = [{ id: "h_other", role: "user", contentType: "text", text: "x" }];
+
+    reapOrphanBlocks(first.session, visible, deactivateBlock);
+    reapOrphanBlocks(first.session, visible, deactivateBlock);
+    const secondFirst = reapOrphanBlocks(second.session, visible, deactivateBlock);
+    assert.deepEqual(secondFirst.reaped, [], "second session starts its own streak instead of inheriting the first session's");
+    assert.equal(second.session.state.blocks.find((b) => b.blockId === "b:c")?.active, true, "second block not reaped by a colliding key");
+
+    reapOrphanBlocks(second.session, visible, deactivateBlock);
+    const secondReaped = reapOrphanBlocks(second.session, visible, deactivateBlock);
+    assert.ok(secondReaped.reaped.includes("b:c"), "second block reaped on its own third orphan turn");
+    const firstReaped = reapOrphanBlocks(first.session, visible, deactivateBlock);
+    assert.ok(firstReaped.reaped.includes("c"), "first block reaped on its own third orphan turn");
 });
