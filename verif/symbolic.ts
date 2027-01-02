@@ -55,6 +55,7 @@ export type SymVal =
   | { kind: "fn"; node: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration; env: Frame }
   | { kind: "null" }
   | { kind: "undef" }
+  | { kind: "nan" }
   | { kind: "any" };
 
 export interface ExecOut {
@@ -235,7 +236,8 @@ function truthyCore(ctx: Z3, v: SymVal): Bool<"main"> | null {
       return (ctx.ToReal(v.t.length() as never) as Num).neq(num(ctx, 0));
     }
     case "null":
-    case "undef": return bool(ctx, false);
+    case "undef":
+    case "nan": return bool(ctx, false);
     case "arr": {
       const tag = (v as { nullUnder?: Bool<"main"> }).nullUnder;
       if (!tag) return bool(ctx, true); // arrays are truthy
@@ -742,7 +744,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         }
         return { kind: "str", t: ctx.If(cond, a.t, bb.t) };
       }
-      case "null": case "undef": return a;
+      case "null": case "undef": case "nan": return a;
       case "fn": return a; // closures are immutable; identical node survives
       case "arr": {
         const bb = b as Extract<SymVal, { kind: "arr" }>;
@@ -1602,6 +1604,7 @@ const mergeBranch = (
         if (ib) { moduleStack.push(imported.info); try { return evalExpr(ib, frame, st, depth); } finally { moduleStack.pop(); } }
       }
       if (expr.text === "undefined") return { kind: "undef" };
+      if (expr.text === "NaN") return { kind: "nan" };
       bad(expr, `unbound identifier ${expr.text}`);
     }
     if (ts.isParenthesizedExpression(expr)) return evalExpr(expr.expression, frame, st, depth);
@@ -1611,7 +1614,7 @@ const mergeBranch = (
     if (ts.isTypeOfExpression(expr)) {
       const v = evalExpr(expr.expression, frame, st, depth);
       const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
-      const base = v.kind === "str" ? "string" : v.kind === "num" ? "number" : v.kind === "bool" ? "boolean"
+      const base = v.kind === "str" ? "string" : v.kind === "num" || v.kind === "nan" ? "number" : v.kind === "bool" ? "boolean"
         : v.kind === "obj" || v.kind === "null" || v.kind === "arr" ? "object"
         : v.kind === "fn" ? "function" : "undefined";
       if (uu) return { kind: "str", t: ctx.If(uu, ctx.String.val("undefined"), ctx.String.val(base)) } as SymVal;
@@ -2367,8 +2370,46 @@ const mergeBranch = (
       return { kind: "any" };
     }
     if (name === "isNaN") {
-      const a0 = argVals[0];
-      return isNum(a0) ? { kind: "bool", t: bool(ctx, false) } : { kind: "any" };
+      const a0: SymVal | undefined = argVals[0];
+      const tags = a0 === undefined
+        ? undefined
+        : ((a0 as { undefUnder?: Bool<"main"> }).undefUnder ?? (a0 as { nullUnder?: Bool<"main"> }).nullUnder);
+      if (tags !== undefined) {
+        degrade(st, call, "isNaN on conditionally nullish value");
+        return { kind: "any" };
+      }
+      if (a0 === undefined || a0.kind === "undef") return { kind: "bool", t: bool(ctx, true) };
+      if (a0.kind === "nan") return { kind: "bool", t: bool(ctx, true) };
+      if (a0.kind === "null") return { kind: "bool", t: bool(ctx, false) };
+      if (a0.kind === "num") {
+        const c = numC(a0.t);
+        if (c === undefined) {
+          degrade(st, call, "isNaN on symbolic number");
+          return { kind: "any" };
+        }
+        return { kind: "bool", t: bool(ctx, Number.isNaN(c)) };
+      }
+      if (a0.kind === "bool") {
+        if (boolConst.get(a0.t) === undefined) {
+          degrade(st, call, "isNaN on symbolic boolean");
+          return { kind: "any" };
+        }
+        return { kind: "bool", t: bool(ctx, false) };
+      }
+      if (a0.kind === "str") {
+        const s = strConst.get(a0.t);
+        if (s === undefined) {
+          degrade(st, call, "isNaN on symbolic string");
+          return { kind: "any" };
+        }
+        return { kind: "bool", t: bool(ctx, Number.isNaN(Number(s))) };
+      }
+      if (a0.kind === "any") {
+        degrade(st, call, "isNaN on degraded value");
+        return { kind: "any" };
+      }
+      degrade(st, call, `isNaN on ${a0.kind} (ToNumber unrepresentable)`);
+      return { kind: "any" };
     }
 
     // Local closure value call (const arrow / function expression stored in a var)
