@@ -58,15 +58,17 @@ interface GuardResult {
 
 /* ---------------------------------------------------------------- allowlists */
 
-const MATH_FNS = new Set(["abs", "min", "max", "round", "floor", "ceil", "trunc", "sign", "pow", "sqrt"]);
+const MATH_FNS = new Set(["abs", "min", "max", "round", "floor", "ceil", "trunc"]);
 
+/** `stringify` is kept for guarded kernel call sites; the translator degrades
+ * it loudly (`JSON.stringify`) rather than mis-modeling it. */
 const JSON_FNS = new Set(["parse", "stringify"]);
 
-const OBJECT_FNS = new Set(["keys", "values", "entries", "hasOwn"]);
+const OBJECT_FNS = new Set(["keys", "values", "entries"]);
 
-const ARRAY_FNS = new Set(["isArray", "from", "of"]);
+const ARRAY_FNS = new Set(["isArray"]);
 
-const NUMBER_FNS = new Set(["isFinite", "isNaN", "isInteger", "isSafeInteger", "parseInt", "parseFloat"]);
+const NUMBER_FNS = new Set(["isFinite", "isInteger", "isNaN", "parseInt", "parseFloat"]);
 
 const STRING_CTOR_FNS = new Set(["fromCharCode", "fromCodePoint"]);
 
@@ -80,28 +82,31 @@ const NAMESPACE_MEMBERS: Record<string, Set<string>> = {
 };
 
 /** Higher-order array methods whose callback arguments are the only legal
- * closure shape. The translator inlines these combinators. */
+ * closure shape. The translator inlines these combinators; `reduce` and
+ * `flatMap` are kept for guarded kernel call sites and degrade loudly. */
 const HOF_ARRAY_METHODS = new Set([
-  "map", "filter", "find", "findIndex", "findLast", "findLastIndex",
-  "every", "some", "reduce", "reduceRight", "flatMap", "forEach", "sort",
+  "map", "filter", "find", "findIndex",
+  "every", "some", "reduce", "flatMap", "forEach", "sort",
 ]);
 
 const PLAIN_ARRAY_METHODS = new Set([
-  "includes", "indexOf", "lastIndexOf", "slice", "concat", "join",
-  "push", "pop", "shift", "unshift", "splice", "at", "flat", "reverse",
-  "entries", "keys", "values",
+  "includes", "indexOf", "slice", "concat", "join",
+  "push", "splice", "entries",
 ]);
 
+/** `match` is kept for guarded kernel call sites; the translator degrades it
+ * loudly (`string method .match`). */
 const STRING_METHODS = new Set([
   "slice", "substring", "indexOf", "lastIndexOf", "includes", "startsWith",
-  "endsWith", "replace", "replaceAll", "split", "trim", "trimStart",
-  "trimEnd", "toLowerCase", "toUpperCase", "normalize", "padStart",
-  "padEnd", "repeat", "concat", "charAt", "charCodeAt", "codePointAt",
-  "at", "match", "search",
+  "endsWith", "replace", "split", "trim",
+  "toLowerCase", "toUpperCase", "padStart",
+  "charAt", "charCodeAt", "at", "match",
 ]);
 
+/** `delete` and `values` are kept for guarded kernel call sites; the
+ * translator degrades them loudly (`map/set method .delete` etc.). */
 const MAP_SET_METHODS = new Set([
-  "get", "set", "has", "delete", "clear", "add", "keys", "values", "entries", "forEach",
+  "get", "set", "has", "delete", "add", "values",
 ]);
 
 /** Methods callable on regex literals (stateless flags only; the stateful
@@ -131,8 +136,7 @@ const IMPORTED_NEWABLE = new Set(["ClusterCounter"]);
 
 /** Bare callables allowed as plain functions. */
 const GLOBAL_FNS = new Set([
-  "isNaN", "isFinite", "parseFloat", "parseInt",
-  "String", "Number", "Boolean", "Object", "Array",
+  "isNaN", "String", "Number", "parseInt", "parseFloat",
   // function-typed parameters (injected ports, uninterpreted):
   "countTokens", "predicate", "isCompressTool",
   // #7791: the core's diagnostic sink — a plain callback into the host's log,
@@ -144,7 +148,7 @@ const GLOBAL_FNS = new Set([
 const NAMESPACE_ROOTS = new Set(Object.keys(NAMESPACE_MEMBERS));
 
 /** Namespace roots also usable as bare coercion calls: String(x), Number(x)… */
-const COERCION_ROOTS = new Set(["String", "Number", "Boolean", "Object", "Array"]);
+const COERCION_ROOTS = new Set(["String", "Number"]);
 
 /** Reads that reach the environment / nondeterminism. */
 const ENV_ROOTS = new Set([
