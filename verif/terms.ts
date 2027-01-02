@@ -358,6 +358,9 @@ function bindMethods(ctx: Context): void {
       return (this.ctx ?? ctx).app2("str.++", this, o, "String");
     },
     length() {
+      // Constant fold matches JS UTF-16 code units (av.length); symbolic
+      // str.len counts SMT code points — symbolic.ts uses it only under the
+      // declared BMP no-surrogate domain assumption (utf16Domain).
       const av = typeof this.c === "string" ? this.c : undefined;
       if (av !== undefined) return lit(this.ctx ?? ctx, String(av.length), "Int", av.length);
       return (this.ctx ?? ctx).app1("str.len", this, "Int");
@@ -411,6 +414,7 @@ function bindMethods(ctx: Context): void {
       return c.app3("str.replace", this, a, b, "String");
     },
     toCode() {
+      // Single UTF-16 code unit: codePointAt and charCodeAt agree.
       const av = typeof this.c === "string" ? this.c : undefined;
       if (av !== undefined) return lit(this.ctx ?? ctx, String(av.codePointAt(0) ?? 0), "Int", av.codePointAt(0) ?? 0);
       return (this.ctx ?? ctx).app1("str.to_code", this, "Int");

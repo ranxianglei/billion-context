@@ -10,7 +10,13 @@
  *  - numbers   → z3 Real (exact rationals ≈ JS doubles; boundary divergence
  *                is caught by replay)
  *  - booleans  → z3 Bool
- *  - strings   → z3 Seq (string theory)
+ *  - strings   → z3 Seq (string theory) — SMT strings are sequences of
+ *                CODE POINTS while JS strings are UTF-16 CODE UNITS. Constant
+ *                folds use JS semantics exactly; symbolic string operations
+ *                are modeled only over the BMP no-surrogate domain (declared
+ *                as a str.in_re assumption on ctx.pendingAsums and recorded
+ *                in ExecOut.proofLimitations), and non-BMP string constants
+ *                reaching a symbolic string op degrade loudly.
  *  - arrays    → bounded slot vectors: { elems: SymVal[N], len: Real }
  *                with N = maxArrayLength (unrolled combinators, push via
  *                ITE store). Sound for found counterexamples; absence
@@ -66,6 +72,11 @@ export interface ExecOut {
   /** Every construct degraded to `any` — harness reports these; a property
    *  whose counterexample depends on an `any` hole is NOT a finding. */
   degradations: string[];
+  /** Declared proof limitations that are NOT degradations: symbolic string
+   *  operations rely on the BMP no-surrogate domain assumption (JS UTF-16
+   *  code units == SMT code points there); proofs over strings with non-BMP
+   *  characters are outside the modeled domain. */
+  proofLimitations: string[];
   /** The term context — carries `decls` (symbolic constants created while
    *  translating) so harnesses can emit `(declare-fun ...)` lines. */
   ctx: import("./terms.js").Context;
@@ -95,6 +106,21 @@ const bool = (ctx: Z3, v: boolean): Bool<"main"> => ctx.Bool.val(v);
  *  bloating the symbolic DAG with trivially-decidable subterms. */
 const strConst = {
   get: (t: Str | undefined): string | undefined => (t && typeof t.c === "string" ? t.c : undefined),
+};
+const SURROGATE_RE = /[\ud800-\udfff]/;
+const hasSurrogate = (s: string): boolean => SURROGATE_RE.test(s);
+const bmpDomainPushed = new WeakMap<Context, Set<number>>();
+const termHasNonBmpConst = (t: Term): boolean => {
+  const seen = new Set<Term>();
+  const stack: Term[] = [t];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    if (typeof n.c === "string" && hasSurrogate(n.c)) return true;
+    for (const k of n.kids) stack.push(k);
+  }
+  return false;
 };
 const numConst = {
   get: (t: Num | undefined): number | undefined => (t && typeof t.c === "number" ? t.c : undefined),
@@ -1434,6 +1460,58 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     st.seenDeg.add(key);
     st.degradations.push(key);
   };
+
+  // UTF-16 code-unit vs SMT code-point discipline (#10112). Closure-level
+  // arrays so a fault recorded inside an inlined helper still reaches ExecOut.
+  const proofLimitations: string[] = [];
+  const seenLimitation = new Set<string>();
+  const utf16Degradations: string[] = [];
+  const seenUtf16Deg = new Set<string>();
+  const noteLimitation = (what: string): void => {
+    const msg = `UTF-16 string semantics: ${what} modeled over the BMP no-surrogate domain (JS UTF-16 code units == SMT code points); strings containing surrogate code units are outside the modeled domain`;
+    if (seenLimitation.has(msg)) return;
+    seenLimitation.add(msg);
+    proofLimitations.push(msg);
+  };
+  const utf16Fault = (st: RunState, node: ts.Node, what: string, detail: string): void => {
+    const msg = `${what}: ${detail} (UTF-16 code units not modeled)`;
+    degrade(st, node, msg);
+    const key = `${msg} @${lineOf(node)}`;
+    if (!seenUtf16Deg.has(key)) {
+      seenUtf16Deg.add(key);
+      utf16Degradations.push(key);
+    }
+  };
+  const utf16Domain = (st: RunState, node: ts.Node, t: Str, what: string): boolean => {
+    const c = strConst.get(t);
+    if (c !== undefined) {
+      if (!hasSurrogate(c)) return true;
+      utf16Fault(st, node, what, "non-BMP string constant operand");
+      return false;
+    }
+    if (termHasNonBmpConst(t)) {
+      utf16Fault(st, node, what, "non-BMP string constant operand");
+      return false;
+    }
+    let pushed = bmpDomainPushed.get(ctx);
+    if (!pushed) {
+      pushed = new Set<number>();
+      bmpDomainPushed.set(ctx, pushed);
+    }
+    const key = t.hash();
+    if (!pushed.has(key)) {
+      pushed.add(key);
+      const bmp = ctx.app2(
+        "re.union",
+        ctx.app2("re.range", ctx.String.val("\u0000"), ctx.String.val("\ud7ff"), "RegLan"),
+        ctx.app2("re.range", ctx.String.val("\ue000"), ctx.String.val("\uffff"), "RegLan"),
+        "RegLan",
+      );
+      ctx.pendingAsums.push(ctx.app2("str.in_re", t, ctx.app1("re.*", bmp, "RegLan"), "Bool"));
+    }
+    noteLimitation(what);
+    return true;
+  };
 const mergeBranch = (
     frame: Frame,
     st: RunState,
@@ -1661,7 +1739,7 @@ const mergeBranch = (
         // the module-init probe: `a${b}c${d}e` evaluated to "abd").
         if (span.literal.text) parts.push({ kind: "str", t: ctx.String.val(span.literal.text) });
       }
-      return concatAll(parts);
+      return concatAll(parts, st, expr);
     }
     if (ts.isArrayLiteralExpression(expr)) {
       const elems: SymVal[] = [];
@@ -1851,7 +1929,7 @@ const mergeBranch = (
     }
   };
 
-  const concatAll = (parts: SymVal[]): SymVal => {
+  const concatAll = (parts: SymVal[], st: RunState, node: ts.Node): SymVal => {
     const strs: Str[] = [];
     let allConst = true;
     let acc = "";
@@ -1866,6 +1944,9 @@ const mergeBranch = (
     }
     if (strs.length === 0) return { kind: "str", t: strc(ctx, "") };
     if (allConst) return { kind: "str", t: strc(ctx, acc) };
+    for (const s of strs) {
+      if (!utf16Domain(st, node, s, "string concatenation")) return { kind: "any" };
+    }
     return { kind: "str", t: strs.reduce((a, b) => a.concat(b)) };
   };
 
@@ -1878,6 +1959,7 @@ const mergeBranch = (
       if (name === "length") {
         const sv = strConst.get(obj.t);
         if (sv !== undefined) return { kind: "num", t: num(ctx, sv.length) };
+        if (!utf16Domain(st, at, obj.t, "string .length")) return { kind: "any" };
         return { kind: "num", t: lenR(obj.t) };
       }
       return { kind: "any" };
@@ -2151,6 +2233,7 @@ const mergeBranch = (
       const lc = strConst.get(l.t), rc = strConst.get(r.t);
       if (op === ts.SyntaxKind.PlusToken) {
         if (lc !== undefined && rc !== undefined) return { kind: "str", t: strc(ctx, lc + rc) };
+        if (!utf16Domain(st, at, l.t, "string concatenation") || !utf16Domain(st, at, r.t, "string concatenation")) return { kind: "any" };
         return { kind: "str", t: l.t.concat(r.t) };
       }
       if (lc !== undefined && rc !== undefined) {
@@ -2167,10 +2250,12 @@ const mergeBranch = (
     // Mixed num/str `+` is JS string concatenation — route through the
     // memoized number→string rendering (same number always same string).
     if (op === ts.SyntaxKind.PlusToken && isNum(l) && isStr(r)) {
+      if (!utf16Domain(st, at, r.t, "string concatenation")) return { kind: "any" };
       const ls = numToStringStrFor(l.t);
       return { kind: "str", t: ls.t.concat(r.t) };
     }
     if (op === ts.SyntaxKind.PlusToken && isStr(l) && isNum(r)) {
+      if (!utf16Domain(st, at, l.t, "string concatenation")) return { kind: "any" };
       const rs = numToStringStrFor(r.t);
       return { kind: "str", t: l.t.concat(rs.t) };
     }
@@ -2728,6 +2813,11 @@ const mergeBranch = (
       if (!isStr(recv)) return null;
       const anchor = regexAnchor(patVal);
       if (anchor === null || anchor === "") return null;
+      if (hasSurrogate(anchor)) {
+        utf16Fault(st, at, "string .test", "non-BMP string constant operand");
+        return { kind: "any" };
+      }
+      if (!utf16Domain(st, at, recv.t, "string .test")) return { kind: "any" };
       const g = recv.t.prefixOf(ctx.String.val(anchor));
       const gb = constBool(g);
       if (gb === false) return { kind: "bool", t: bool(ctx, false) };
@@ -3052,13 +3142,35 @@ const mergeBranch = (
 
     // ---- string methods ----
     if (isStr(recv)) {
+      const rcConst = strConst.get(recv.t);
+      if (rcConst !== undefined) {
+        // Exact JS folds for code-unit indexing over constant strings.
+        if (m === "charCodeAt") {
+          const iArg = args[0] && isNum(args[0]) ? numC(args[0].t) : undefined;
+          if (iArg !== undefined && Number.isInteger(iArg)) {
+            if (iArg < 0 || iArg >= rcConst.length) { degrade(st, at, "charCodeAt out-of-range (JS NaN)"); return { kind: "any" }; }
+            return { kind: "num", t: num(ctx, rcConst.charCodeAt(iArg)) };
+          }
+        }
+        if (m === "at") {
+          const iArg = args[0] === undefined ? 0 : isNum(args[0]) ? numC(args[0].t) : undefined;
+          if (iArg !== undefined && Number.isInteger(iArg)) {
+            const ch = rcConst.at(iArg);
+            return ch === undefined ? { kind: "undef" } : { kind: "str", t: ctx.String.val(ch) };
+          }
+        }
+      }
       switch (m) {
-        case "length": return { kind: "num", t: lenR(recv.t) };
+        case "length": {
+          if (strConst.get(recv.t) === undefined && !utf16Domain(st, at, recv.t, "string .length")) return { kind: "any" };
+          return { kind: "num", t: lenR(recv.t) };
+        }
         case "includes": {
           const a0 = isStr(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.includes(ac)) };
+          if (!utf16Domain(st, at, recv.t, "string .includes") || !utf16Domain(st, at, a0, "string .includes")) return { kind: "any" };
           return { kind: "bool", t: recv.t.contains(a0) };
         }
         case "startsWith": {
@@ -3066,6 +3178,7 @@ const mergeBranch = (
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.startsWith(ac)) };
+          if (!utf16Domain(st, at, recv.t, "string .startsWith") || !utf16Domain(st, at, a0, "string .startsWith")) return { kind: "any" };
           return { kind: "bool", t: recv.t.prefixOf(a0) };
         }
         case "endsWith": {
@@ -3073,6 +3186,7 @@ const mergeBranch = (
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.endsWith(ac)) };
+          if (!utf16Domain(st, at, recv.t, "string .endsWith") || !utf16Domain(st, at, a0, "string .endsWith")) return { kind: "any" };
           return { kind: "bool", t: recv.t.suffixOf(a0) };
         }
         case "indexOf": {
@@ -3080,6 +3194,7 @@ const mergeBranch = (
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.indexOf(ac)) };
+          if (!utf16Domain(st, at, recv.t, "string .indexOf") || !utf16Domain(st, at, a0, "string .indexOf")) return { kind: "any" };
           return { kind: "num", t: recv.t.indexOf(a0) };
         }
         case "lastIndexOf": {
@@ -3087,6 +3202,7 @@ const mergeBranch = (
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.lastIndexOf(ac)) };
+          if (!utf16Domain(st, at, recv.t, "string .lastIndexOf") || !utf16Domain(st, at, a0, "string .lastIndexOf")) return { kind: "any" };
           // Symbolic: over-approximate as an integer in [-1, len(recv) - len(a0)]
           // (the JS result range) — consumers compare or slice, both sound
           // under the bound.
@@ -3112,11 +3228,12 @@ const mergeBranch = (
           if (rcFold !== undefined) {
             const s2 = args.length >= 1 && isNum(args[0]) ? numC(args[0].t) : 0;
             const e2 = args.length >= 2 && isNum(args[1]) ? numC(args[1].t) : undefined;
-            if (s2 !== undefined && (args.length < 2 || isNum(args[1]))) {
+            if (s2 !== undefined && (args.length < 2 || e2 !== undefined)) {
               const cut = ctx.String.val(rcFold.slice(s2, e2));
               return { kind: "str", t: cut };
             }
           }
+          if (!utf16Domain(st, at, recv.t, `string .${m}`)) return { kind: "any" };
           const a0 = isNum(args[0]) ? args[0].t : num(ctx, 0);
           const rawEnd = isNum(args[1]) ? args[1].t : lenR(recv.t);
           const start = ctx.If(a0.lt(num(ctx, 0)), ctx.If(a0.add(lenR(recv.t)).ge(num(ctx, 0)), a0.add(lenR(recv.t)), num(ctx, 0)), a0);
@@ -3129,10 +3246,12 @@ const mergeBranch = (
         case "charCodeAt": {
           const a0 = isNum(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
+          if (!utf16Domain(st, at, recv.t, "string .charCodeAt")) return { kind: "any" };
           pushAsum(st, ctx.IsInt(a0));
           return { kind: "num", t: ctx.ToReal(recv.t.at(ctx.ToInt(a0)).toCode() as never) as Num }; // toCode is Int-sorted; numbers are Real
         }
         case "at": {
+          if (!utf16Domain(st, at, recv.t, "string .at")) return { kind: "any" };
           const a0 = isNum(args[0]) ? args[0].t : num(ctx, 0);
           const idx = ctx.If(a0.lt(num(ctx, 0)), a0.add(lenR(recv.t)), a0);
           return { kind: "str", t: recv.t.at(ctx.ToInt(idx)) };
@@ -3142,6 +3261,7 @@ const mergeBranch = (
           // the result is EMPTY. trim(s) == "" ⟺ s ∈ ws*; for non-ws strings
           // the value is returned unchanged (identity approximation —
           // stripRenderTags(text).trim() === "" is the only consumer).
+          if (!utf16Domain(st, at, recv.t, "string .trim")) return { kind: "any" };
           const wsStar = ctx.app1("re.*", wsCharClass(), "RegLan") as Term;
           const inWs = ctx.app2("str.in_re", recv.t, wsStar, "Bool") as Bool<"main">;
           return iteVal(inWs, { kind: "str", t: ctx.String.val("") }, recv);
@@ -3165,7 +3285,11 @@ const mergeBranch = (
         case "replace": {
           const a0 = isStr(args[0]) ? args[0].t : null;
           const a1 = isStr(args[1]) ? args[1].t : null;
-          if (a0 && a1) return { kind: "str", t: recv.t.replace(a0, a1) };
+          if (a0 && a1) {
+            const allConst = strConst.get(recv.t) !== undefined && strConst.get(a0) !== undefined && strConst.get(a1) !== undefined;
+            if (!allConst && (!utf16Domain(st, at, recv.t, "string .replace") || !utf16Domain(st, at, a0, "string .replace") || !utf16Domain(st, at, a1, "string .replace"))) return { kind: "any" };
+            return { kind: "str", t: recv.t.replace(a0, a1) };
+          }
           // Const string × const regex-literal × const replacement: the
           // operation is a pure deterministic string function — evaluate it
           // concretely (e.g. escapeRegex(TAG_OPEN)).
@@ -3186,12 +3310,14 @@ const mergeBranch = (
             const patStr = m ? m[1]! : rxC;
             const reT = regexToRe(patStr);
             if (reT !== null) {
+              if (!utf16Domain(st, at, recv.t, "string .replace")) return { kind: "any" };
               return { kind: "str", t: ctx.app3("str.replace_re_all", recv.t, reT, ctx.String.val(""), "String") as Str };
             }
           }
           // Symbolic receiver against the escapeRegex shape (\. specials →
           // "\\$&"): deterministic uninterpreted function of the input.
           if (rxC === "/[.*+?^${}()|[\\]\\\\]/g" && repC === "\\$&" && isStr(recv)) {
+            if (!utf16Domain(st, at, recv.t, "string .replace")) return { kind: "any" };
             // deterministic uninterpreted escape: same input → same output
             (ctx as unknown as { pendingFnsS1: Set<string> }).pendingFnsS1.add("__esc1");
             return { kind: "str", t: (ctx as unknown as { app1: (f: string, a: never, s: string) => Str }).app1("__esc1", recv.t as never, "String") };
@@ -3202,6 +3328,11 @@ const mergeBranch = (
             const patVal = args[0].fields.get("__regex")!;
             const anchor = regexAnchor(patVal);
             if (anchor !== null && anchor !== "" && isStr(recv)) {
+              if (hasSurrogate(anchor)) {
+                utf16Fault(st, at, "string .replace", "non-BMP string constant operand");
+                return { kind: "any" };
+              }
+              if (!utf16Domain(st, at, recv.t, "string .replace")) return { kind: "any" };
               const g = recv.t.prefixOf(ctx.String.val(anchor));
               const gb = constBool(g);
               if (gb === false) return recv;
@@ -3222,6 +3353,7 @@ const mergeBranch = (
           const w = isNum(args[0]) ? args[0].t : null;
           const pad = isStr(args[1]) ? args[1].t : null;
           if (!w || !pad) return { kind: "any" };
+          if (!utf16Domain(st, at, recv.t, "string .padStart") || !utf16Domain(st, at, pad, "string .padStart")) return { kind: "any" };
           // len < w ? pad*(w-len) ++ s : s   — construct via extract of pad^N
           let padded = recv.t;
           const reps: Str[] = [];
@@ -3242,7 +3374,7 @@ const mergeBranch = (
           const sepC = isStr(args[0]) ? strConst.get(args[0].t) : undefined;
           const recvC2 = strConst.get(recv.t);
           if (recvC2 !== undefined && sepC === "") {
-            const chars = [...recvC2].map((ch) => ({ kind: "str" as const, t: ctx.String.val(ch) }));
+            const chars = recvC2.split("").map((ch) => ({ kind: "str" as const, t: ctx.String.val(ch) }));
             return { kind: "arr", elems: chars, len: num(ctx, chars.length) };
           }
           return { kind: "any" };
@@ -3660,7 +3792,8 @@ const mergeBranch = (
       ret: finalRet,
       thrown: st.thrown ? { kind: "bool", t: st.thrown } : null,
       assumptions: st.assumptions,
-      degradations: st.degradations,
+      degradations: [...new Set([...st.degradations, ...utf16Degradations])],
+      proofLimitations,
       ctx: input.ctx as import("./terms.js").Context,
     }),
   };
