@@ -8,6 +8,15 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
+// #749 contract scoping: egress-ON (the production default since the
+// 2026-12-09 owner ruling) RETIRES the rules field — #9151 forces
+// effectiveRulesEnabled off at source and the wire lane gates RULE_TOOL
+// injection on !egMode (lane-run.ts rulesActive). So "rules:true → acp_rule
+// injected" only holds on the plane-OFF regime; scope this file to eg-off
+// (same pattern as the affinity-*.test.ts files). The #9151 retirement
+// itself is pinned by egress-kstate-retirement-9151.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // #749: acp_rule must be injected on all three native-tool wires when
 // compress.rules is enabled (deepest config level wins), and NEVER injected
 // by default. These tests drive real HTTP through startServer against a mock

@@ -10,6 +10,7 @@ import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // #302: an `anthropic-beta: context-1m-…` header means the client negotiated a
 // 1M-token upstream window. The proxy must size its OWN context window to 1M
@@ -144,12 +145,18 @@ test("e2e: anthropic-beta context-1m → 1M window → EMERGENCY suppressed at 2
         // context → session.stats.lastInputTokens = 261206.
         const r1 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hello" }] }) });
         assert.equal(r1.status, 200);
-        await r1.text();
+        const r1Body = await r1.text();
         assert.equal(listSessions()[0]?.stats.lastInputTokens, MEASURED, "session context is 261K tokens");
 
         // Request 2: a long (compressible) conversation. Under the 1M window
         // this is 26% usage (< 75% nudge band) → no EMERGENCY, no nudge.
-        const r2 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: bigConversation() }) });
+        // #9732 anchored incremental resend: the client keeps the proxy's
+        // stamped reply (anchor and all) and echoes it back as the fork
+        // point — a fresh conversation with no anchor against a non-empty
+        // egress ledger is rejected (#9633 bootstrap hit).
+        const reply1 = clientReplyFromProxy("anthropic", r1Body, true);
+        assert.ok(reply1 !== null, "request 1 carries a client-visible stamped reply");
+        const r2 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hello" }, reply1, ...bigConversation()] }) });
         assert.equal(r2.status, 200);
         await r2.text();
 
@@ -169,12 +176,15 @@ test("e2e: without beta → 200K window → EMERGENCY fires at 261K input", asyn
         };
         const r1 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hello" }] }) });
         assert.equal(r1.status, 200);
-        await r1.text();
+        const r1Body = await r1.text();
         assert.equal(listSessions()[0]?.stats.lastInputTokens, MEASURED, "session context is 261K tokens");
 
         // Same 261K input, but no beta header → the window is the model-table
         // 200K → 131% usage (>= 95% EMERGENCY threshold) → nudge appended.
-        const r2 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: bigConversation() }) });
+        // #9732 anchored incremental resend — echo the stamped reply (see test 1).
+        const reply1 = clientReplyFromProxy("anthropic", r1Body, true);
+        assert.ok(reply1 !== null, "request 1 carries a client-visible stamped reply");
+        const r2 = await fetch(url(rig), { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hello" }, reply1, ...bigConversation()] }) });
         assert.equal(r2.status, 200);
         await r2.text();
 
