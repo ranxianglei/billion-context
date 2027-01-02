@@ -36,7 +36,7 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-import { computeIntegrityWithdrawals } from "./turn-integrity.js";
+import { computeIntegrityWithdrawalsWithCompensation } from "./turn-integrity.js";
 import { segmentGroups } from "./segment.js";
 import {
   projectUnit,
@@ -486,7 +486,14 @@ export function buildCompressibleRanges(
   // visible) manufactures residue that no later fold may ever take: it is
   // withdrawn here AND rejected at apply, so each growth fold reclaims only
   // the non-residue and the session grows without bound (billion-context#5531).
-  const unfoldedIds = computeIntegrityWithdrawals(
+  // #10215 方案B: the gate now enforces only INV2 (call/result pairs) + INV3
+  // (#9122 run separation); the directional INV1 turn withdrawal was removed.
+  // Restore the all-or-nothing turn keep (a kept-visible call keeps its whole
+  // turn, so it never loses its reasoning run) by running the compensation to
+  // a fixpoint AROUND the gate — same withdrawals as the old interleaved
+  // INV1+INV2+INV3 fixpoint, so advertised ranges stay foldable at apply
+  // (#3236/#9963) while ordinary fully-compressible turns fold their reasoning.
+  const unfoldedIds = computeIntegrityWithdrawalsWithCompensation(
     integritySource ?? messages,
     new Set(compressibleMsgs.map((info) => info.id)),
     undefined,
