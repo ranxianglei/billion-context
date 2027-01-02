@@ -51,9 +51,9 @@ import type { UnitProjection } from "./unit-projection.js";
 // Precompute the covered-id set once per call (#498): the old per-message
 // `state.blocks.some(...)` scan made both recommend paths O(visible × blocks ×
 // coverage). Exact-ID lookup is preserved — base-ID normalization is #234.
-function isSyntheticOrPruned(
+export function isSyntheticOrPruned(
   message: CoreMessage,
-  covered: Set<string>,
+  covered: ReadonlySet<string>,
 ): boolean {
   if (message.text?.startsWith(SUMMARY_HEADER)) return true;
   // Empty-compression leak (#9963 follow-up): a BOOKED ledger carrier
