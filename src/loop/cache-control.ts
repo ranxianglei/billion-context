@@ -91,6 +91,19 @@ export function countAnthropicSystemCacheControls(system: unknown): number {
     return n;
 }
 
+/** #2648/#9210: does the client's system carry a cache_control.scope:"global"
+ *  block? The host pins its cross-prompt posture with a GLOBAL-scope system
+ *  breakpoint (Claude Code threads' main loop). Anthropic renders tools BEFORE
+ *  the system, so any unscoped tool bili injects would land ahead of the global
+ *  block and the upstream 400s ("scope:global … found after content with a
+ *  narrower cache scope"). Such a request must stand down — forwarded verbatim
+ *  with the kernel untouched. This is the detection the #2648 passthrough used;
+ *  #9175's three-layer split dropped it (hasGlobalScopeSystem had no home). */
+export function hasGlobalScopeSystem(system: unknown): boolean {
+    if (!Array.isArray(system)) return false;
+    return system.some((b) => typeof b === "object" && b !== null && (b as { cache_control?: { scope?: unknown } }).cache_control?.scope === "global");
+}
+
 const CLIENT_MARK_IDS_KEY = "anthropicClientCacheMarks";
 
 /** #6861: pin CLIENT-managed message breakpoints cumulatively — the same
