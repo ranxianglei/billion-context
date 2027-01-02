@@ -1031,7 +1031,54 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
 
   let stmtCount = 0;
   const stmtLines = new Map<number, number>();
-  const execStmt = (stmt: ts.Statement, frame: Frame, st: RunState, depth: number): void => {
+
+  const collectBindingNames = (name: ts.BindingName, out: Set<string>): void => {
+    if (ts.isIdentifier(name)) { out.add(name.text); return; }
+    for (const el of name.elements) {
+      if (ts.isOmittedExpression(el)) continue;
+      collectBindingNames(el.name, out);
+    }
+  };
+
+  const isBlockScopedDeclarationList = (list: ts.VariableDeclarationList): boolean =>
+    (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+
+  const collectBlockLetConstNames = (stmts: readonly ts.Statement[], out: Set<string>): void => {
+    for (const s of stmts) {
+      if (!ts.isVariableStatement(s) || !isBlockScopedDeclarationList(s.declarationList)) continue;
+      for (const d of s.declarationList.declarations) collectBindingNames(d.name, out);
+    }
+  };
+
+  const collectLoopHeadLetConstNames = (init: ts.ForInitializer | undefined, out: Set<string>): void => {
+    if (!init || !ts.isVariableDeclarationList(init) || !isBlockScopedDeclarationList(init)) return;
+    for (const d of init.declarations) collectBindingNames(d.name, out);
+  };
+
+  const statementScopeNames = (stmt: ts.Statement): Set<string> => {
+    const out = new Set<string>();
+    if (ts.isBlock(stmt)) collectBlockLetConstNames(stmt.statements, out);
+    else if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt)) collectLoopHeadLetConstNames(stmt.initializer, out);
+    else if (ts.isSwitchStatement(stmt)) {
+      for (const clause of stmt.caseBlock.clauses) collectBlockLetConstNames(clause.statements, out);
+    }
+    return out;
+  };
+
+  const enterScope = (frame: Frame, names: Iterable<string>): Map<string, SymVal | undefined> => {
+    const saved = new Map<string, SymVal | undefined>();
+    for (const name of names) saved.set(name, frame.vars.get(name));
+    return saved;
+  };
+
+  const exitScope = (frame: Frame, saved: Map<string, SymVal | undefined>): void => {
+    for (const [name, val] of saved) {
+      if (val === undefined) frame.vars.delete(name);
+      else frame.vars.set(name, val);
+    }
+  };
+
+  const execStmtInner = (stmt: ts.Statement, frame: Frame, st: RunState, depth: number): void => {
     if (st.hardRet) return;
     if (constBool(st.thrown) === true) return;
     if (constBool(st.breakCond) === true) return;
@@ -1373,10 +1420,13 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       execStmt(stmt.tryBlock, tf, ts_, depth);
       if (ts_.thrown && stmt.catchClause) {
         ts_.thrown = null; // caught
-        if (stmt.catchClause.variableDeclaration?.name && ts.isIdentifier(stmt.catchClause.variableDeclaration.name)) {
-          tf.vars.set(stmt.catchClause.variableDeclaration.name.text, { kind: "any" });
+        const catchName = stmt.catchClause.variableDeclaration?.name;
+        const catchScope = catchName && ts.isIdentifier(catchName) ? enterScope(tf, [catchName.text]) : null;
+        if (catchName && ts.isIdentifier(catchName)) {
+          tf.vars.set(catchName.text, { kind: "any" });
         }
         execStmt(stmt.catchClause.block, tf, ts_, depth);
+        if (catchScope) exitScope(tf, catchScope);
       }
       if (stmt.finallyBlock) execStmt(stmt.finallyBlock, tf, ts_, depth);
       // merge try-path back unconditionally
@@ -1392,6 +1442,13 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     bad(stmt, `statement ${ts.SyntaxKind[stmt.kind]}`);
   };
 
+  const execStmt = (stmt: ts.Statement, frame: Frame, st: RunState, depth: number): void => {
+    const names = statementScopeNames(stmt);
+    if (names.size === 0) { execStmtInner(stmt, frame, st, depth); return; }
+    const saved = enterScope(frame, names);
+    execStmtInner(stmt, frame, st, depth);
+    exitScope(frame, saved);
+  };
 
   const bindForVar = (init: ts.ForInitializer, value: SymVal, frame: Frame): void => {
     if (ts.isVariableDeclarationList(init)) {
@@ -2448,7 +2505,7 @@ const mergeBranch = (
     const body = ts.isFunctionDeclaration(fn) ? fn.body : fn.body;
     if (!body) return { kind: "any" };
     if (ts.isBlock(body)) {
-      execStmt(body, inner, innerState, depth + 1);
+      execStmtInner(body, inner, innerState, depth + 1);
     } else {
       // arrow with expression body
       innerState.ret = evalExpr(body, inner, innerState, depth + 1);
@@ -3348,7 +3405,7 @@ const mergeBranch = (
       });
     });
     const innerState = runState0();
-    if (cb.body && ts.isBlock(cb.body)) execStmt(cb.body, inner, innerState, depth + 1);
+    if (cb.body && ts.isBlock(cb.body)) execStmtInner(cb.body, inner, innerState, depth + 1);
     else if (cb.body) innerState.ret = evalExpr(cb.body, inner, innerState, depth + 1);
     const pushAll2 = <T,>(dst: T[], src: T[]): void => { if (src !== dst) for (const x of src) dst.push(x); };
     pushAll2(st.assumptions, innerState.assumptions);
@@ -3649,7 +3706,7 @@ const mergeBranch = (
     if (frame.vars.has(p.name.text)) continue;
     frame.vars.set(p.name.text, p.initializer ? evalExpr(p.initializer, frame, st, 0) : { kind: "undef" });
   }
-  execStmt(decl.body!, frame, st, 0);
+  execStmtInner(decl.body!, frame, st, 0);
   let finalRet = st.ret;
   for (let i = st.pendingRets.length - 1; i >= 0; i--) {
     const pr = st.pendingRets[i]!;
