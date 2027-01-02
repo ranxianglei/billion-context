@@ -94,9 +94,13 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
     });
     if (!turn.nudge) return undefined;
     const minChars = ctx.config.compress.minCompressRange;
+    // #10215 Finding6: at hard overflow the kernel offers sub-threshold islands
+    // (recommend hardOverflow); acp_status must show them too, matching the nudge
+    // and the fold accept side — otherwise the inspection path hides the island.
+    const hardOverflow = (turn.nudge.contextUsage ?? 0) >= 1.0;
     return {
         nudge: turn.nudge,
-        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
+        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || hardOverflow || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
     };
 }
 

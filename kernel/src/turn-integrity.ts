@@ -287,21 +287,25 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
  *     single assistant run — one non-assistant separator message is withdrawn
  *     so the two runs stay separated on every wire.
  *
- * The old directional INV1 turn withdrawal (reasoning folds while a same-turn
- * call stays visible → withdraw the whole turn) was REMOVED from this gate by
- * #10215 方案B. Ordinary turns now fold atomically — reasoning run + call burst
- * + paired results all go together — via the reasoning-pair boundary widening,
- * so their reasoning is reclaimed instead of pinned by a withdrawal. The
- * all-or-nothing safety guarantee ("a kept-visible tool-call keeps its whole
- * turn, so it never loses its reasoning run") is preserved by
- * computeKeptCallTurnCompensation below, which the recommend screen and the
- * apply mirror run to a fixpoint AROUND this gate. Because both operators are
- * monotone, fixpoint(INV2, INV3, turn-compensation) equals the old interleaved
- * fixpoint(INV1, INV2, INV3): same withdrawals, no orphaned reasoning.
+ * INV1 (#684) — the directional turn withdrawal (reasoning folds while a
+ * same-turn call stays visible → keep the whole turn) — is RETAINED, interleaved
+ * FIRST each pass exactly as before #10215. It is REQUIRED for the owner's
+ * all-or-nothing constraint and strict-echo (DeepSeek rejects a call without its
+ * reasoning; KDD#10 forbids blanking signed reasoning_content): a kept-visible
+ * tool-call keeps its whole turn, so its reasoning stays PINNED. #10215 方案B
+ * briefly moved INV1 out into a gate-first compensation combiner, but that
+ * over-refused valid folds in exotic shapes (review Finding1) and reclaimed
+ * nothing extra — so INV1 is back inline, behavior-identical to the old
+ * interleaved INV1+INV2+INV3 fixpoint. Ordinary fully-compressible turns (no
+ * kept call) fold reasoning run + call burst + results atomically via the
+ * reasoning-pair boundary widening. The kept-call reasoning floor is NOT
+ * reclaimed by this gate; the real #10215 P4 relief is the hard-overflow nudge
+ * bypass (4a) + reasoning-mass accounting (4b) + sub-threshold fragment reclaim
+ * (P3).
  *
- * INV2 and INV3 still feed each other (withdrawing a pair can expose a run
- * junction), so the gate repeats until nothing changes; a pair is acted on
- * once and reported once. Turn keeps are counted by the compensation helper.
+ * INV1, INV2 and INV3 feed each other (a withdrawal can expose a new kept-call
+ * turn or a run junction), so the gate repeats until nothing changes; a pair is
+ * acted on once and reported once, and a turn keep is counted once.
  *
  * The reverse direction stays allowed (#564): reasoning and text may stay
  * visible while the call and its result fold. INV3 (#9122) is what keeps that
@@ -330,21 +334,51 @@ export function computeIntegrityWithdrawals(
   const handledPairs = new Set<string>();
 
   const built = pre ?? buildIntegrityPre(messages);
+  const reasoningIds = built.reasoningIds;
+  const callIds = built.callIds;
   const callIdByMessageId = built.callIdByMessageId;
   const resultIdByCallId = built.resultIdByCallId;
+  const groups = built.groups;
+  const handledTurns = new Set<number>();
+  let splitTurnCount = 0;
   let splitRunCount = 0;
   let changed = true;
   while (changed) {
     changed = false;
 
-    // #10215 方案B: the directional INV1 turn withdrawal was REMOVED from this
-    // gate. Ordinary turns fold atomically (reasoning run + call burst + paired
-    // results) via the reasoning-pair boundary widening, so no turn-integrity
-    // withdrawal is needed to let their reasoning reclaim. The all-or-nothing
-    // safety net — a kept-visible tool-call keeps its whole turn — now lives in
-    // computeKeptCallTurnCompensation, applied by the recommend screen and the
-    // apply mirror around this gate. This gate keeps only INV2 (call/result
-    // pairs) and INV3 (#9122 assistant-run separation).
+    // INV1 (#684, retained — #10215 review Finding1): a turn whose reasoning
+    // folds while a same-turn tool-call stays VISIBLE keeps its WHOLE turn
+    // (reasoning stays pinned). This is REQUIRED for the owner's all-or-nothing
+    // constraint and strict-echo (DeepSeek rejects a call without its
+    // reasoning; KDD#10 forbids blanking signed reasoning_content). It runs
+    // FIRST each pass, interleaved with INV2/INV3 to the same fixpoint as the
+    // pre-#10215 code — gate-first ordering over-refused valid folds (Finding1).
+    // Ordinary fully-compressible turns (no kept call) still fold their
+    // reasoning atomically via the reasoning-pair boundary widening; the real
+    // #10215 reclaim is the hard-overflow nudge bypass (4a) + reasoning-mass
+    // accounting (4b) + sub-threshold fragment reclaim (P3), NOT this gate.
+    for (let g = 0; g < groups.length; g++) {
+      if (handledTurns.has(g)) continue;
+      const group = groups[g]!;
+      const foldHasReasoning = group.some(
+        (id) => remaining.has(id) && reasoningIds.has(id),
+      );
+      if (!foldHasReasoning) continue;
+      const keptHasCall = group.some(
+        (id) =>
+          !remaining.has(id) &&
+          callIds.has(id) &&
+          !invisibleIds?.has(id),
+      );
+      if (!keptHasCall) continue;
+      handledTurns.add(g);
+      splitTurnCount++;
+      for (const id of group) {
+        remaining.delete(id);
+        withdrawn.add(id);
+      }
+      changed = true;
+    }
 
     for (const m of built.callMessages) {
       const callId = callIdByMessageId.get(m.id);
@@ -398,126 +432,29 @@ export function computeIntegrityWithdrawals(
 
   return {
     withdrawn,
-    // #10215 方案B: INV1 turn withdrawal moved to the compensation helper;
-    // this gate no longer keeps whole turns, so it reports 0 split turns.
-    splitTurnCount: 0,
+    splitTurnCount,
     splitPairCount: handledPairs.size,
     splitRunCount,
   };
 }
 
-/** #10215 方案B compensation: the all-or-nothing turn keep that replaces the
- *  directional INV1 withdrawal. A turn whose reasoning run would fold while a
- *  tool-call of the same turn stays VISIBLE is kept whole (every member stays
- *  visible), so a kept assistant tool-call never loses its reasoning run
- *  (strict-echo DeepSeek rejects a call without its reasoning; KDD#10 forbids
- *  blanking signed reasoning_content). Covered calls (invisibleIds) do not
- *  count as kept-visible (#5531), and the reverse #564 split (reasoning+text
- *  kept, call+result folded) is untouched — only reasoning-fold + call-kept
- *  fires. This is exactly the old INV1 condition; it lives outside the gate so
- *  ordinary fully-compressible turns (no kept call) fold their reasoning freely.
- *  The recommend screen and the apply mirror run this to a fixpoint with the
- *  INV2/INV3 gate. Returns the ids to keep visible and the number of turns kept. */
-export function computeKeptCallTurnCompensation(
-  messages: CoreMessage[],
-  foldedIds: ReadonlySet<string>,
-  pre?: IntegrityPre,
-  invisibleIds?: ReadonlySet<string>,
-): { ids: Set<string>; turnCount: number } {
-  const built = pre ?? buildIntegrityPre(messages);
-  const ids = new Set<string>();
-  let turnCount = 0;
-  for (const group of built.groups) {
-    const foldHasReasoning = group.some(
-      (id) => foldedIds.has(id) && built.reasoningIds.has(id),
-    );
-    if (!foldHasReasoning) continue;
-    const keptHasCall = group.some(
-      (id) =>
-        !foldedIds.has(id) &&
-        built.callIds.has(id) &&
-        !invisibleIds?.has(id),
-    );
-    if (!keptHasCall) continue;
-    turnCount++;
-    for (const id of group) ids.add(id);
-  }
-  return { ids, turnCount };
-}
-
-/** #10215 方案B: run an INV2/INV3 integrity gate to a fixpoint WITH the
- *  all-or-nothing turn compensation. Both operators are monotone (they only
- *  remove ids from the fold candidate set), so alternating gate-then-compensation
- *  to a fixpoint equals the old interleaved INV1+INV2+INV3 fixpoint: the gate
- *  runs first each pass so the compensation sees INV2-kept calls, and the loop
- *  re-runs the gate after a turn keep (a kept call can expose a new INV3
- *  junction). Each id is withdrawn once, so the per-pass counts accumulate
- *  exactly. The gate callback receives the shrinking candidate set and the
- *  shared IntegrityPre; full and scoped gates plug in here so the recommend
- *  screen and the apply mirror share one judgment (pinned equal by the
- *  differential fuzz). */
-function gateWithCompensationFixpoint(
-  messages: CoreMessage[],
-  foldedIds: ReadonlySet<string>,
-  built: IntegrityPre,
-  invisibleIds: ReadonlySet<string> | undefined,
-  gate: (remaining: ReadonlySet<string>) => IntegrityWithdrawals,
-): IntegrityWithdrawals {
-  const remaining = new Set(foldedIds);
-  const withdrawn = new Set<string>();
-  let splitTurnCount = 0;
-  let splitPairCount = 0;
-  let splitRunCount = 0;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const g = gate(remaining);
-    if (g.withdrawn.size > 0) {
-      for (const id of g.withdrawn) {
-        remaining.delete(id);
-        withdrawn.add(id);
-      }
-      splitPairCount += g.splitPairCount;
-      splitRunCount += g.splitRunCount;
-      changed = true;
-    }
-    const comp = computeKeptCallTurnCompensation(
-      messages,
-      remaining,
-      built,
-      invisibleIds,
-    );
-    if (comp.ids.size > 0) {
-      for (const id of comp.ids) {
-        remaining.delete(id);
-        withdrawn.add(id);
-      }
-      splitTurnCount += comp.turnCount;
-      changed = true;
-    }
-  }
-  return { withdrawn, splitTurnCount, splitPairCount, splitRunCount };
-}
-
-/** Full-array gate + turn compensation fixpoint (the recommend-screen judgment). */
+/** The recommend-screen judgment. #10215 review Finding1: INV1 (the
+ *  all-or-nothing kept-call turn keep) is interleaved FIRST inside the gate
+ *  itself, to the same fixpoint as the pre-#10215 code — so this is a direct
+ *  delegate, behavior-identical to the old interleaved INV1+INV2+INV3 walk.
+ *  (The earlier gate-first compensation combiner over-refused valid folds in
+ *  exotic shapes; restoring INV1-first interleaving closes that regression.) */
 export function computeIntegrityWithdrawalsWithCompensation(
   messages: CoreMessage[],
   foldedIds: ReadonlySet<string>,
   pre?: IntegrityPre,
   invisibleIds?: ReadonlySet<string>,
 ): IntegrityWithdrawals {
-  const built = pre ?? buildIntegrityPre(messages);
-  return gateWithCompensationFixpoint(
-    messages,
-    foldedIds,
-    built,
-    invisibleIds,
-    (remaining) =>
-      computeIntegrityWithdrawals(messages, remaining, built, invisibleIds),
-  );
+  return computeIntegrityWithdrawals(messages, foldedIds, pre, invisibleIds);
 }
 
-/** Scoped gate + turn compensation fixpoint (the apply-mirror judgment). */
+/** The apply-mirror judgment (windowed). Same INV1-first interleaving as the
+ *  full gate; direct delegate, behavior-identical to the old scoped walk. */
 export function computeIntegrityWithdrawalsScopedWithCompensation(
   messages: CoreMessage[],
   foldedIds: ReadonlySet<string>,
@@ -525,21 +462,7 @@ export function computeIntegrityWithdrawalsScopedWithCompensation(
   invisibleIds?: ReadonlySet<string>,
   scope?: IntegrityScope,
 ): IntegrityWithdrawals {
-  const built = pre ?? buildIntegrityPre(messages);
-  return gateWithCompensationFixpoint(
-    messages,
-    foldedIds,
-    built,
-    invisibleIds,
-    (remaining) =>
-      computeIntegrityWithdrawalsScoped(
-        messages,
-        remaining,
-        built,
-        invisibleIds,
-        scope,
-      ),
-  );
+  return computeIntegrityWithdrawalsScoped(messages, foldedIds, pre, invisibleIds, scope);
 }
 
 /**
@@ -800,10 +723,14 @@ export function computeIntegrityWithdrawalsScoped(
   const windowStart = hmin > 0 ? sc.prevPassable[hmin - 1]! : -1;
   const windowEnd = sc.nextPassable[Math.min(hmax + 1, messages.length)]!;
 
-  // #10215 方案B: INV1 turn candidates removed with the INV1 withdrawal;
-  // only INV2 call/result candidates remain.
+  // INV1 candidates (#684, retained — #10215 review Finding1): groups holding
+  // at least one folded id, ascending — the full walk's iteration order
+  // restricted to groups that can fire. INV2 call/result candidates alongside.
+  const candGroupSeen = new Set<number>();
   const candCallIds = new Set<string>();
   for (const id of foldedIds) {
+    const g = built.groupByMessageId.get(id);
+    if (g !== undefined) candGroupSeen.add(g);
     if (built.callIds.has(id)) {
       const cid = built.callIdByMessageId.get(id);
       if (cid !== undefined) candCallIds.add(cid);
@@ -812,6 +739,7 @@ export function computeIntegrityWithdrawalsScoped(
       if (cid !== undefined) candCallIds.add(cid);
     }
   }
+  const candGroups = Array.from(candGroupSeen).sort((a, b) => a - b);
 
   // INV2 candidates: every call message carrying a candidate toolCallId, in
   // callMessages order. Later call messages sharing a toolCallId stay in the
@@ -833,15 +761,37 @@ export function computeIntegrityWithdrawalsScoped(
 
   const remaining = new Set(foldedIds);
   const withdrawn = new Set<string>();
+  const handledTurns = new Set<number>();
   const handledPairs = new Set<string>();
   let splitRunCount = 0;
   let changed = true;
   while (changed) {
     changed = false;
 
-    // #10215 方案B: INV1 turn withdrawal removed (see the full gate); the
-    // all-or-nothing turn compensation runs outside this gate. INV2 + INV3
-    // remain, in the same fixed order.
+    // INV1 (#684, retained — #10215 review Finding1): kept-visible call keeps
+    // its whole turn; interleaved FIRST with INV2/INV3 to the same fixpoint as
+    // the pre-#10215 scoped walk (gate-first over-refused valid folds).
+    for (const g of candGroups) {
+      if (handledTurns.has(g)) continue;
+      const group = built.groups[g]!;
+      const foldHasReasoning = group.some(
+        (id) => remaining.has(id) && built.reasoningIds.has(id),
+      );
+      if (!foldHasReasoning) continue;
+      const keptHasCall = group.some(
+        (id) =>
+          !remaining.has(id) &&
+          built.callIds.has(id) &&
+          !invisibleIds?.has(id),
+      );
+      if (!keptHasCall) continue;
+      handledTurns.add(g);
+      for (const id of group) {
+        remaining.delete(id);
+        withdrawn.add(id);
+      }
+      changed = true;
+    }
 
     for (const m of candCalls) {
       const callId = built.callIdByMessageId.get(m.id);
@@ -892,8 +842,7 @@ export function computeIntegrityWithdrawalsScoped(
 
   return {
     withdrawn,
-    // #10215 方案B: INV1 moved to the compensation helper; 0 split turns here.
-    splitTurnCount: 0,
+    splitTurnCount: handledTurns.size,
     splitPairCount: handledPairs.size,
     splitRunCount,
   };

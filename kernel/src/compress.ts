@@ -3374,7 +3374,11 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     if (
       best !== null &&
       (bestPending >= minPressureBenefit || hardOverflow) &&
-      !pressureDeferredNoSample
+      // #10215 Finding7: hard overflow overrides the estimate-grade hold too —
+      // an over-window context must not wait out the (bounded) estimate-hold
+      // streak before the escape nudge fires (matches the "hard-overflow
+      // backstop unaffected" contract on the deferred-pressure reason below).
+      (!pressureDeferredNoSample || hardOverflow)
     ) {
       injectedTier = best;
       stallEscalated = t1HarvestStall && best !== 1;
