@@ -1272,6 +1272,67 @@ export function appendEgressTurnBatch(args: {
     return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan, args.nudgeJson);
 }
 
+/** #10280: the fold pre-flush's recovery write — land a deferred batch whose
+ *  baseSeq went stale (a concurrent writer moved the op log) on the CURRENT
+ *  view instead of dropping it. Direct support, not a retry: the store is
+ *  synchronous, so the view read, the re-plan, and the append below run in
+ *  ONE uninterrupted step — the CAS guard cannot refuse a batch that was
+ *  planned against the very view the append replays on. The original ops are
+ *  NEVER re-appended (#9756's double-write protection untouched): the batch
+ *  is re-planned against the live view — egressReplay reproduces the
+ *  projected view the ingress leg stamped onto the wire (the rids the model
+ *  cites keep their numbers: #9021, a stamped rid STANDS while no live row
+ *  carries it) — and upsertEgressRows re-binds it against whatever landed
+ *  since. The re-planned ops ride the SAME armed U-gate as any record: a
+ *  re-plan that would overwrite a concurrent writer's row (a non-exempt
+ *  non-system U) throws EgressInvariantFaultError and writes NOTHING — the
+ *  caller's designed refuse-and-warn path. */
+export function rebaseAppendEgressBatch(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    /** The batch's original ops — the diff the turn's prepare computed (the
+     *  wire already cites their stamped rids). */
+    ops: EgressOp[];
+    /** The view the batch was diffed against (the replay base). */
+    prev: EgressViewRow[];
+    nowMs: number;
+    ledger: EgressBlockLedgerInput | undefined;
+    nudgeJson: string | undefined;
+}): EgressViewRow[] {
+    // Cursor first, view second (recordEgressTurn's contract). The store is
+    // synchronous, so nothing can move between these two reads — the append's
+    // CAS guard is a belt-and-braces tripwire here rather than a live mechanism:
+    // it would refuse rather than stack on a moved log should the store ever
+    // grow an await point between the two.
+    const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
+    const live = args.store.egressStateView(args.sessionId);
+    const projected = args.ops.length === 0 ? args.prev : egressReplay(args.prev, args.ops, args.sessionId);
+    const rebased = upsertEgressRows(live, projected, args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
+    // #7577 D3: an I row IS the message's birth. upsertEgressRows builds fresh
+    // InsertOps without a ts, so carry the batch's prepare-time clock onto them —
+    // a rebased row's birth then matches a normally-flushed row's (every other
+    // append path backfills op.ts the same way: recordEgressTurnCore, recordEgressFoldDelta).
+    for (const op of rebased) if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    // The armed U-gate on the re-planned ops — the same gate every record rides.
+    // Two provenance facts are NOT carried on the pending, so a U leaning on them
+    // loses its exemption here and refuses the rebase — the conservative direction
+    // (the batch lands by the echo re-record instead): the kernel's
+    // truncatedRids/reasoningBlankRids declarations, and the batch's armed flag (an
+    // unarmed record-only lane may legitimately carry ordinary U; the rebase cannot
+    // tell, so it stays gated — it can only under-land, never over-land).
+    assertEgressOpsInvariants(args.sessionId, live, projected, rebased, false, args.ledger, undefined, undefined);
+    return appendEgressTurnBatch({
+        store: args.store,
+        sessionId: args.sessionId,
+        ops: rebased,
+        baseSeq,
+        nowMs: args.nowMs,
+        prev: live,
+        ledger: args.ledger,
+        nudgeJson: args.nudgeJson,
+    });
+}
+
 /** Record-at-generation seam: persist a server-generated assistant response
  *  into the egress flow the moment it is minted — before the client echoes it
  *  back. The row lands with an empty msgid (the kernel `h_…` self-hash is

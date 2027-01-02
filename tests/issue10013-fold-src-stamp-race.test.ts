@@ -136,8 +136,27 @@ function setup() {
         { id: "", role: "user", contentType: "text", text: "u7 " + "N".repeat(400) },
     ];
     // The client echoes the tagged rows back (r<rid> ids bind to r1..r10);
-    // the fresh rows mint r11..r13 above the store frontier.
-    const turn2 = ingressEgressRows(st as never, sid, [...stamped, ...fresh] as never, SYSTEM, {}) as never;
+    // the fresh rows mint r11..r13 above the store frontier. The production
+    // echo is the ledger READ-BACK — bytes exactly as booked, _wn write-marker
+    // included (tests/egress-write-nonce.test.ts) — so the re-rendered rows
+    // carry the stamped nonce and bind cleanly (no spurious U on the echo).
+    // Mirrors the #10280 harness; without this the deferred batch would carry
+    // phantom U ops and the rebase would refuse for the wrong reason.
+    const bookedNonceByRid = new Map<number, number>();
+    for (const vr of st.egressStateView(sid)) {
+        if (typeof vr.rid === "number" && vr.rid >= 1) {
+            try {
+                const n = (JSON.parse(vr.bytes) as { _wn?: unknown })._wn;
+                if (typeof n === "number") bookedNonceByRid.set(vr.rid, n);
+            } catch { /* a non-JSON row carries no nonce */ }
+        }
+    }
+    const echoed = (stamped as unknown as Array<Record<string, unknown>>).map((row) => {
+        const rid = typeof row.ledgerSeq === "number" ? row.ledgerSeq : Number(/^r(\d+)$/.exec(String(row.id))?.[1] ?? 0);
+        const wn = bookedNonceByRid.get(rid);
+        return wn === undefined ? { ...row } : { ...row, _wn: wn };
+    });
+    const turn2 = ingressEgressRows(st as never, sid, [...echoed, ...fresh] as never, SYSTEM, {}) as never;
     const t2 = kernel.processTurn({ messages: turn2 as never, state: t1.state, config, tokenCount: 800 });
     let pending: EgressPendingTurn | undefined;
     const plan2 = planEgressTurn({
@@ -238,6 +257,11 @@ test("#10013 positive: a fold over a range covering the in-flight rows retires t
         },
     );
 
+    // #10280: the early pre-flush LANDED the batch and flagged it flushed —
+    // res-done books ONLY the res row on the current view, never re-appends the
+    // in-flight ops (#9886). Pin the flag the rebase fix now guarantees.
+    assert.equal(pending.reqFlushed, true, "the pre-flush flagged the deferred batch flushed (#9886)");
+
     // THE BUG PIN: the in-flight rows landed (early pre-flush) AND were
     // retired by the fold — claimed coverage == actual retirement.
     const view = st.egressStateView(sid);
@@ -311,19 +335,23 @@ test("#10013 positive: a fold over a range covering the in-flight rows retires t
     }), EgressConcurrentWriteError, "the res-done flush is CAS-refused — no double write");
 });
 
-test("#10013 backstop: foldSrc STILL missing stamped rows (CAS-refused flush) → the fold REFUSES, nothing folded, loud warn", { timeout: 60_000 }, async () => {
+test("#10013 backstop: a concurrent writer COLLIDED with an in-flight rid — the #10280 rebase REFUSES, foldSrc stays missing the un-landable rows, the fold REFUSES (nothing folded), loud warn", { timeout: 60_000 }, async () => {
     const { st, dbPath, sid, config, session, pending, turn2 } = setup();
     assert.ok(pending, "the deferred batch registered a pending turn");
-    // Move the seq with a FOREIGN concurrent writer (a fabricated op the
-    // kernel never stamped — rid 14 stays out of the foldSrc conversation by
-    // the byRaw filter). The pending's baseSeq goes stale → the early
-    // pre-flush is CAS-refused (designed benign, #9061) and r11..r13 stay
-    // unrecorded → foldSrc is incomplete. (A re-record of the SAME echo
-    // would self-heal r11..r13 and defeat the premise — #9756 CAS-test note.)
+    // #10280 reshaped the residual class. A plain seq-move NO LONGER leaves the
+    // in-flight rows unrecorded: the early pre-flush REBASES the batch onto the
+    // moved frontier and the rows land (the #10280 unit/E2E pin). The backstop
+    // now fires only when the rebase ITSELF refuses — a concurrent writer took
+    // the SAME rid (r11) with DIFFERENT bytes, so the rebase's upsert plans a
+    // non-exempt U on r11 and the armed U-gate refuses (nothing written). The
+    // writer's r11 is kernel-known (byRaw), so foldSrc carries r11 (the
+    // WRITER's bytes) but is missing the in-flight r12/r13 → the #10013
+    // backstop refuses the fold. (Pre-fix shape — a foreign writer on an
+    // UNUSED rid — is now rebased through and the fold succeeds.)
     appendEgressTurnBatch({
         store: st,
         sessionId: sid,
-        ops: [{ type: "I", msgid: "", rid: 14, after: 10, tokens: 1, typeTag: "text", bytes: "concurrent-writer row" }],
+        ops: [{ type: "I", msgid: "", rid: 11, after: 10, tokens: 1, typeTag: "text", bytes: JSON.stringify({ id: "r11", role: "user", contentType: "text", text: "concurrent-writer row", tokens: 1 }) }],
         baseSeq: st.egressStateMaxSeq(sid),
         nowMs: 3_000,
         prev: st.egressStateView(sid),
@@ -352,14 +380,14 @@ test("#10013 backstop: foldSrc STILL missing stamped rows (CAS-refused flush) �
         },
     );
 
-    // Loud warn naming the missing rows (rule 0 — no silent degradation).
+    // Loud warn naming the still-missing rows (rule 0 — no silent degradation).
     const warn = logs.find((l) => l.startsWith("warn:") && l.includes("fold REFUSED"));
     assert.ok(warn, "a loud warn was logged: " + logs.join(" | "));
-    for (const id of ["r11", "r12", "r13"]) {
+    for (const id of ["r12", "r13"]) {
         assert.ok(warn!.includes(id), "the warn names " + id + ": " + warn);
     }
     // NOTHING folded: no new block, no carrier, no D rows; the concurrent
-    // writer's row landed (the seq moved), the stamped rows stay unrecorded
+    // writer's r11 landed (its bytes), the in-flight r12/r13 stay unrecorded
     // (they land by the next turn — #9414 precedent).
     const blocks = (session.state as { blocks: unknown[] }).blocks;
     assert.equal(blocks.length, 0, "no block was created — the fold refused");
@@ -367,8 +395,10 @@ test("#10013 backstop: foldSrc STILL missing stamped rows (CAS-refused flush) �
     assert.ok(!view.some((r) => r.msgid === "acp_summary_b1"), "no carrier row");
     const rows = flowRows(dbPath, sid);
     assert.equal(rows.filter((r) => r.row_type === "D").length, 0, "no D rows — the fold never ran");
-    assert.ok(rows.some((r) => r.rid === 14), "the concurrent writer's row landed");
-    for (const rid of [11, 12, 13]) {
+    const writerRow = view.find((r) => r.rid === 11);
+    assert.ok(writerRow, "the concurrent writer's r11 landed");
+    assert.ok(writerRow!.bytes.includes("concurrent-writer row"), "the writer's bytes are intact — the rebase did NOT overwrite them");
+    for (const rid of [12, 13]) {
         assert.ok(!view.some((r) => r.rid === rid), "r" + rid + " still unrecorded (lands by the next turn)");
     }
 });
