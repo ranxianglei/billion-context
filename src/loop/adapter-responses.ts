@@ -563,6 +563,21 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 const total = tagFilter.stats().dropCount;
                 if (total > 1) loggerLog("warn", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
+            // #9944: a re-request round's upstream response restarts output_index
+            // at 0, colliding with round-1 items and proxy-minted markers/anchors
+            // already on the wire. Lift every round>=2 upstream output_index onto
+            // the adapter's running cursor (one slot per distinct upstream index)
+            // so items and their lifecycle frames stay consistently indexed;
+            // round 1 keeps its raw upstream indices.
+            const roundIndexMap = new Map<number, number>();
+            const roundIndexFor = (upstreamIndex: number): number => {
+                let index = roundIndexMap.get(upstreamIndex);
+                if (index === undefined) {
+                    index = outputIndex++;
+                    roundIndexMap.set(upstreamIndex, index);
+                }
+                return index;
+            };
             for await (const eventStr of iterSseEvents(upstream)) {
                 const explicitType = extractEventType(eventStr);
                 const dataLine = extractDataLine(eventStr);
@@ -584,6 +599,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (round === 1 && typeof obj.output_index === "number") {
                     outputIndex = Math.max(outputIndex, obj.output_index + 1);
                 }
+                const liftedOutputIndex = round > 1 && typeof obj.output_index === "number" ? roundIndexFor(obj.output_index) : undefined;
+                const lifted = liftedOutputIndex !== undefined ? { ...obj, output_index: liftedOutputIndex } : obj;
+                const liftedBuf = liftedOutputIndex !== undefined ? rebuildResponsesEvent(type, lifted) : rawBuf;
 
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
@@ -594,7 +612,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         }
                         if (round === 1) createdForwarded = true;
                     }
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 } else if (type === "response.output_item.added") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
@@ -614,13 +632,14 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             if (fcName.length === 0) {
                                 namelessFc.set(typeof item.id === "string" ? item.id : "", { callId: typeof item.call_id === "string" ? item.call_id : "", argsLen: 0, frags: 1 });
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (item?.type === "message" && round > 1 && !suppressTextLifecycle) {
                         const origId = typeof item.id === "string" ? item.id : "";
-                        const mapped = { id: `${PROXY_MESSAGE_ID_PREFIX}${round}-${hashId(origId || String(outputIndex))}`, index: outputIndex++ };
+                        const index = liftedOutputIndex ?? outputIndex++;
+                        const mapped = { id: `${PROXY_MESSAGE_ID_PREFIX}${round}-${hashId(origId || String(index))}`, index };
                         if (origId) remapped.set(origId, mapped);
                         yield { kind: "meta", chunk: rewriteItemEvent(type, obj, mapped), firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -631,7 +650,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(lifted, absorbArmedLocal, shippedRequestText, !stripArmed)) : liftedBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (
@@ -646,16 +665,16 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(lifted, absorbArmedLocal, shippedRequestText, !stripArmed)) : liftedBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.output_text.delta") {
                     const delta = typeof obj.delta === "string" ? obj.delta : "";
                     if (delta.length > 0) {
                         const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
-                        const outputIndex = typeof obj.output_index === "number" ? obj.output_index : 0;
+                        const frameIndex = liftedOutputIndex ?? (typeof obj.output_index === "number" ? obj.output_index : 0);
                         const mapped = remapped.get(itemId);
-                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : outputIndex, contentIndex: obj.content_index };
+                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : frameIndex, contentIndex: obj.content_index };
                         const clean = tagFilter.push(delta);
                         if (clean.length > 0) {
                             if (mapped) {
@@ -679,7 +698,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf) { nf.argsLen += delta.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.function_call_arguments.done") {
                     const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
@@ -689,11 +708,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf && args) { nf.argsLen = args.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.custom_tool_call_input.delta" || type === "response.custom_tool_call_input.done") {
                     // #1864: forward every round like the function_call_arguments siblings (the catch-all drops them in re-request rounds).
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                 } else if (type === "response.output_item.done") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
@@ -739,7 +758,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 nf.frags++;
                                 namelessFc.set(itemId, nf);
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                             toolCallsEmitted++;
                             yield {
                                 kind: "tool_call",
@@ -750,7 +769,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: false } as ParsedStreamEvent;
                         // #1862: a completed custom tool call IS executable output — count it
                         // like function_call so the degenerate-retry gate (calls.length === 0)
                         // does not treat a reasoning+custom-tool turn as an empty turn and
@@ -775,7 +794,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             // #9484: shape machine gated — disarmed ⇒ exact-grammar
                             // channels only (marker lines / bili artifacts), streaming parity.
                             const stripArmed = tagEchoStripArmed();
-                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(lifted, absorbArmedLocal, shippedRequestText, !stripArmed)) : liftedBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -786,7 +805,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(lifted, absorbArmedLocal, shippedRequestText, !stripArmed)) : liftedBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.completed") {
@@ -813,7 +832,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* flushFilter();
                     yield* settleNamelessDiag();
                     terminalKind = "incomplete";
-                    terminalRaw = rawBuf;
+                    terminalRaw = liftedBuf;
                     // #2904: a max-output truncation that left nothing visible is
                     // degenerate too (budget spent on reasoning before any
                     // prose/tool call). The completed branch already warns; the
@@ -826,7 +845,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* flushFilter();
                     yield* settleNamelessDiag();
                     terminalKind = "failed";
-                    terminalRaw = rawBuf;
+                    terminalRaw = liftedBuf;
                     yield { kind: "done", finishReason: "failed" } as ParsedStreamEvent;
                 } else if (type.startsWith("response.reasoning")) {
                     // #1881: reasoning prose (summaries) streams through its own
@@ -842,7 +861,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 filter: createIdentityStreamFilter(),
                                 ref: {
                                     itemId: typeof obj.item_id === "string" ? obj.item_id : "",
-                                    outputIndex: typeof obj.output_index === "number" ? obj.output_index : 0,
+                                    outputIndex: liftedOutputIndex ?? (typeof obj.output_index === "number" ? obj.output_index : 0),
                                     summaryIndex: typeof obj.summary_index === "number" ? obj.summary_index : 0,
                                 },
                             };
@@ -850,17 +869,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         }
                         const clean = entry.filter.push(rsDelta);
                         if (clean.length > 0) {
-                            const chunk = clean === rsDelta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
+                            const chunk = clean === rsDelta ? liftedBuf : rebuildResponsesEvent(type, { ...lifted, delta: clean });
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else {
                         // Unified ACP invariant: non-delta reasoning-summary
                         // events (.done with whole text) are thinking channel —
                         // byte-verbatim, no strip pass.
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else {
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: liftedBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
             }
             if (!terminalKind) {
