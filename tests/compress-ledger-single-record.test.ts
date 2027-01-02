@@ -60,7 +60,13 @@ test("one compress fold stores the summary exactly once (durable stub pair, no f
             let foldArgs: string | undefined;
             if (turn === FOLD_TURN && !foldIssued) {
                 foldIssued = true;
-                foldArgs = JSON.stringify({ content: [{ ...FOLD_RANGE, topic: "turn 1", summary: SUMMARY_TEXT + ": the user request, the assistant reply and the shell tool output, keeping the key decisions." }] });
+                // The stored summary must EXCEED the receipt fingerprint's reach
+                // (head 30 + " … " + tail 100 ≈ 131 chars, src/stream.ts
+                // summaryFingerprintLine): above that the fingerprint can never
+                // contain it verbatim, so the "summary stored once" assertions
+                // below pin a real guarantee — a ≤131-char summary WOULD fit the
+                // excerpt (bounded per block, see the core.ts comment).
+                foldArgs = JSON.stringify({ content: [{ ...FOLD_RANGE, topic: "turn 1", summary: SUMMARY_TEXT + ": the user request, the assistant reply and the shell tool output, keeping the key decisions, the exact file paths and error strings, and the version numbers and thresholds later turns need to verify the fold was stored intact." }] });
             }
             // NOOP_TURN: re-compress the SAME already-folded range -> idempotent
             // "applied" no-op (#9963 covered retry), folds nothing.

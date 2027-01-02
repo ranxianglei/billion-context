@@ -1585,6 +1585,102 @@ export function recordEgressGenerationOrphanEx(args: {
     return null;
 }
 
+/** Retry idempotency for rows whose FRESH id class is NOT in
+ *  egressEchoContentEq's server-managed id classes (acp_stub_* / acp_receipt_*):
+ *  the stored row's id was rewritten to r<rid> at stamp time (a normalized
+ *  class) while the fresh row keeps its acp_ id (NOT normalized) — content
+ *  equality alone would miss a verbatim retry and double-book it (review of
+ *  #10307, minor-3). Ignoring the id on BOTH sides closes that gap; the
+ *  toolCallId sidecar (compressed stubs) and the text (everything) still
+ *  distinguish content. Local to this module — the shared echo seam keeps its
+ *  narrower, proven id classes. */
+function egressRetryContentEq(a: string, b: string): boolean {
+    const strip = (raw: string): string | undefined => {
+        let p: unknown;
+        try { p = JSON.parse(raw); } catch { return undefined; }
+        if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
+        const rec = { ...(p as Record<string, unknown>) };
+        delete rec.id;
+        delete rec.wireIndex;
+        delete rec.ts;
+        delete rec.ledgerSeq;
+        const t = rec.text;
+        if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
+        return JSON.stringify(rec);
+    };
+    const na = strip(a);
+    const nb = strip(b);
+    return na !== undefined && nb !== undefined && na === nb;
+}
+
+/** #10307 review (M1, review B minor-2): book a TWO-row orphan unit ATOMICALLY —
+ *  both rows land in ONE egressAppendTurn transaction, or neither does. Two
+ *  sequential single-row calls cannot express that: the compress stub pair
+ *  (src/loop/core.ts) needs call+result as a unit, and a storage fault between
+ *  the two appends would leave a permanently-orphaned function_call row (rows
+ *  never retire, #9298) — a served view with a dangling tool_call 400s every
+ *  later request and wedges the session. Partial state is impossible THROUGH
+ *  this function (single transaction); if a partial pair is ever SEEN it can
+ *  only come from outside, and it is refused loudly here (rule 0) instead of
+ *  silently appending onto it.
+ *
+ *  Retry idempotency uses egressRetryContentEq (id ignored on both sides) so a
+ *  verbatim same-callId retry skips instead of double-booking — the fresh
+ *  acp_stub_* id class is not normalized by the shared egressEchoContentEq.
+ *  Returns the two rids when the pair is in the flow (newly booked OR already
+ *  present). Returns null when no row was built (nothing booked — the caller
+ *  must treat that as NOT booked). Throws only on a genuine storage fault or
+ *  the partial-state corruption above; callers wrap in try/catch so a
+ *  recording failure never breaks the response path. */
+export function recordEgressGenerationPairEx(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    /** The rows to book as ONE unit, in wire order (the call before its result). */
+    messages: EgressSourceMsg[];
+    nowMs: number;
+}): { rids: number[] } | null {
+    const prev = args.store.egressStateView(args.sessionId);
+    const built = buildEgressViewRows(args.messages.map((message) => ({ ...message, orphan: true })), undefined);
+    if (built.length !== args.messages.length) return null;
+    // Idempotency + partial-state refusal (content equality ignores the tag
+    // layer and ANY id — see egressRetryContentEq).
+    const hits: EgressViewRow[] = [];
+    for (const row of built) {
+        const hit = prev.find((r) => r.bytes === row.bytes || egressRetryContentEq(r.bytes, row.bytes));
+        if (hit !== undefined) hits.push(hit);
+    }
+    if (hits.length === built.length) {
+        // Materialized view rows always carry a rid (the optional class is
+        // client-built diff inputs only); an undefined here would mean the
+        // flow lost its addressing key — treat as NOT booked (null) rather
+        // than hand back a hole.
+        const rids = hits.flatMap((r) => (r.rid === undefined ? [] : [r.rid]));
+        return rids.length === built.length ? { rids } : null;
+    }
+    if (hits.length > 0) {
+        throw new EgressStateCorruptError(args.sessionId,
+            `partial orphan pair in the flow (${hits.length}/${built.length} rows present) — pairs are booked atomically, a half-booked unit can only come from outside this function; refusing to append onto it`);
+    }
+    const next = [...prev, ...built];
+    // The same per-row upsert (no D) the single-row seam uses — two fresh I
+    // ops, call before result, so the allocated rids follow wire order.
+    const ops = upsertEgressRows(prev, next, args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
+    if (ops.length === 0) return null;
+    stampEgressOpCitations(args.sessionId, ops);
+    assertEgressCitationInvariant(args.sessionId, ops);
+    for (const op of ops) {
+        if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    }
+    // ONE transaction (egress-state.ts egressAppendTurn): both rows commit
+    // together or not at all — the atomicity two single-row calls lacked.
+    args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
+    const rids: number[] = [];
+    for (const op of ops) {
+        if (op.type === "I" && op.rid > 0) rids.push(op.rid);
+    }
+    return rids.length === built.length ? { rids } : null;
+}
+
 /** The established #8759/#8856 contract: record the generated reply as an
  *  empty-msgid orphan and return the rid it was minted with, or `null` when
  *  nothing was recorded (idempotent skip / empty row). #8920 callers that also
