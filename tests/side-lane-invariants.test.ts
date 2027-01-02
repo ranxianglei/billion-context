@@ -22,7 +22,7 @@ import { _resetSessionsForTest, listSessions, SPLIT_CANARY_FRESH_MS, splitSessio
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { outputBudgetField as budgetFieldFromBudget, readOutputBudget as readFromBudget, writeOutputBudget as writeFromBudget } from "../src/server/budget.ts";
-import { outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromSide, writeOutputBudget as writeFromSide } from "../src/server/side-request.ts";
+import { classifyPluginSource, outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromSide, writeOutputBudget as writeFromSide } from "../src/server/side-request.ts";
 
 // #2170 measure 2: behavioral invariants of the #388 side lane, on the dsh
 // plugin wire (the host whose regression started this — #2156/#2157/#2164).
@@ -799,4 +799,157 @@ test("(Q) egress identity gate exempts the side lane: anonymous side traffic rid
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         await h.close();
     }
+});
+
+test("(R) #9929: a marker-less plugin conversation is PROCESSED; a declared-agent title-gen is demoted (marker-driven, #1897 preserved)", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await harness();
+    try {
+        const biliTool = (name: string) => ({ name, description: "acp tool", input_schema: { type: "object", properties: {} } });
+        // A live plugin session whose history re-sends its OWN acp tool calls
+        // (compression artifacts of an earlier turn). It carries NO side marker
+        // — no agent/purpose header, no omp-1024 title budget — so under the
+        // #9929 owner ruling (content is never read; the request's own markers
+        // decide) this is a conversation turn and must be processed, never
+        // demoted by shape or content heuristics.
+        const conv = "deferred-plugin-history";
+        await h.dshSend(conv, [
+            mainMsg(0),
+            { role: "assistant", content: [
+                { type: "tool_use", id: "call_1", name: "acp_status", input: {} },
+                { type: "tool_use", id: "call_2", name: "search_context", input: {} },
+            ] },
+            { role: "user", content: [
+                { type: "tool_result", tool_use_id: "call_1", content: "ok" },
+                { type: "tool_result", tool_use_id: "call_2", content: "ok" },
+            ] },
+            { role: "user", content: "continue with the next step" },
+        ], undefined, "MAIN OPERATING SYSTEM", 256, [biliTool("acp_status"), biliTool("search_context")]);
+        const session = resolveConversation(conv).session!;
+        assert.equal(session.stats.requests, 1, "the plugin conversation re-sending its acp history must be processed, not demoted (#9929)");
+        const fwd = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(fwd.tools?.some((t) => t.name === "acp_status"), "the processed request keeps its tool declarations (no side strip)");
+
+        // Contrast (#1897 preserved): a title-gen carrying the declared side
+        // agent is STILL demoted — the reliable marker (agent header) drives
+        // demotion, and the leaked tool declarations are stripped from the
+        // side wire.
+        const conv2 = "deferred-title-gen";
+        const hits0 = h.forwarded.length;
+        await h.dshSend(conv2, [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024, [biliTool("acp_status"), biliTool("search_context")]);
+        assert.equal(h.forwarded.length, hits0 + 1, "the title request still reaches upstream");
+        const s2 = resolveConversation(conv2).session;
+        assert.ok(s2 === undefined || s2 === null || s2.stats.requests === 0,
+            "the declared-agent title-gen must stay a side request (#1897), got requests=" + String(s2 ? s2.stats.requests : "no-session"));
+        const fwd2 = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(!(fwd2.tools ?? []).some((t) => t.name === "acp_status"), "the leaked bili tool declaration is stripped from the demoted side wire");
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        await h.close();
+    }
+});
+
+test("(S) #9929: session source tagging — main→conversation, title→tagged+demoted, promotion, omp-1024 marker beats history", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await harness();
+    try {
+        const biliTool = (name: string) => ({ name, description: "acp tool", input_schema: { type: "object", properties: {} } });
+        const allBili = [biliTool("acp_status"), biliTool("search_context")];
+
+        // S1: a marker-less plugin main turn records source=conversation on the
+        // session (owner points 1-2: read the store, record the category).
+        await h.dshSend("src-conv-main", [mainMsg(0)], undefined, "MAIN OPERATING SYSTEM", 256, allBili);
+        const s1 = resolveConversation("src-conv-main").session!;
+        assert.equal(s1.metadata.pluginSource, "conversation", "a marker-less plugin main turn records source=conversation");
+        assert.equal(s1.stats.requests, 1, "the main turn is processed");
+
+        // S3: a declared-agent title-gen is TAGGED "title" (owner point 3), stays
+        // demoted (#1897), and its leaked tool declarations are stripped.
+        await h.dshSend("src-conv-title", [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024, allBili);
+        const s3 = resolveConversation("src-conv-title").session;
+        assert.ok(s3 !== undefined && s3 !== null, "the title session row exists (created before the gate, #1897)");
+        assert.equal(s3!.stats.requests, 0, "the title-gen stays a side request");
+        assert.equal(s3!.metadata.pluginSource, "title", "the title session is tagged, not left untagged");
+        const fwd3 = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(!(fwd3.tools ?? []).some((t) => t.name === "acp_status"), "the leaked bili tool declaration is stripped from the side wire");
+
+        // S4: a title-only conversation is PROMOTED when a marker-less main turn
+        // later runs on the same conversation id (titles arrive first, #546 —
+        // the store must not keep a stale title tag on a live conversation).
+        // The promotion turn streams so the egress probe stays out (the
+        // streaming arm never books a bootstrap for x-bili-plugin requests).
+        await h.dshSend("src-conv-promote", [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024, allBili);
+        assert.equal(resolveConversation("src-conv-promote").session?.metadata.pluginSource, "title", "title-only conversation is tagged title");
+        const r4 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "src-conv-promote", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "src-conv-promote" },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 256, stream: true, system: "MAIN OPERATING SYSTEM", messages: [mainMsg(0), mainMsg(1)] }),
+        });
+        assert.equal(r4.status, 200, await r4.text());
+        const s4 = resolveConversation("src-conv-promote").session!;
+        assert.equal(s4.metadata.pluginSource, "conversation", "a main turn on a title-tagged conversation promotes it");
+        assert.equal(s4.stats.requests, 1, "the promotion main turn is processed");
+
+        // S5: the #1897 omp title shape — fixed 1024 under the leaked all-bili
+        // tools — is demoted by its OWN marker even though the history re-sends
+        // acp tool calls (owner points 5-6: the marker decides, content is
+        // never read; the old #1197 content veto is retired).
+        const r5 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "src-conv-omp", "x-bili-plugin": "omp", "x-bili-plugin-conversation": "src-conv-omp" },
+            body: JSON.stringify({
+                model: "claude-test", max_tokens: 1024, stream: false,
+                tools: [
+                    { type: "function", function: { name: "acp_status", description: "acp tool", parameters: { type: "object", properties: {} } } },
+                    { type: "function", function: { name: "search_context", description: "acp tool", parameters: { type: "object", properties: {} } } },
+                ],
+                messages: [
+                    { role: "system", content: "You are a test assistant." },
+                    { role: "user", content: "hello" },
+                    { role: "assistant", content: null, tool_calls: [
+                        { id: "call_1", type: "function", function: { name: "acp_status", arguments: "{}" } },
+                        { id: "call_2", type: "function", function: { name: "search_context", arguments: "{}" } },
+                    ] },
+                    { role: "tool", tool_call_id: "call_1", content: "ok" },
+                    { role: "tool", tool_call_id: "call_2", content: "ok" },
+                ],
+            }),
+        });
+        assert.equal(r5.status, 200, await r5.text());
+        const s5 = resolveConversation("src-conv-omp").session;
+        assert.ok(s5 === undefined || s5 === null || s5.stats.requests === 0, "the omp-1024 title-gen stays a side request even with history artifacts");
+        assert.equal(s5?.metadata.pluginSource, "title", "the omp title session is tagged title");
+        const fwd5 = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(!(fwd5.tools ?? []).some((t) => t.name === "acp_status"), "the omp title's leaked tool declaration is stripped");
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        await h.close();
+    }
+});
+
+test("(T) #9929 unit: classifyPluginSource priority — markers only, content never read", () => {
+    const biliTools = [
+        { type: "function", function: { name: "acp_status", description: "acp tool", parameters: { type: "object", properties: {} } } },
+        { type: "function", function: { name: "search_context", description: "acp tool", parameters: { type: "object", properties: {} } } },
+    ];
+    assert.equal(classifyPluginSource({ requestAgent: "title", parsed: null }), "title", "declared side agent wins");
+    assert.equal(classifyPluginSource({ requestAgent: "main", purpose: "whatever", parsed: null }), "conversation", "explicit main intent outranks purpose");
+    assert.equal(classifyPluginSource({ purpose: "compaction", parsed: null }), "utility", "declared purpose is a utility");
+    assert.equal(classifyPluginSource({ pluginAgent: "omp", parsed: { tools: biliTools, max_tokens: 1024 } }), "title", "omp fixed-1024 under all-bili tools is the title marker");
+    assert.equal(classifyPluginSource({ pluginAgent: "omp", parsed: { tools: biliTools, max_tokens: 2048 } }), "conversation", "omp main turns carry the model max output, not 1024");
+    assert.equal(classifyPluginSource({ pluginAgent: "omp", parsed: { tools: biliTools, max_tokens: 150 } }), "conversation", "starved budgets stay main turns (#546)");
+    assert.equal(classifyPluginSource({ pluginAgent: "dsh", parsed: { tools: biliTools, max_tokens: 1024 } }), "conversation", "the 1024 marker is omp's contract, client-scoped");
+    const withArtifacts = {
+        tools: biliTools,
+        max_tokens: 16384,
+        messages: [
+            { role: "assistant", content: null, tool_calls: [
+                { id: "c1", type: "function", function: { name: "acp_status", arguments: "{}" } },
+                { id: "c2", type: "function", function: { name: "search_context", arguments: "{}" } },
+            ] },
+        ],
+    };
+    assert.equal(classifyPluginSource({ pluginAgent: "omp", parsed: withArtifacts }), "conversation", "replayed acp history does not change the verdict");
+    assert.equal(classifyPluginSource({ parsed: null }), "conversation", "unparseable body defaults to conversation");
+    assert.equal(classifyPluginSource({ parsed: { max_tokens: 1024 } }), "conversation", "no tools array → no omp title marker");
 });
