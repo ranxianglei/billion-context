@@ -129,7 +129,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #5527 × #9633: the eg probe null-marks the conversation array, so the
     // Responses preamble declarations must ride along separately or the lane
     // would read "declares no tools" on exactly the plane mode that is on.
-    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems });
+    const laneDecisionBase = { protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems };
+    let laneDecisions = resolveLaneDecisions({ ...laneDecisionBase, parsed });
 
     // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
     const convField = inA.conversationField;
@@ -228,6 +229,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
                 parsed = { ...parsed, [convField]: incrView.tailArray } as Record<string, unknown>;
                 contents = inboundConversation(parsed);
+            }
+            if (incrView !== undefined) {
+                // #10010: the incremental tail is cut at the anchor, so a deferred-tools
+                // announcement in the ledger seed is invisible to the synth body — re-resolve
+                // with the assembled core so reachability/dialect match the full-body path.
+                laneDecisions = resolveLaneDecisions({ ...laneDecisionBase, parsed, deferredAnnouncementMessages: incrView.core });
             }
         }
         // #9633/B#1: parsed now holds the assembled tail (incrView) or the raw
