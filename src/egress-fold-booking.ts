@@ -109,6 +109,72 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
 }
 
+/** #10013: the id shape of a STAMPED ledger row (r<rid>) — the ids the egress
+ *  fold retires in. Head rows (egress-system / egress-tools) and turn
+ *  separators never carry this shape, so a r\d+ id in the block view is a
+ *  stamped conversation row the fold MUST be able to retire. */
+const LEDGER_ROW_ID = /^r\d+$/;
+
+/** #10013: stamped ledger rows present in the fold's BLOCK view (`messages`)
+ *  but MISSING from the fold's INPUT view (`foldSrc`) — the divergence that
+ *  leaks messages.
+ *
+ *  The block is built against `messages` (the served view) and claims every
+ *  id in its range as covered; the fold delta can only retire ids it SAW in
+ *  `foldSrc` (#9570: exclusion is NOT retirement). A row in `messages` but
+ *  not in `foldSrc` is therefore claimed-but-never-retired: it stays live in
+ *  the ledger forever (the livelock guard refuses any re-fold of an already-
+ *  covered id), and every later request sends the summary AND the raw row —
+ *  duplicated content plus a permanent coverage-vs-retirement mismatch.
+ *
+ *  The early pre-flush (preFlushEgressPendingForFold BEFORE the foldSrc
+ *  capture — see the two booking call sites) closes the stamp race that
+ *  produces these rows; this predicate is the loud backstop for the residual
+ *  CAS-refused edge (a concurrent writer moved the seq without recording
+ *  them). Callers MUST fold NOTHING when it returns a non-empty list (rule 0:
+ *  no silent degradation — the #9414 "fold NOTHING this pass" precedent).
+ *
+ *  `retiredIds` (retiredRidsOfSession) excludes rows the session's flow
+ *  ALREADY retired (a past D op covers the rid): absence from foldSrc is then
+ *  the DESIGNED post-fold shape, not the leak class. A fold's delta can retire
+ *  rows BEYOND its own block claim (prune's orphan/pair stripping — probe B of
+ *  tests/tight-fold-summaries.test.ts: fold A deleted tool rows its block never
+ *  claimed), and the loop's served view keeps carrying the raw pre-fold
+ *  conversation — an overlapping re-fold over that territory is kernel T2
+ *  nesting, and claiming an already-deleted row leaks nothing (it is gone from
+ *  the ledger). The exclusion is exact because rids are never reused (#9756):
+ *  a fresh stamped-but-never-landed row (the CAS-refused edge, the #10013
+ *  incident shape) has NO D op — it is still reported. A row that landed and
+ *  is still live sits in foldSrc anyway (not a candidate).
+ *
+ *  Scope: this guards the UNDER-retirement direction (view ⊋ foldSrc) only.
+ *  The plugin path's dispatch-time compressMessages snapshot can make
+ *  foldSrc ⊋ foldView (rows that landed between snapshot and capture) — an
+ *  OVER-retirement direction the block-coverage bounds (a block can only
+ *  claim ids present in its view) keep harmless; tracked as residual, not
+ *  a backstop concern. */
+export function retiredRidsOfSession(sessionId: string): Set<string> {
+    const st = getStore()?.egressOpLogStore();
+    return st?.egressRetiredRids?.(sessionId) ?? new Set<string>();
+}
+
+export function stampedIdsMissingFromFoldView(args: {
+    messages: readonly { id: string }[];
+    foldSrc: readonly { id: string }[];
+    retiredIds?: ReadonlySet<string>;
+}): string[] {
+    const srcIds = new Set<string>();
+    for (const m of args.foldSrc) srcIds.add(m.id);
+    const missing: string[] = [];
+    for (const m of args.messages) {
+        if (!LEDGER_ROW_ID.test(m.id)) continue;
+        if (srcIds.has(m.id)) continue;
+        if (args.retiredIds?.has(m.id)) continue;
+        missing.push(m.id);
+    }
+    return missing;
+}
+
 /** #9756: land this turn's deferred egress batch BEFORE a fold booking advances
  *  the op-log seq — the follow-up #9501's review comment tracked.
  *

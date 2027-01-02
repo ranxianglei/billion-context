@@ -3243,6 +3243,30 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
+    /** #10013: the rids the session's flow retired — the union of every D
+     *  row's payload range, expanded to r<rid> ids. One scan of the D rows
+     *  (a handful per session — one run per folded span). Malformed payloads
+     *  and inverted ranges are skipped (never retire on garbage). */
+    egressRetiredRids(sessionId: string): Set<string> {
+        const rows = this.db
+            .prepare(`SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D'`)
+            .all(sessionId) as { payload: string }[];
+        const retired = new Set<string>();
+        for (const row of rows) {
+            let parsed: { start?: unknown; end?: unknown };
+            try {
+                parsed = JSON.parse(row.payload) as { start?: unknown; end?: unknown };
+            } catch {
+                continue;
+            }
+            const { start, end } = parsed;
+            if (typeof start !== "number" || typeof end !== "number") continue;
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) continue;
+            for (let rid = start; rid <= end; rid++) retired.add(`r${rid}`);
+        }
+        return retired;
+    }
+
     /** #7398: delete the session's egress op-log rows (state AND flow AND
      *  the usage event stream). Egress rows are self-contained (ruling
      *  7439-1: the bytes live in the rows) — there is no content-CAS to
