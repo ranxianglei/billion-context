@@ -44,6 +44,7 @@ import {
     EgressStateCorruptError,
     EgressFullTableLoadError,
     isEgressHeadRow,
+    EGRESS_TOOLS_MSGID,
     type EgressFlowOp,
     type EgressFlowPage,
     type EgressOp,
@@ -3207,8 +3208,10 @@ export class UnifiedStore {
      *  deletes the rows) clears the proof. Bounded: an index scan that stops
      *  at the first match (LIMIT 1); an idless session scans its own rows once.
      *
-     *  SERVER-ISSUED ids are NOT client proof and are excluded: `egress-system`
-     *  (the system row), `''` (the #8514 demoted-h_ identity), and the fold's
+     *  SERVER-ISSUED ids are NOT client proof and are excluded: the egress HEAD
+     *  rows (`egress-system` the system row rid 0, `egress-tools` the
+     *  client-tools row rid -1 — the `isEgressHeadRow` pair), `''` (the #8514
+     *  demoted-h_ identity), and the fold's
      *  `acp_summary_<blockId>` summary carrier. The carrier is minted by the
      *  SERVER at fold time, so counting it would arm this sticky gate on a
      *  session that NEVER carried a client id — the first fold of a pure
@@ -3225,7 +3228,7 @@ export class UnifiedStore {
         const row = this.db.prepare(
             `SELECT 1 AS hit FROM egress_flow
               WHERE session_id = ? AND row_type = 'I'
-                AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
+                AND msgid IS NOT NULL AND msgid <> '' AND msgid NOT IN ('${EGRESS_SYSTEM_MSGID}', '${EGRESS_TOOLS_MSGID}')
                 AND msgid NOT GLOB 'acp_summary_*'
                 AND msgid NOT GLOB 'acp_turn_sep_*'
               LIMIT 1`,
