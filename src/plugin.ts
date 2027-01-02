@@ -2133,7 +2133,16 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
                 let lastConvRid = 0;
                 for (const r of convAtMax) if (typeof r.rid === "number" && r.rid > lastConvRid) lastConvRid = r.rid;
-                forkToNow = request.forkPoint.rid >= lastConvRid;
+                // #9922: when a fold retired rows AFTER the anchor's birth
+                // (convAtMax is shorter than the view at W) and #9740 books no
+                // carrier row, lastConvRid collapses to the anchor itself. A
+                // time-stamped anchor is a historical point anchor in that
+                // shape; upgrading it to fork-to-now would copy the post-cut
+                // fold into the child. Bare-rid live anchors keep the
+                // last-message shortcut, and so do time-stamped anchors when no
+                // fold landed after W (the normal to-now fork).
+                const foldedAfterAnchor = convAtMax.length < conversationAtW.length;
+                forkToNow = request.forkPoint.rid >= lastConvRid && (request.forkPoint.time === undefined || !foldedAfterAnchor);
                 // #9355 review-A #2: the anchor is the LAST conversation
                 // message, so the child inherits the whole CURRENT conversation
                 // and publishForkSession copies the ledger VERBATIM (tail
