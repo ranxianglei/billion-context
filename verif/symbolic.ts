@@ -147,6 +147,16 @@ const numC = (t: Num): number | undefined => {
   return undefined;
 };
 
+/** JS String(number) for a compile-time constant (Number::toString):
+ *  negatives, decimals, -0 → "0", and the non-finite spellings. */
+function jsNumberToString(n: number): string {
+  if (Number.isNaN(n)) return "NaN";
+  if (n === Infinity) return "Infinity";
+  if (n === -Infinity) return "-Infinity";
+  if (Object.is(n, -0)) return "0";
+  return String(n);
+}
+
 function isNum(v: SymVal | undefined): v is { kind: "num"; t: Num } {
   return v !== undefined && v.kind === "num";
 }
@@ -521,29 +531,41 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
   // stability properties across turns need the function property, a fresh
   // hole per call would fake instability).
   const numStrMemo = new Map<number, { kind: "str"; t: Str }>();
-  const digitsOnly = (hole: Str): void => {
-    // String(number) holes must be digit strings (JS prints decimal digits;
-    // sign/point excluded for the integer-dominant counts we model). Without
-    // this, an uninterpreted __numstr could model as containing ANY substring
-    // and fake a contains() violation on every line embedding a count.
-    const zero = ctx.String.val("0"), nine = ctx.String.val("9");
-    const digits = ctx.app1("re.+", ctx.app2("re.range", zero, nine, "Bool"), "Bool");
-    ctx.pendingAsums.push(ctx.app2("str.in_re", hole, digits, "Bool"));
+  // String(number): JS Number::toString renders an optional leading '-', a
+  // decimal/exponent digit form, or the non-finite spellings NaN / Infinity.
+  // A digits-only constraint would reject valid renderings of negative and
+  // fractional numbers (#10122), so constrain to this SOUND superset instead
+  // (over-approximation: never excludes a real output).
+  const numStrShape = (hole: Str): void => {
+    const litRe = (s: string): Term => ctx.app1("str.to_re", ctx.String.val(s), "RegLan");
+    const cat = (...parts: Term[]): Term => parts.reduce((a, b) => ctx.app2("re.++", a, b, "RegLan"));
+    const alt = (...parts: Term[]): Term => parts.reduce((a, b) => ctx.app2("re.union", a, b, "RegLan"));
+    const digit = ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan");
+    const digits = ctx.app1("re.+", digit, "RegLan");
+    const frac = cat(litRe("."), digits);
+    const exp = cat(litRe("e"), alt(litRe("+"), litRe("-")), digits);
+    const finite = cat(digits, ctx.app1("re.opt", frac, "RegLan"), ctx.app1("re.opt", exp, "RegLan"));
+    const sign = ctx.app1("re.opt", litRe("-"), "RegLan");
+    const shape = alt(litRe("NaN"), cat(sign, alt(litRe("Infinity"), finite)));
+    ctx.pendingAsums.push(ctx.app2("str.in_re", hole, shape, "Bool"));
   };
   const numToStringStrFor = (x: Num): { kind: "str"; t: Str } => {
+    const c = numC(x);
+    if (c !== undefined) return { kind: "str", t: strc(ctx, jsNumberToString(c)) };
     const key = x.hash();
     const hit = numStrMemo.get(key);
     if (hit) return hit;
     const hole = ctx.String.const("__numstr_" + numStrCounter++);
-    digitsOnly(hole);
+    numStrShape(hole);
     const v: { kind: "str"; t: Str } = { kind: "str", t: hole };
     numStrMemo.set(key, v);
     return v;
   };
   const numToStringStr = (st: RunState): { kind: "str"; t: Str } => {
     const hole = ctx.String.const("__numstr_" + numStrCounter++);
-    digitsOnly(hole);
-    pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 19))));
+    numStrShape(hole);
+    // JS Number::toString max length is 25 ("-0.0000049580805446329205").
+    pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 25))));
     return { kind: "str", t: hole };
   };
 
@@ -1647,13 +1669,17 @@ const mergeBranch = (
       for (const span of expr.templateSpans) {
         let v = evalExpr(span.expression, frame, st, depth);
         if (isNum(v)) {
-          // number→string interpolation: uninterpreted 1-8 digit string.
-          // Content-irrelevant for structural properties; replay lock still
-          // validates any witness end-to-end.
-          const hole = ctx.String.const("__numstr_" + numHoleCounter++);
-          digitsOnly(hole);
-          pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 8))));
-          v = { kind: "str", t: hole };
+          // number→string interpolation: fold constants per JS ToString;
+          // symbolic numbers get the sound number-string shape (#10122).
+          const c = numC(v.t);
+          if (c !== undefined) {
+            v = { kind: "str", t: strc(ctx, jsNumberToString(c)) };
+          } else {
+            const hole = ctx.String.const("__numstr_" + numHoleCounter++);
+            numStrShape(hole);
+            pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 25))));
+            v = { kind: "str", t: hole };
+          }
         }
         parts.push(v);
         // the STATIC text following each hole is part of the string —
