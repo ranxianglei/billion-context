@@ -13,6 +13,13 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
+// Isolate this suite from the egress plane: with the plane ON (the default)
+// every session latches egress-on and preflightCompressIfNeeded skips the
+// fold gate unconditionally (#9103/#9568 owner ruling), so the fold/preflight
+// paths this suite exercises never run. The egress skip has its own
+// dedicated coverage (tests/preflight-egress-skip.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { dshSkillCatalogPath, durableMessageToolPaths } from "../src/durable-message-guards.ts";

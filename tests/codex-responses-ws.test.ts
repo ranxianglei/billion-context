@@ -8,6 +8,13 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { defaultConfig } from "acp-kernel";
+// Isolate this suite from the egress plane: with the plane ON (the default)
+// every session latches egress-on and preflightCompressIfNeeded skips the
+// fold gate unconditionally (#9103/#9568 owner ruling), so the fold/preflight
+// paths this suite exercises never run. The egress skip has its own
+// dedicated coverage (tests/preflight-egress-skip.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { startServer, BILI_HOP_HEADER } from "../src/server.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
