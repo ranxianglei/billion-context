@@ -1867,9 +1867,21 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     };
 }
 
+// #9923: the reasoning/thinking channel is byte-verbatim (KDD #10) — its
+// responses item types and part types are never handed to the prose stripper.
+const REASONING_ITEM_TYPES = new Set(["reasoning", "thinking"]);
+const REASONING_PART_TYPES = new Set(["reasoning_text", "summary_text", "thinking"]);
+
+function isReasoningPart(part: unknown): boolean {
+    if (!part || typeof part !== "object") return false;
+    const t = (part as Record<string, unknown>).type;
+    return typeof t === "string" && REASONING_PART_TYPES.has(t);
+}
+
 function stripParts(content: unknown, drop: boolean, requestText?: string, exactOnly = false): unknown {
     if (!Array.isArray(content)) return content;
     return content.map((part) => {
+        if (isReasoningPart(part)) return part;
         if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
             return { ...(part as Record<string, unknown>), text: stripAcpTags((part as Record<string, unknown>).text as string, drop, requestText, exactOnly) };
         }
@@ -1880,15 +1892,18 @@ function stripParts(content: unknown, drop: boolean, requestText?: string, exact
 function stripItemContent(it: unknown, drop: boolean, requestText?: string, exactOnly = false): unknown {
     if (!it || typeof it !== "object") return it;
     const io = it as Record<string, unknown>;
+    // #9923 / KDD #10: reasoning items are the thinking channel — byte-verbatim,
+    // never rewritten (matches stripOpenaiChatText leaving reasoning_content
+    // alone, the adapters' identity filters, and marker/engine.ts:139-142
+    // refusing to touch items carrying encrypted_content).
+    if (typeof io.type === "string" && REASONING_ITEM_TYPES.has(io.type)) return it;
+    if (typeof io.encrypted_content === "string" && io.encrypted_content.length > 0) return it;
     let out: Record<string, unknown> | undefined;
     const set = (k: string, v: unknown): void => {
         out ??= { ...io };
         out[k] = v;
     };
     if (Array.isArray(io.content)) set("content", stripParts(io.content, drop, requestText, exactOnly));
-    // Unified ACP invariant: reasoning summaries are the thinking channel —
-    // byte-verbatim, never rewritten (matches stripOpenaiChatText leaving
-    // reasoning_content alone and the adapters' identity filters).
     // `content` on a message item is visible prose and stays strippable.
     return out ?? it;
 }
@@ -1968,8 +1983,11 @@ export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText
 export function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
+    // #9923: every response.reasoning* event carries only thinking-channel
+    // text (summary/content deltas, done payloads, part snapshots) — verbatim.
+    if (typeof o.type === "string" && o.type.startsWith("response.reasoning")) return obj;
     if (typeof o.text === "string") o.text = stripAcpTags(o.text, drop, requestText, exactOnly);
-    if (o.part && typeof o.part === "object" && typeof (o.part as Record<string, unknown>).text === "string") {
+    if (o.part && typeof o.part === "object" && typeof (o.part as Record<string, unknown>).text === "string" && !isReasoningPart(o.part)) {
         o.part = { ...(o.part as Record<string, unknown>), text: stripAcpTags((o.part as Record<string, unknown>).text as string, drop, requestText, exactOnly) };
     }
     if (o.item && typeof o.item === "object") {
