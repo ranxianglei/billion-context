@@ -22,8 +22,8 @@
 import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
-import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "./storage/egress-state.js";
+import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, EgressInvariantFaultError, recordEgressFoldDelta, rebaseAppendEgressBatch } from "./storage/egress-record.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError, EgressStateCorruptError, isEgressHeadRow } from "./storage/egress-state.js";
 import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
@@ -217,13 +217,18 @@ export function stampedIdsMissingFromFoldView(args: {
  *  what would strand its rids). An entry whose ops are empty is a no-op
  *  (nothing to land).
  *
- *  Failure posture: a CAS refusal (EgressConcurrentWriteError) is the
- *  DESIGNED benign signal (#9061/#8970 — a concurrent writer moved the seq;
- *  the batch self-heals via the echo re-record) → warn and continue, the
- *  fold proceeds and the carrier still lands above the in-flight floor
- *  (#9555 — today's behavior, no regression). Anything else (corrupt log,
- *  block-plane fault) rethrows: applyRanges marks it and surfaces a 500
- *  (rule 0 — never swallowed).
+ *  Failure posture (#10280): a CAS refusal (EgressConcurrentWriteError) is
+ *  the designed benign signal (#9061/#8970 — a concurrent writer moved the
+ *  seq), but it is no longer terminal: the batch is REBASED onto the current
+ *  view (rebaseAppendEgressBatch — a synchronous re-plan + append, direct
+ *  support rather than a retry) so the stamped rows the wire already cites
+ *  land BEFORE the fold reads its source (#10013 stays whole). A rebase that
+ *  itself refuses — a true concurrent-turn collision: the same rid re-plans
+ *  to a non-exempt U over a concurrently-landed row, the armed U-gate throws,
+ *  nothing is written (#9756) — degrades to warn and continue, the batch
+ *  self-heals via the echo re-record. Anything else (corrupt log, block-plane
+ *  fault) rethrows: applyRanges marks it and surfaces a 500 (rule 0 — never
+ *  swallowed).
  */
 export function preFlushEgressPendingForFold(args: {
     sessionId: string;
@@ -275,8 +280,43 @@ export function preFlushEgressPendingForFold(args: {
                 // reachable on egress-authority sessions, so this catch can only
                 // run on the plane. The refusal itself is the designed benign
                 // signal (#9061/#8970 precedent), not a rule-0 swallow.
-                loggerLog("warn", `[${args.sessionId}] [egress-fold] #9756 pre-flush refused by the CAS guard — a concurrent writer moved the seq; the deferred batch self-heals via the next turn's echo re-record (${String(err)})`);
-                continue;
+                //
+                // #10280: a stale baseSeq is no longer a dead end — re-plan the
+                // batch against the CURRENT view and land it right here, so the
+                // fold's source (read after this loop) carries the stamped rows
+                // the wire cites instead of tripping the #10013 backstop. The
+                // rebase is a synchronous re-plan + append (direct support, not
+                // a retry loop); the CAS guard still adjudicates every write,
+                // so a genuinely concurrent turn that re-plans onto a
+                // conflicting row is refused by the armed U-gate below and
+                // NOTHING is written.
+                try {
+                    rebaseAppendEgressBatch({
+                        store,
+                        sessionId: pending.sessionId,
+                        ops: pending.ops,
+                        prev: pending.prev,
+                        nowMs: pending.nowMs,
+                        ledger: pending.ledger,
+                        nudgeJson: pending.nudgeJson,
+                    });
+                    pending.reqFlushed = true;
+                    continue;
+                } catch (rebaseErr) {
+                    if (
+                        rebaseErr instanceof EgressConcurrentWriteError ||
+                        rebaseErr instanceof EgressStateCorruptError ||
+                        rebaseErr instanceof EgressInvariantFaultError
+                    ) {
+                        // The refuse-and-warn class (#9756/#9061): the batch
+                        // stays registered and self-heals via the next turn's
+                        // echo re-record; the fold proceeds and the carrier
+                        // still lands above the in-flight floor (#9555).
+                        loggerLog("warn", `[${args.sessionId}] [egress-fold] #10280 pre-flush rebase refused (${String(rebaseErr)}) — the deferred batch stays registered and self-heals via the next turn's echo re-record`);
+                        continue;
+                    }
+                    throw rebaseErr;
+                }
             }
             throw err;
         }
