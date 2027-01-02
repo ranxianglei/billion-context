@@ -161,6 +161,10 @@ chat wire 上 bili 自己 vs 客户端自带:插件车道上,请求体里等于�
 
 测试:`tests/issue5079-pck-default-off.test.ts`(解析兜底、双 wire 矩阵含 bili 回显行、提示模块、默认关/auto 成对的活代理出口断言)+ `tests/issue2218-relay-affinity-signal.test.ts` 的更新矩阵。
 
+## SQLite 稀疏会话保存
+
+在全量重映射时，若 `MAX(seq)` 至少为 4096 且达到输入行数的四倍，`UnifiedStore` 每页查询最多 500 个消息 ID 的历史版本。退休行仍占用原序号。完整日志清扫会核查全部活跃行，包括本次输入缺少的 ID。遇到 BLOB 类型的历史 ID、消息触发器或重复身份匹配时，回退到原有全量读取。单次查询限制的是 ID 数量，实际返回行数还受每个 ID 的版本数和活跃消息数影响。
+
 ## 全量重发水位快路径(#5403 / #5418)——已退役(#9435)
 
 > **已退役(issue #9435,2026-12-26)。** 本节背后的服务端引擎已删除:调用方随 #9174 消失(prepare 车道重构把管道搬进 `lane-run.ts`,水位挂点未再接回),rollout 键(`pluginFullResendWatermark` / `pluginDeltaResend`)与钉住它们的测试文件已删,master CI 自那以后在这几个测试上常红。幸存:`src/server/fastpath.ts` 的 `rekeyWindowCores`(egress-incremental 探针的窗口重编号助手)与 `fastpath-scan.ts`(结构扫描器,现服务 #8966 egress 探针);客户端 `pf-channel.ts` 状态机是惰性残留(无服务端盖戳永不播种)。本节其余部分作为历史设计记录保留。
