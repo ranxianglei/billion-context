@@ -659,8 +659,9 @@ test("resolveUpgradeCandidate: defers when the packument is unreachable; passes 
 // H. end-to-end through checkForUpdate (real install into a temp dir)
 // ---------------------------------------------------------------------------
 
-// BILI_UPDATE_REGISTRY is read ONCE at update.ts import time — set it before
-// the first dynamic import below, while the rest of the env stays clean.
+// BILI_UPDATE_REGISTRY is read live per URL construction (registryBaseUrl in
+// update.ts), so setting it here — before the scenarios' dynamic import — and
+// keeping the rest of the env clean is all a scenario needs.
 process.env.BILI_UPDATE_REGISTRY = "http://registry.test";
 
 type UpdateModule = typeof import("../src/update.ts");
