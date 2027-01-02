@@ -1971,6 +1971,16 @@ const mergeBranch = (
       }
     }
   };
+  // JS reference semantics: a container mutation must be visible through
+  // every binding still holding the same value (`const b = a`) and through
+  // containers holding it as a slot/field — rebinding only the written name
+  // left every alias with the stale contents/length.
+  const rebindAliasBindings = (frame: Frame, base: SymVal, next: SymVal): void => {
+    for (const [vn, vv] of frame.vars) {
+      if (vv === base) frame.vars.set(vn, next);
+    }
+    replaceAliasInFrame(frame, base, next);
+  };
   const writeLValue = (target: ts.Expression, value: SymVal, frame: Frame, st: RunState, depth: number): boolean => {
     if (ts.isNonNullExpression(target)) return writeLValue(target.expression, value, frame, st, depth);
     // (x as T).field = v / ((x)).field = v — unwrap casts and parens
@@ -2027,9 +2037,10 @@ const mergeBranch = (
         // that still holds this exact value. Value-copy alone rebinds only
         // the local alias and the container keeps the stale object.
         // JS reference semantics — see the PropertyAccess note above: the
-        // write must be visible through every container still holding base.
+        // write must be visible through every binding/container still
+        // holding base.
         st.mutations!.push({ old: base, next: newObj });
-        replaceAliasInFrame(frame, base, newObj);
+        rebindAliasBindings(frame, base, newObj);
         return writeLValue(target.expression, newObj, frame, st, depth);
       }
       return false;
@@ -2044,7 +2055,10 @@ const mergeBranch = (
         }
         // a[i] = v with i ≥ len grows the array to i+1
         const grown = iteVal(idx.t.gt(base.len), { kind: "num", t: idx.t.add(num(ctx, 1)) }, { kind: "num", t: base.len });
-        return writeLValue(target.expression, { kind: "arr", elems, len: (grown as { t: Num }).t } as never, frame, st, depth);
+        const next: SymVal = { kind: "arr", elems, len: (grown as { t: Num }).t };
+        if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next });
+        rebindAliasBindings(frame, base, next);
+        return writeLValue(target.expression, next, frame, st, depth);
       }
       if (isObj(base) && isStr(idx)) {
         // Record write: obj[key] = v. Const keys (the common case — ids,
@@ -2073,8 +2087,8 @@ const mergeBranch = (
         const newObj: SymVal = { kind: "obj", fields, ...(p ? { presence: p } : {}), ...(symFields ? { symFields } : {}) };
         if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
         // JS reference semantics: rec[k] = v must be visible through every
-        // container still holding base (same rule as the member-write path).
-        replaceAliasInFrame(frame, base, newObj);
+        // binding/container still holding base (same rule as the member-write path).
+        rebindAliasBindings(frame, base, newObj);
         return writeLValue(target.expression, newObj, frame, st, depth);
       }
       return false;
@@ -2790,7 +2804,9 @@ const mergeBranch = (
                       const elems = cur.elems.map((e, k) => pushSlotLeaf(e, k));
                       elems.push(guardedNeutral(numEq(ctx, cur.len, num(ctx, cur.elems.length)), v));
                       const pushed: SymVal = { kind: "arr", elems, len: cur.len.add(num(ctx, 1)) };
-                      frame.vars.set(leaf.name, iteVal(leaf.cond, pushed, cur));
+                      const merged = iteVal(leaf.cond, pushed, cur);
+                      frame.vars.set(leaf.name, merged);
+                      for (const [vn, vv] of frame.vars) if (vn !== leaf.name && vv === cur) frame.vars.set(vn, merged);
                     }
                   }
                   return v;
@@ -2809,11 +2825,17 @@ const mergeBranch = (
             if (e.kind === "undef" || e.kind === "null") return guardedNeutral(g, v);
             return iteVal(g, v, e);
           };
+          const pushOnce = (elems: SymVal[], newLen: Num): SymVal => {
+            const next: SymVal = { kind: "arr", elems, len: newLen };
+            const reb = rebindArray(recv, next, at, st, frame);
+            if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: recv, next });
+            rebindAliasBindings(frame, recv, next);
+            return writeArrayAlias(recv, next, reb);
+          };
           if (recv.elems.length < N) {
             const elems = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
             elems.push(guardedNeutral(numEq(ctx, recv.len, num(ctx, recv.elems.length)), v));
-            const newLen = recv.len.add(num(ctx, 1));
-            return writeArrayAlias(recv, { kind: "arr", elems, len: newLen }, rebindArray(recv, { kind: "arr", elems, len: newLen }, at, st, frame));
+            return pushOnce(elems, recv.len.add(num(ctx, 1)));
           }
           // Bounded-slot wrap: the slot budget N is full (phantom tail slots
           // from ghost iterations may have consumed them), but the SYMBOLIC
@@ -2824,9 +2846,8 @@ const mergeBranch = (
           // buildView's row pushes died exactly there). We assume len ≤ N-1
           // before the push (post-push len ≤ N, the model's array bound).
           pushAsum(st, recv.len.le(num(ctx, N - 1)));
-          const elems = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
-          const newLen = recv.len.add(num(ctx, 1));
-          return writeArrayAlias(recv, { kind: "arr", elems, len: newLen }, rebindArray(recv, { kind: "arr", elems, len: newLen }, at, st, frame));
+          const elems2 = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
+          return pushOnce(elems2, recv.len.add(num(ctx, 1)));
         }
         case "splice": {
           // `arr.splice(i, 1)` — reverse-iteration removal (dropWhitespace
@@ -2846,7 +2867,10 @@ const mergeBranch = (
           const newLen = ctx.If(recv.len.gt(iT), recv.len.sub(num(ctx, 1)), recv.len);
           const removed: SymVal = { kind: "arr", elems: [guardedNeutral(recv.len.gt(iT), recv.elems[0] ?? { kind: "undef" })], len: ctx.If(recv.len.gt(iT), num(ctx, 1), num(ctx, 0)) };
           const shrunk: SymVal = { kind: "arr", elems, len: newLen };
-          writeArrayAlias(recv, shrunk, rebindArray(recv, shrunk, at, st, frame));
+          const rebShrunk = rebindArray(recv, shrunk, at, st, frame);
+          if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: recv, next: shrunk });
+          rebindAliasBindings(frame, recv, shrunk);
+          writeArrayAlias(recv, shrunk, rebShrunk);
           return removed;
         }
         case "includes": {
