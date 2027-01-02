@@ -243,6 +243,16 @@ export interface ApplyCompressionInput {
    *  state snapshot, so anything applied only after applyCompression returns
    *  would be silently overwritten by a pre-mutation snapshot. */
   fold?: { view: CoreMessage[]; config: Config; finalize?: (state: CompressionState) => void };
+  /** #10215 problem 3: HARD overflow (usage >= 100% of the window) at the time
+   *  the model issued this compress call. When true the minCompressRange SIZE
+   *  gate is bypassed so an orphaned sub-threshold fragment (a refused range
+   *  isolated by surrounding folds) folds instead of being rejected forever.
+   *  The host sets it from the nudge the model is acting on
+   *  (lastNudge.contextUsage >= 1.0) — the SAME signal the recommend side used
+   *  to offer the fragment, so offer and fold agree (no advertise/reject loop).
+   *  Only the size arm is relaxed; unknown/dead-ref and integrity gates are
+   *  untouched. Absent/false = the #847 size gate is byte-identical. */
+  hardOverflow?: boolean;
 }
 
 /**
@@ -564,6 +574,8 @@ function evaluateCompressRangeGate(ctx: {
   resolvableCount: number;
   unknownCount: number;
   classificationErrors: string[];
+  /** #10215 problem 3: hard-overflow size-gate bypass (see ApplyCompressionInput). */
+  hardOverflow?: boolean;
 }): ApplyCompressionResult | null {
   const {
     ranges,
@@ -578,6 +590,7 @@ function evaluateCompressRangeGate(ctx: {
     resolvableCount,
     unknownCount,
     classificationErrors,
+    hardOverflow,
   } = ctx;
   if (!(config.compress.minCompressRange > 0 && ranges.length > 0)) {
     return null;
@@ -610,6 +623,11 @@ function evaluateCompressRangeGate(ctx: {
   }
   if (
     hasBlockBoundaryRange ||
+    // #10215 problem 3: at hard overflow the size gate is bypassed so an
+    // orphaned sub-threshold fragment folds (the recommend side offered it on
+    // the same signal). Only the SIZE arm relaxes — the unknown/dead-ref and
+    // covered-resubmit diagnostics below still classify genuinely dead ranges.
+    hardOverflow === true ||
     totalRangeChars >= config.compress.minCompressRange
   ) {
     return null;
@@ -978,6 +996,9 @@ export interface CompressPureInput {
   /** Token counter (injected for parity with the host ports). Pure: same text
    *  -> same count. Defaults to defaultCountTokens. */
   countTokens?: (text: string) => number;
+  /** #10215 problem 3: hard-overflow size-gate bypass (see ApplyCompressionInput).
+   *  Threaded from the host's compress call; absent = the #847 gate unchanged. */
+  hardOverflow?: boolean;
 }
 
 interface CompressPureOutcomeBase {
@@ -1147,6 +1168,7 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
     resolvableCount,
     unknownCount,
     classificationErrors,
+    hardOverflow: input.hardOverflow,
   });
   if (gateResult !== null) {
     const res = gateResult.result;
@@ -1348,6 +1370,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // pure executor — exclude plan from input, never recomputed.
       protectedMessageIds: input.protectedMessageIds,
       countTokens,
+      // #10215 problem 3: hard-overflow size-gate bypass from the host call.
+      hardOverflow: input.hardOverflow,
     });
     // BARRIER out (#9689): write the consumer's product back into the working state.
     exitCompression(state, pure);
@@ -2193,6 +2217,9 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       countTokens: ctx.countTokens,
       screenSource: screenArray,
       pressureTarget,
+      // #10215 problem 3: at hard overflow the merge gate reclaims orphaned
+      // sub-threshold fragments (same signal as the apply-side size bypass).
+      hardOverflow: isHardOverflow(ctx.config, ctx.tokenCount),
       warn,
     });
     const { contextRanges, mergedUnits } = proposal;
@@ -3040,6 +3067,17 @@ function resolveMinPressureBenefit(
   );
 }
 
+/** #10215: HARD overflow = usage >= 100% of the judging window. The single
+ *  signal shared by the nudge min-benefit bypass (4a), the recommend merge-gate
+ *  sub-threshold reclaim (problem 3), pendingByTier's effective filter, and the
+ *  apply-side size gate — so an orphaned fragment is offered AND folded on the
+ *  same condition (no advertise/reject loop). Judged against bandBaseLimit (the
+ *  unreserved window, #8153) exactly like decideNudge's usage. */
+export function isHardOverflow(config: Config, tokenCount: number): boolean {
+  const bandBase = config.bandBaseLimit ?? config.modelContextLimit;
+  return bandBase > 0 && tokenCount / bandBase >= 1.0;
+}
+
 /** Compressible amount for each tier. T1 = EFFECTIVE merged-range tokens —
  *  only ranges whose real char count >= minCompressRange count (avoids
  *  inflation from fragmentation; matches the apply-side gate, which counts
@@ -3052,6 +3090,11 @@ function pendingByTier(
   recommendation: Recommendation | undefined,
   countTokens: (t: string) => number,
   minCompressRange: number,
+  /** #10215 problem 3: at hard overflow the recommend side emits sub-threshold
+   *  orphaned fragments; count them here too (skip the minCompressRange filter)
+   *  so pendingT1 reflects what the nudge actually offers — otherwise the floor
+   *  stays invisible (T1 effective 0) and the reclaim never fires. */
+  hardOverflow = false,
 ): Record<number, { pending: number; targetBlocks: CompressionBlock[] }> {
   const out: Record<
     number,
@@ -3059,7 +3102,7 @@ function pendingByTier(
   > = {};
   const merged = recommendation?.recommendedRanges ?? [];
   const effective =
-    minCompressRange > 0
+    minCompressRange > 0 && !hardOverflow
       ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
       : merged;
   out[1] = {
@@ -3098,6 +3141,9 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
   // Absent = legacy behavior (bands judge `modelContextLimit`).
   const bandBase = config.bandBaseLimit ?? limit;
   const usage = bandBase > 0 ? tokenCount / bandBase : 0;
+  // #10215: hard overflow (usage >= 100%) — shared by the min-benefit bypass
+  // (4a) and the sub-threshold fragment reclaim (problem 3, pendingByTier).
+  const hardOverflow = usage >= 1.0;
 
   const nudgeGrowthTokens = resolveAdaptiveGrowth(limit, config.nudge);
   const minPressureBenefit = resolveMinPressureBenefit(limit, config.nudge);
@@ -3173,6 +3219,7 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     rec,
     countTokens,
     config.compress.minCompressRange,
+    hardOverflow,
   );
 
   // Tier arbitration. Emergency (usage >= emergencyThresholdPct) ignores tier
@@ -3324,7 +3371,6 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     // even a sub-threshold reclaim must fire instead of letting the session
     // explode in silence (the incident: EMERGENCY 140% with T2 3250 < 5000 was
     // suppressed). emergencyOverride only relabels; hardOverflow is the escape.
-    const hardOverflow = usage >= 1.0;
     if (
       best !== null &&
       (bestPending >= minPressureBenefit || hardOverflow) &&

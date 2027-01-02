@@ -88,6 +88,14 @@ export interface RecommendInput {
    * MessageRangeStrategy ignores it.
    */
   pressureTarget?: number;
+  /**
+   * #10215 problem 3: HARD overflow (usage >= 100% of the window). When true the
+   * merge gate additionally emits sub-threshold islands (orphaned refused
+   * fragments) so they stay re-foldable instead of leaking forever. The
+   * apply-side size gate is bypassed on the same signal. False/absent = the
+   * #847 merge gate is byte-identical.
+   */
+  hardOverflow?: boolean;
 }
 
 export interface RecommendProposal {
@@ -140,6 +148,8 @@ export class MessageRangeStrategy implements RecommendStrategy {
     const mergedUnits = mergeRangesToThreshold(
       contextRanges.compressible,
       config.compress.minCompressRange,
+      // #10215 problem 3: hard-overflow reclaim of orphaned sub-threshold fragments.
+      input.hardOverflow === true,
     );
     // #3236: screening re-judges each merged unit through the SAME judgment
     // applySingleRange executes, on the screen array, with its own protected
