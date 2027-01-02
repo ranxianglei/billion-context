@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, getCacheLedger, recordCacheFoldsFromBlocks, recordCacheSample } from "../src/cache-ledger.ts";
+import { buildSessionCacheReport, getCacheLedger, rebuildCacheLedgerFromUsageEvents, recordCacheFoldsFromBlocks, recordCacheSample } from "../src/cache-ledger.ts";
 import { createSession, type Session } from "../src/session.ts";
 
 const T0 = Date.parse("2026-11-01T00:00:00Z");
@@ -163,4 +163,64 @@ test("the lazy plugin sample path keeps all newly discovered fold records", () =
     assert.deepEqual(ledger.folds.map((fold) => [fold.bid, fold.k, fold.requestsAfter]), [["b1", 0, 1], ["b2", 0, 1], ["b3", null, 1]]);
     assert.equal(ledger.lastBlockId, 3);
     assert.equal(buildSessionCacheReport(session).totals.balanced, true);
+});
+
+test("reused block IDs after a state rebase register as new folds (#8814)", () => {
+    const session = createSession("reused-fold-ids");
+    recordCacheFoldsFromBlocks(session, [block(1), block(2), block(3)]);
+    // Native compaction rebases the state; allocation restarts at b1 with
+    // fresh createdAt values while the ledger keeps the old folds.
+    const rebased = [1, 2].map((id) => block(id, { createdAt: T0 + 100 + id }));
+    recordCacheFoldsFromBlocks(session, rebased);
+    const ledger = getCacheLedger(session);
+    assert.deepEqual(ledger.folds.map((fold) => [fold.bid, fold.seq]), [["b1", 1], ["b2", 2], ["b3", 3], ["b1", 4], ["b2", 5]]);
+    assert.equal(ledger.foldSeqCounter, 5);
+    assert.equal(ledger.lastBlockId, 3);
+    // Re-observing either incarnation registers nothing twice.
+    recordCacheFoldsFromBlocks(session, rebased);
+    recordCacheFoldsFromBlocks(session, [block(1), block(2), block(3)]);
+    assert.equal(ledger.folds.length, 5);
+    assert.equal(ledger.foldSeqCounter, 5);
+});
+
+test("a same-millisecond reused-ID batch registers every block (#8814)", () => {
+    const session = createSession("reused-fold-batch");
+    recordCacheFoldsFromBlocks(session, [block(1), block(2)]);
+    recordCacheFoldsFromBlocks(session, [1, 2].map((id) => block(id, { createdAt: T0 + 100 })));
+    assert.deepEqual(getCacheLedger(session).folds.map((fold) => [fold.bid, fold.seq]), [["b1", 1], ["b2", 2], ["b1", 3], ["b2", 4]]);
+});
+
+test("the lazy sample path registers reused IDs and attributes the cold sample (#8814)", () => {
+    const session = createSession("lazy-reused-fold-ids");
+    for (let i = 1; i <= 20; i++) {
+        const ref = `m${String(i).padStart(5, "0")}`;
+        session.state.messageRefs.byRef[ref] = `raw-${i}`;
+        session.state.tokenSnapshot[ref] = 500;
+    }
+    recordCacheSample(session, { at: T0, input: 10_000, cached: 9_000 });
+    session.state.blocks.push(block(1), block(2), block(3));
+    recordCacheSample(session, { at: T0 + 10, input: 8_000, cached: 7_600 });
+    // Rebase: live blocks are a new incarnation reusing b1/b2.
+    session.state.blocks = [1, 2].map((id) => block(id, { createdAt: T0 + 100 + id, compressedTokens: 5_000, summary: "s".repeat(8192), startRef: "m00010" }));
+    recordCacheSample(session, { at: T0 + 200, input: 8_000, cached: 0 });
+    const ledger = getCacheLedger(session);
+    assert.deepEqual(ledger.folds.map((fold) => [fold.bid, fold.seq]), [["b1", 1], ["b2", 2], ["b3", 3], ["b1", 4], ["b2", 5]]);
+    const cold = ledger.lines.at(-1)!;
+    assert.ok(cold.foldSeq === 4 || cold.foldSeq === 5, `cold sample attributed to a new fold, got foldSeq=${cold.foldSeq}`);
+    // A later sample re-observing the same live blocks adds no folds.
+    recordCacheSample(session, { at: T0 + 300, input: 8_100, cached: 8_000 });
+    assert.equal(ledger.folds.length, 5);
+});
+
+test("usage replay does not duplicate a reused-ID fold from live blocks (#8814)", () => {
+    const session = createSession("replay-reused-fold-ids");
+    session.state.blocks.push(block(1, { createdAt: T0 + 100 }));
+    const rebuilt = rebuildCacheLedgerFromUsageEvents(session, [
+        { type: "F", at: T0 + 1, payload: { at: T0 + 1, S: 100, sigma: 2, bid: "b1" } },
+        { type: "S", at: T0 + 50, payload: { s: { at: T0 + 50, input: 8_000, cached: 7_600 } } },
+        { type: "F", at: T0 + 100, payload: { at: T0 + 100, S: 100, sigma: 2, bid: "b1" } },
+        { type: "S", at: T0 + 200, payload: { s: { at: T0 + 200, input: 8_000, cached: 0 } } },
+    ]);
+    assert.equal(rebuilt.folds, 2);
+    assert.deepEqual(getCacheLedger(session).folds.map((fold) => [fold.bid, fold.seq, fold.at]), [["b1", 1, T0 + 1], ["b1", 2, T0 + 100]]);
 });
