@@ -195,6 +195,21 @@ test("#4793: RETIRED duplicate holds the target bytes → constraint still spans
     }
 });
 
+test("#9727: a complete-log sweep skips the sibling deleted during collision repair", (t) => {
+    const fx = openFixture("repair-sweep");
+    t.after(fx.closeAll);
+    fx.rawInsert({ hash: H2, bytes: G2, retiredAt: null });
+    const store = fx.openStore();
+    const db = (store as unknown as { db: { prepare(sql: string): unknown } }).db;
+    const prepare = t.mock.method(db, "prepare");
+    assert.ok(store.ingestSession(fullInput(fx.sessionId, G2), undefined, { completeLog: true }));
+    assert.equal(prepare.mock.calls.some(({ arguments: [sql] }) =>
+        /UPDATE messages SET retired_at = \? WHERE session_id = \? AND seq = \?/i.test(sql)), false);
+    const rows = store.getMessages(fx.sessionId, { includeRetired: true });
+    assert.deepEqual(rows.map((r) => [r.seq, r.contentHash, r.retiredAt]), [[0, H2, null]]);
+    assert.equal(fx.contentRefcount(H2), 1);
+});
+
 test("#4793 regression guard: plain repair (no sibling holder) converges and re-ingest stays idempotent", () => {
     const fx = openFixture("u4793-plain");
     try {

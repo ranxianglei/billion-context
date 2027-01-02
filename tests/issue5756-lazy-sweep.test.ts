@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import type { SqliteDatabase } from "../src/storage/driver.ts";
 
 /**
  * #5756 — lazy completeLog sweep.
@@ -66,6 +67,58 @@ const mkSession = (id: string, msgs: CoreMsg[]): LegacySessionLike => ({
 
 interface RawStmt { run(...a: unknown[]): unknown; all(...a: unknown[]): { n?: number | null }[] }
 interface RawDb { prepare(q: string): RawStmt }
+
+test("#9727: one session metadata read per full save, including rewind and redo", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storage-issue9727-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"), undefined, { legacyTables: true });
+    t.after(() => {
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    });
+
+    const sid = "scan";
+    const a = mkMsg("a", "first");
+    const b = mkMsg("b", "second", IMG_B64);
+    const c = mkMsg("c", "third");
+    const save = (tail: CoreMsg[], completeLog = true) =>
+        store.ingestSession(planIngest(mkSession(sid, tail)), undefined, { completeLog });
+    save([a, b, c]);
+
+    const db = (store as unknown as { db: SqliteDatabase }).db;
+    const prepare = db.prepare.bind(db);
+    const reads: number[] = [];
+    let reactivations = 0;
+    t.mock.method(db, "prepare", (sql: string) => {
+        const stmt = prepare(sql);
+        if (/\bFROM messages WHERE session_id = \?\s*$/i.test(sql)) {
+            const all = stmt.all.bind(stmt);
+            stmt.all = (...args) => {
+                const rows = all(...args);
+                reads.push(rows.length);
+                return rows;
+            };
+        }
+        if (/UPDATE messages SET retired_at = NULL/i.test(sql)) reactivations++;
+        return stmt;
+    });
+
+    save([a, b, c]);
+    save([a, c]);
+    assert.equal(store.mediaRefCount(IMG_B64), 0);
+    assert.deepEqual(store.ingestWatermark(sid)?.tailSeqs, [0, 2]);
+    save([a, b, c]);
+    assert.equal(store.mediaRefCount(IMG_B64), 1);
+    assert.deepEqual(store.ingestWatermark(sid)?.tailSeqs, [0, 1, 2]);
+    assert.equal(reactivations, 1, "the sweep must see the reactivation already performed by remap");
+    assert.deepEqual(reads, [3, 3, 3]);
+
+    save([a], false);
+    assert.equal(store.getMessages(sid).length, 3);
+    store.setSessionExt(sid, "inc:base-seq", 3);
+    save([c]);
+    assert.equal(store.getMessages(sid).length, 3);
+    assert.deepEqual(reads, [3, 3, 3, 3, 3]);
+});
 
 test("#5756: repeated completeLog saves skip already-retired rows (no re-stamp, no media re-sweep)", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storage-issue5756-"));
