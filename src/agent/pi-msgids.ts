@@ -291,7 +291,7 @@ type SlotSpec =
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
     | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
-    | { kind: "norm"; cls: CandidateCls; k: number }; // consume k candidates, stamp k slots
+    | { kind: "norm"; cls: CandidateCls; k: number; reasoning?: boolean }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
  *  positional candidate pool. Returns the per-element id array (K-part
@@ -312,13 +312,15 @@ function walkSlots(
     wire: Record<string, unknown>[],
     cands: Candidate[],
     classify: (el: Record<string, unknown>, i: number) => SlotSpec,
-    opts?: { elementAligned?: boolean },
+    opts?: { elementAligned?: boolean; plainUserDerived?: boolean },
 ): string[] | undefined {
     const slots: (string | null)[] = [];
     const srvCounts = new Map<string, number>(); // #IR-CB: disambiguate byte-identical opaque items
+    const rsCounts = new Map<string, number>(); // derived reasoning-element ids per owner entry
     let p = 0;
     let fcBudget = 0;
     let fcOwnerId: string | null = null;
+    let fcOrdinal = 0;
     for (let i = 0; i < wire.length; i++) {
         const spec = classify(wire[i], i);
         if (spec.kind === "ps") {
@@ -364,13 +366,23 @@ function walkSlots(
         }
         if (spec.kind === "fc") {
             if (fcBudget > 0) {
-                slots.push(fcOwnerId); // null when the owner had no id
+                // The owner entry already stamped its id on its text element
+                // (or its first call element): stamping it again duplicates
+                // the id, and coreAlignEnvelopeIds refuses duplicates
+                // outright — the whole turn bails to content-derived ids,
+                // which the egress gate then 400s. A function_call is its
+                // own wire element, so it carries a derived unique id
+                // (owner + call ordinal, same shape as the synthetic
+                // toolres `-srN` stamp above); deterministic per entry.
+                slots.push(fcOwnerId === null ? null : `${fcOwnerId}-fc${fcOrdinal}`);
+                fcOrdinal += 1;
                 fcBudget -= 1;
             } else if (p < cands.length && cands[p].cls === "asst") {
                 const c = cands[p];
                 slots.push(c.id);
                 fcBudget = Math.max(0, (c.calls ?? 0) - 1);
                 fcOwnerId = c.id;
+                fcOrdinal = 0;
                 p += 1;
             } else {
                 slots.push(null);
@@ -379,11 +391,53 @@ function walkSlots(
         }
         if (spec.k === 1) {
             const c = p < cands.length ? cands[p] : undefined;
-            if (c !== undefined && c.cls === spec.cls) {
+            if (spec.reasoning === true && c !== undefined && c.cls === "asst" && c.id !== null) {
+                // A reasoning item rides ahead of its entry's message/fc
+                // items on the responses wire. When one follows, the
+                // reasoning element must NOT consume the candidate — the
+                // message/fc element still needs it — so it stamps a
+                // derived unique id (`<owner>-rsN`, same family as `-fcN`)
+                // and leaves the candidate for its owner element. Field
+                // repro 2026-12-16: reasoning-first turns bailed whole-turn
+                // to content-derived ids and the egress gate 400'd them.
+                let follows = false;
+                for (let j = i + 1; j < wire.length; j++) {
+                    const ns = classify(wire[j], j);
+                    if (ns.kind === "norm" && ns.reasoning === true) continue;
+                    follows = ns.kind === "fc" || (ns.kind === "norm" && ns.cls === "asst");
+                    break;
+                }
+                if (follows) {
+                    const n = rsCounts.get(c.id) ?? 0;
+                    rsCounts.set(c.id, n + 1);
+                    slots.push(`${c.id}-rs${n}`);
+                    continue;
+                }
+            }
+            if (c !== undefined && c.cls === spec.cls && c.id !== null) {
                 slots.push(c.id);
                 fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
                 fcOwnerId = spec.cls === "asst" ? c.id : fcOwnerId;
+                if (spec.cls === "asst") fcOrdinal = 0;
                 p += 1;
+            } else if (spec.cls === "user" && opts?.plainUserDerived === true) {
+                // Injected user item with no pairable candidate: a wire-only
+                // host-plugin injection (mnemon context, ops batching
+                // notices — plain user text, no <system-reminder> frame for
+                // the inj slot above) or a durable carrier whose host entry
+                // carries no id (candidate id null). Stamp a derived stable
+                // id like the inj/srv slots instead of null-bailing the
+                // whole turn to content-derived ids (which the egress gate
+                // then 400s). Consumes the candidate only when it is the
+                // id-less user candidate itself — a wire-only item must not
+                // eat the next real candidate, so positional pairing of
+                // everything after it is preserved either way.
+                if (c !== undefined && c.cls === "user") p += 1;
+                const base = serverItemWireId(wire[i]);
+                const n = srvCounts.get(base) ?? 0;
+                srvCounts.set(base, n + 1);
+                slots.push(n === 0 ? base : `${base}-${n}`);
+                fcBudget = 0;
             } else {
                 slots.push(null);
             }
@@ -623,7 +677,7 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         // the #8452 egress gate rejects it (the dsh-responses red). Drop the
         // signature requirement — the positional asst candidate IS the thinking's
         // owner; signed models match identically.
-        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1 };
+        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, reasoning: true };
         // #IR-CB: server-side opaque items — no journal source, but real wire
         // elements the envelope must cover 1:1. Bail-on-them degraded the whole
         // turn to h_ (the #8452 gate then rejects, and the next turn's anchor
@@ -643,7 +697,12 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         }
         return { kind: "skip" }; // unknown item type → structural drift, bail (unchanged)
     };
-    return walkSlots(items, cands, classify);
+    // plainUserDerived: responses-scope host plugins (mnemon context, ops
+    // batching notices) deliver plain-text injected user items with no
+    // pairable candidate or no host id — derived stamps keep the turn
+    // stamped instead of bailing it to content-derived ids (field repro
+    // 2026-12-16). OpenAI/Anthropic lanes keep the strict bail.
+    return walkSlots(items, cands, classify, { plainUserDerived: true });
 }
 
 /* ------------------------------------------------------------------ */

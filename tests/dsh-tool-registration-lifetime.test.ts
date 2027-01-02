@@ -286,3 +286,100 @@ test("#6702 real Cordis fibers own registration lifetime across restart, adoptio
         await ctx.fiber.dispose();
     }
 });
+
+// DSH 0.3 PTC: the root registry's tools.get() resolves only the run_code
+// program entry, and a scoped (agent/preset) ctx registration would be
+// invisible to fresh sessions. Registrations must land on the root ctx
+// (ctx[Symbol.for("cordis.root")]) and readiness must not probe get().
+test("PTC root: tools register on the root ctx, never the scoped ctx, and readiness ignores the run_code-only get()", async () => {
+    const rootDefinitions = new Map<string, Definition>();
+    const listeners = new Set<() => void>();
+    const changed = () => { for (const listener of listeners) listener(); };
+    const runCode: Definition = {
+        name: "run_code",
+        description: "host program entry",
+        parameters: { type: "object", properties: {} },
+        output: { schema: {}, render: () => [{ type: "text", text: "run_code" }] },
+        execute: async () => "run_code",
+    };
+    const rootCtx = {
+        tools: {
+            // PTC-root get(): only run_code resolves, however much is registered.
+            get: (name: string) => (name === "run_code" ? runCode : undefined),
+            register: (definition: Definition) => {
+                if (rootDefinitions.has(definition.name)) throw new Error(`tool "${definition.name}" is already registered`);
+                rootDefinitions.set(definition.name, definition);
+                const dispose = () => {
+                    if (rootDefinitions.get(definition.name) !== definition) return;
+                    rootDefinitions.delete(definition.name);
+                    changed();
+                };
+                changed();
+                return dispose;
+            },
+        },
+    } as unknown as PluginContext;
+    function scopedOwner(rootStyle: "symbol" | "string" = "symbol") {
+        const scopedDefinitions = new Map<string, Definition>();
+        const disposers: Array<() => void> = [];
+        const ctx: PluginContext = {
+            tools: {
+                get: (name) => scopedDefinitions.get(name),
+                register: (definition) => {
+                    if (scopedDefinitions.has(definition.name)) throw new Error(`tool "${definition.name}" is already registered`);
+                    scopedDefinitions.set(definition.name, definition);
+                    const dispose = () => {
+                        if (scopedDefinitions.get(definition.name) !== definition) return;
+                        scopedDefinitions.delete(definition.name);
+                        changed();
+                    };
+                    disposers.push(dispose);
+                    changed();
+                    return dispose;
+                },
+            },
+            commands: { register() {} },
+            agents: { currentInitiator: () => ({ session: { id: "ptc-session" } }) },
+            inject() {},
+            effect: (effect) => { const dispose = effect(); if (dispose) disposers.push(dispose); },
+            on: (event, listener) => {
+                if (event !== "tools/change") return;
+                const changedListener = listener as () => void;
+                listeners.add(changedListener);
+                disposers.push(() => { listeners.delete(changedListener); });
+            },
+        };
+        if (rootStyle === "symbol") {
+            (ctx as unknown as Record<symbol, unknown>)[Symbol.for("cordis.root")] = rootCtx;
+        } else {
+            // cordis 4.1 shape: plain string `root` property, no symbol key.
+            (ctx as unknown as { root?: unknown }).root = rootCtx;
+        }
+        return { ctx, scopedDefinitions, dispose: () => { for (const dispose of disposers.splice(0)) dispose(); } };
+    }
+    mock.method(globalThis, "fetch", async () => manifest());
+    reset();
+    const first = scopedOwner();
+    await apply(first.ctx);
+    await _stateToolsReadyForTest();
+    assert.deepEqual([...rootDefinitions.keys()].sort(), [...names].sort(), "registrations land on the root ctx");
+    assert.equal(first.scopedDefinitions.size, 0, "the scoped ctx must not own the registrations");
+    assert.equal(_registerStateForTest().toolsReady, true, "readiness must not probe the run_code-only get()");
+    first.dispose();
+    assert.equal(rootDefinitions.size, 0, "owner teardown removes the root registrations");
+    assert.equal(_registerStateForTest().toolsReady, false);
+    const second = scopedOwner();
+    await apply(second.ctx);
+    await _stateToolsReadyForTest();
+    assert.deepEqual([...rootDefinitions.keys()].sort(), [...names].sort(), "a fresh scoped activation re-registers on the root");
+    assert.equal(second.scopedDefinitions.size, 0);
+    assert.equal(_registerStateForTest().toolsReady, true);
+    second.dispose();
+    const third = scopedOwner("string");
+    await apply(third.ctx);
+    await _stateToolsReadyForTest();
+    assert.deepEqual([...rootDefinitions.keys()].sort(), [...names].sort(), "the cordis 4.1 string-root shape also lands on the root ctx");
+    assert.equal(third.scopedDefinitions.size, 0);
+    assert.equal(_registerStateForTest().toolsReady, true);
+    third.dispose();
+});
