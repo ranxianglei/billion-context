@@ -19,7 +19,7 @@
  * moved here so the booking and the plugin handler share one implementation
  * with no import cycle.
  */
-import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, acpTag, highestUsedIndex, indexToRef } from "acp-kernel";
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -522,15 +522,15 @@ export function bookEgressCompressFold(args: {
     // books no carrier; its receipt rides the client's own history and mints no
     // anchor here (its #9740 contract is "receipt returns unchanged").
     if (carrierRid !== undefined) {
-        // #9963: the anchor and the acp tag share ONE rid. <bili-anchor> is
-        // what the server's incremental probe scans for (scanAnchorTags) to
-        // LOCATE this receipt — the user-visible "锚点". Its rid IS the acp
-        // tag's rid: the booked acp_summary carrier's LIVE ledger rid. The
-        // bili-anchor wire form is EMPTY content (ANCHOR_TAG_STRIP_RE /
-        // scanAnchorTags require the close tag adjacent, so an anchor with
-        // content is not an anchor), so it cannot literally wrap the acp tag —
-        // "the anchor's content is the acp tag" is realized as a shared rid:
-        // anchor first, acp tag right after it.
+        // #9963: stamp ONLY the <bili-anchor> on the receipt — the one mark the
+        // client actually consumes. The client's incremental cut (envelope-client
+        // findLastAnchorIndex/pickCutIndex, #9076) and the server probe
+        // (scanAnchorTags) both key off <bili-anchor>; the anchor's rid is the
+        // booked acp_summary carrier's LIVE ledger rid, so the client's next
+        // resend cuts at a live row instead of hard-50ing on the folded one.
+        // NO acp tag is stamped: a receipt is a tool_result, and the only reader
+        // of a dir="res" acp tag (extractResTagRid, via textCarrier) skips
+        // tool_result blocks — an acp tag here would be dead weight (owner call).
         // #9963 (B#1): the stamp is APPENDED after the receipt's heading, NOT
         // PREPENDED. buildVisibilityMarker (loop/core.ts) renders the
         // user-visible "📦 [ACP] …" marker from the tool result's FIRST line;
@@ -538,9 +538,7 @@ export function bookEgressCompressFold(args: {
         // clients) and lose the "Compressed …" heading. Appending keeps the
         // first line the heading while the anchor stays in the receipt body for
         // the probe (scanAnchorTags) to find.
-        receiptText = receiptText + "\n"
-            + renderAnchorTag(carrierRid) + "\n"
-            + acpTag(indexToRef(carrierRid), Math.max(1, Math.ceil(receiptText.length / 4)), "acp_summary", undefined, "res");
+        receiptText = receiptText + "\n" + renderAnchorTag(carrierRid);
     }
     // #9570/#9623: the compress fold used to stop minting an anchor on the
     // receipt. (#9076 anchored the receipt because the then-fold retired the
