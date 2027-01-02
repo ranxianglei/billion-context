@@ -819,6 +819,7 @@ export function createGoogleAdapter(
                 // rebuilt from this), and the filtered part is NOT forwarded
                 // ahead of settle (no double-send, no original-bytes leak).
                 let editedParts: GooglePart[] | null = null;
+                let bleedAt = -1;
                 for (let i = 0; i < parts.length; i++) {
                     const part = parts[i];
                     if (!part || typeof part !== "object") continue;
@@ -867,7 +868,10 @@ export function createGoogleAdapter(
                         clean = part.text;
                     } else {
                         const fed = bleed.feed(part.text);
-                        if (fed.bled) turnBled = true;
+                        if (fed.bled) {
+                            turnBled = true;
+                            bleedAt = i;
+                        }
                         clean = tagFilter.push(fed.emit);
                     }
                     if (clean !== part.text) {
@@ -878,6 +882,21 @@ export function createGoogleAdapter(
                     // Signed parts (#1960) are never touched: their text is
                     // bound to thoughtSignature.
                     partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
+                }
+                // #9956: every part after the one that proved the bleed is
+                // post-bleed tail, so the edited copy must drop those siblings
+                // too — the raw frame and stored call chunk are rebuilt from
+                // this copy, not from the loop-skipped originals.
+                if (turnBled) {
+                    if (bleedAt < 0) {
+                        editedParts = [];
+                    } else {
+                        editedParts ??= [...parts];
+                        const kept = editedParts.slice(0, bleedAt + 1);
+                        const cutPart = kept[kept.length - 1];
+                        if (cutPart && typeof cutPart.text === "string" && cutPart.text.length === 0) kept.pop();
+                        editedParts = kept;
+                    }
                 }
                 // Decide wire output only after every prose sibling has been
                 // cleaned. Each complete frame belongs to one event, regardless
