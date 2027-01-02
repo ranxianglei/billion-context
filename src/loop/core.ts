@@ -1778,7 +1778,12 @@ export async function* runCompressLoop(
                 {
                     const compressResults = proxyResults.filter((pr) => pr.name === "compress");
                     const receiptStore = getStore()?.egressOpLogStore();
-                    if (compressResults.length > 0 && receiptStore) {
+                    // #9740: the plugin channel owns the compress pair in the CLIENT's
+                    // follow-up history (skipCarrierBooking) — those frames are not
+                    // ephemeral, so booking them server-side would double-book. Only the
+                    // server-injected path (frames ride as ephemeral acp_loop_* records)
+                    // needs the durable booking below.
+                    if (compressResults.length > 0 && receiptStore && !ctx.skipCarrierBooking) {
                         preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
                         for (const pr of compressResults) {
                             const isFold = pr.result.includes("[Compressed");
