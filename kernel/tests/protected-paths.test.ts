@@ -61,6 +61,11 @@ test("toolPathOf projects the three client shapes to skill/<name>", () => {
     toolPathOf(skillCall("a", "c1", { name: "review-loop" })),
     "skill/review-loop",
   );
+  // hosts passing skill({id})
+  assert.equal(
+    toolPathOf(skillCall("a2", "c1b", { id: "review-loop" })),
+    "skill/review-loop",
+  );
   // Claude Code / ZCode: Skill({skill})
   assert.equal(
     toolPathOf(skillCall("b", "c2", { skill: "release-orchestrator" }, "Skill")),
@@ -212,6 +217,25 @@ test("collectLatestProtected: path patterns keep the latest instance PER path", 
   // paired results are covered through the call ids
   assert.ok(isMessageLatestProtected(messages[1], latest) === false);
   assert.ok(isMessageLatestProtected(messages[5], latest));
+});
+
+test("collectLatestProtected: skill({id}) keeps latest per distinct skill", () => {
+  const messages = [
+    skillCall("a", "c1", { id: "review-loop" }),
+    result("b", "c1"),
+    skillCall("c", "c2", { id: "audit-checklist" }),
+    result("d", "c2"),
+    skillCall("e", "c3", { id: "review-loop" }),
+    result("f", "c3"),
+  ];
+  const latest = collectLatestProtected(messages, {
+    protectedLatestTools: ["skill/*"],
+  });
+  assert.ok(!latest.callIds.has("c1"));
+  assert.ok(latest.callIds.has("c2"));
+  assert.ok(latest.callIds.has("c3"));
+  assert.equal(isMessageLatestProtected(messages[1], latest), false);
+  assert.equal(isMessageLatestProtected(messages[5], latest), true);
 });
 
 test("collectLatestProtected: plain patterns keep single-latest semantics", () => {

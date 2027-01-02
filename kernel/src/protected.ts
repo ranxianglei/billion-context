@@ -230,7 +230,7 @@ function skillNameFromCallText(text: string | undefined): string | undefined {
     return undefined;
   }
   const args = parsed as Record<string, unknown>;
-  for (const key of ["skill", "name", "command"]) {
+  for (const key of ["skill", "name", "id", "command"]) {
     const value = args[key];
     if (typeof value === "string" && isValidSkillName(value)) return value;
   }
@@ -239,11 +239,12 @@ function skillNameFromCallText(text: string | undefined): string | undefined {
 
 /** Canonical path of a tool exchange: skill loads project to `skill/<name>`,
  *  everything else is the bare tool name. Skill identity lives in the call
- *  input, not the tool name — opencode calls `skill({name})`, Claude
- *  Code/ZCode call `Skill({skill})`, and pi has no skill tool at all: any
- *  tool reading `<dir>/<name>/SKILL.md` loads one (#1947). Projection runs on
- *  tool-CALL input only; a tool-result projects to its bare tool name (the
- *  result half of a protected call is covered by toolCallId pairing). */
+ *  input, not the tool name — opencode calls `skill({name})`, some hosts call
+ *  `skill({id})`, Claude Code/ZCode call `Skill({skill})`, and pi has no skill
+ *  tool at all: any tool reading `<dir>/<name>/SKILL.md` loads one (#1947).
+ *  Projection runs on tool-CALL input only; a tool-result projects to its bare
+ *  tool name (the result half of a protected call is covered by toolCallId
+ *  pairing). */
 export function toolPathOf(msg: CoreMessage): string {
   const toolName = msg.toolName ?? "";
   if (!toolName || msg.contentType !== "tool-call") return toolName;
