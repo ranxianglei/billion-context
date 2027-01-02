@@ -38,7 +38,7 @@ import { recordCompressAttempt } from "../compress-result.js";
 // state table — the unified state-table render (no ephemeral in-memory receipt
 // that the next turn silently replaces with the model reply).
 import { preFlushEgressPendingForFold } from "../egress-fold-booking.js";
-import { recordEgressGenerationOrphanEx } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, type EgressSourceMsg } from "../storage/egress-record.js";
 import { getStore } from "../persist.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -215,6 +215,13 @@ function isThinkingModifiedError(e: unknown): boolean {
 function isReasoningRequiredError(e: unknown): boolean {
     return e instanceof UpstreamHttpError && /must be passed back/i.test(e.body);
 }
+
+// #10297/#10210: the durable ledger stub for a compress tool-call pair — fixed
+// pointer args replacing the model's original (which carries the full fold
+// summary; re-sending it every turn re-pays it and double-stores it, #10297).
+// Single-line JSON in the shape compress accepts; no refs inside, so nothing
+// downstream re-parses it as a fold candidate.
+const COMPRESS_STUB_ARGS = `{"content":"[compress executed — archived in the block ledger; restore folded ranges with decompress]"}`;
 
 function proxyToolResultFailed(result: string): boolean {
     // A successful compression receipt embeds the model-authored summary in later fingerprint
@@ -1765,16 +1772,25 @@ export async function* runCompressLoop(
                         replaceMessages(coreMessages, hidden.messages);
                     }
                 }
-                // #10210: a compress that folded NOTHING (no-op) or FAILED still
-                // streamed a receipt marker to the client (emitMarker above). That
-                // marker used to ride the re-request as an ephemeral, untagged
-                // assistant frame and was never booked — so the NEXT turn rendered
-                // the model reply at that slot instead, rewriting the frozen prefix
-                // (one gratuitous cache miss per no-op/failure). Book the receipt as
-                // a durable state-table row here so the round-2 re-request and every
-                // later turn serve the SAME bytes (unified state-table render). A
-                // successful fold books its own carrier in bookEgressCompressFold,
-                // so only the no-op / refused / error class needs this.
+                // #10210/#10297: the durable compression tail. A compress result used to
+                // ride the re-request as an ephemeral frame only — it vanished from the
+                // next turn's served view, rewriting the frozen prefix tail (one cache
+                // miss per compress event, #10210). Booking the FULL frames fixed the
+                // tail but stored every fold summary a second time in the ledger (owner
+                // report 2027-01-03, #10297): frames never retire, so every served
+                // request carried the summary twice, forever. The durable row is now a
+                // STUB pair — fixed pointer args + the real result: byte-stable across
+                // turns like the full frames were, ~350B, the summary living only in its
+                // acp_summary carrier. The model's own tool-call stays visible (same
+                // callId + a pointer), so function-calling continuity (#9882) is
+                // preserved; the pushed ephemeral frames are dropped from the re-request
+                // once the stubs are booked. FAILED compresses keep the receipt-row form
+                // (#5220 consumes the tag; a stub there would duplicate the failure text).
+                //
+                // stubStripIds: rids of the pushed ephemeral frames to drop once the durable
+                // stub pair is booked (the refresh serves the booked stubs, so the frames
+                // must not also ride the re-request on top of them).
+                const stubStripIds = new Set<string>();
                 {
                     const compressResults = proxyResults.filter((pr) => pr.name === "compress");
                     const receiptStore = getStore()?.egressOpLogStore();
@@ -1786,10 +1802,12 @@ export async function* runCompressLoop(
                     if (compressResults.length > 0 && receiptStore && !ctx.skipCarrierBooking) {
                         preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
                         for (const pr of compressResults) {
-                            const isFold = pr.result.includes("[Compressed");
-                            // no-op / refused / error: the streamed receipt marker becomes a
-                            // durable assistant row (a successful fold books its own carrier).
-                            if (!isFold) {
+                            const failed = proxyToolResultFailed(pr.result);
+                            // refused / error: the streamed receipt marker becomes a durable
+                            // assistant row (#10210 byte-stable tail; #5220 consumes the tag).
+                            // A stub here would duplicate the failure text across the rcpt row
+                            // AND a tool row, so failures keep the receipt-row form.
+                            if (failed) {
                                 const booked = recordEgressGenerationOrphanEx({
                                     store: receiptStore,
                                     sessionId: ctx.session.id,
@@ -1802,18 +1820,53 @@ export async function* runCompressLoop(
                                     nowMs: Date.now(),
                                 });
                                 if (booked) bookedCompressReceiptTag = booked.tag;
+                                continue;
                             }
-                            // The compress tool-call / tool-result frames are NEVER booked:
-                            // a fold's summary already lives in its acp_summary carrier and a
-                            // no-op's text in the receipt row above. Booking the frames too
-                            // stored the SAME summary a second time in the ledger (owner
-                            // report 2027-01-03): every served request then carried the full
-                            // summary twice — once per compress, forever, because covered
-                            // ranges never retire the frames. The proxy-mode doctrine (KDD #7)
-                            // keeps the tool call ephemeral; the carrier / receipt row IS the
-                            // durable compression tail, and it is already byte-stable across
-                            // turns (booked before the round-2 refresh), so the #10210 prefix
-                            // stability does not depend on the frames.
+                            // fold / no-op: book the durable exchange as a STUB pair — fixed
+                            // pointer args + the REAL result. The model's original args carry
+                            // the full fold summary; booking them stored the SAME summary a
+                            // second time in the ledger (owner report 2027-01-03, #10297),
+                            // and frames never retire, so every served request carried it
+                            // twice, forever. The stub keeps the tail byte-stable across turns
+                            // (#10210) at ~350B, summary only in its acp_summary carrier.
+                            // pr.result is the receipt text the model must see — and its ONLY
+                            // copy (no separate receipt row for this class: that was the
+                            // no-op double-text, owner report 2027-01-03). tc booked first so
+                            // rid order matches wire order.
+                            const tcBooked = recordEgressGenerationOrphanEx({
+                                store: receiptStore,
+                                sessionId: ctx.session.id,
+                                message: {
+                                    id: `acp_stub_tc_${pr.callId}`,
+                                    role: "assistant",
+                                    contentType: "tool-call",
+                                    toolName: "compress",
+                                    toolCallId: pr.callId,
+                                    text: COMPRESS_STUB_ARGS,
+                                } as EgressSourceMsg,
+                                nowMs: Date.now(),
+                            });
+                            const toolBooked = recordEgressGenerationOrphanEx({
+                                store: receiptStore,
+                                sessionId: ctx.session.id,
+                                message: {
+                                    id: `acp_stub_tool_${pr.callId}`,
+                                    role: "tool",
+                                    contentType: "tool-result",
+                                    toolName: "compress",
+                                    toolCallId: pr.callId,
+                                    text: pr.result,
+                                } as EgressSourceMsg,
+                                nowMs: Date.now(),
+                            });
+                            if (tcBooked && toolBooked) {
+                                // The booked stubs now ride the served view — drop the pushed
+                                // ephemeral frames so the re-request carries the exchange
+                                // exactly once (applied after the refresh below; on refresh
+                                // failure the frames stay = graceful pre-stub behavior).
+                                stubStripIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
+                                stubStripIds.add(`acp_loop_r${round}_tool_${pr.callId}`);
+                            }
                         }
                     }
                 }
@@ -1834,6 +1887,17 @@ export async function* runCompressLoop(
                         const refreshed = await ctx.refreshFolded(coreMessages);
                         if (refreshed.length > 0) {
                             replaceMessages(coreMessages, refreshed);
+                            // #10297/#10210: the durable stub pair now rides the served
+                            // view — drop the pushed ephemeral frames so the re-request
+                            // carries the exchange exactly once. ONLY when the refreshed
+                            // view actually serves a booked stub (the real refreshFolded
+                            // re-reads the ledger after the booking above; a host hook
+                            // returning a stale/partial view must NOT lose the exchange —
+                            // then the frames stay, graceful pre-stub behavior).
+                            if (stubStripIds.size > 0 && refreshed.some((m) => m.contentType === "tool-call" && m.toolName === "compress" && m.text === COMPRESS_STUB_ARGS)) {
+                                const kept = coreMessages.filter((m) => !stubStripIds.has(String(m.id ?? "")));
+                                if (kept.length !== coreMessages.length) replaceMessages(coreMessages, kept);
+                            }
                             // The fold has now materialized in a request the
                             // model actually sees — the next usage report is
                             // post-fold reality; keeping the credit would net
