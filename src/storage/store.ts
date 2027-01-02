@@ -33,6 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
+    egressFlowRidIssued,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3086,6 +3087,13 @@ export class UnifiedStore {
      *  whose live view row is gone. */
     egressFlowBytesByRids(sessionId: string, rids: readonly number[]): Map<number, string> {
         return egressFlowBytesByRids(this.db, sessionId, rids);
+    }
+
+    /** #9963: was this rid ever issued in the append-only flow (an I birth row)?
+     *  The incremental assembler uses it to tell a legitimate fold-retired anchor
+     *  (continue from the current live view) from a forged/stale rid (hard fail). */
+    egressFlowRidIssued(sessionId: string, rid: number): boolean {
+        return egressFlowRidIssued(this.db, sessionId, rid);
     }
 
     /** #9841 flow-log tab: one forward keyset page of the append-only

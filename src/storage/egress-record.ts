@@ -388,6 +388,13 @@ export interface EgressOpLogStore {
      *  without it reports no retirements (callers then treat every missing
      *  stamped row as suspect — the pre-exclusion stance, fail-closed). */
     egressRetiredRids?(sessionId: string): Set<string>;
+    /** #9963: was this rid EVER issued in the append-only flow (an I birth row)?
+     *  The state view forgets fold-retired rows; the flow never does. Used by the
+     *  incremental assembler to tell a LEGITIMATE fold-retired anchor (continue
+     *  from the current live view, retire nothing) from a forged/stale rid (hard
+     *  fail). Optional: a shim without it keeps the pre-fix hard fail on a dead
+     *  anchor (fail-closed — no silent recovery without flow validation). */
+    egressFlowRidIssued?(sessionId: string, rid: number): boolean;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
