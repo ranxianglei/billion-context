@@ -669,7 +669,7 @@ export function createGoogleAdapter(
                         const parts = nonCallPartsOf(parsed);
                         if (parts.length > 0) yield { kind: "meta", chunk: sseFrame(cloneChunk(parsed, { parts, dropFinishReason: true })) } as ParsedStreamEvent;
                         for (const sp of standaloneSigParts(parsed)) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                            yield { kind: "standalone_signature", signature: sp.thoughtSignature, rawGooglePart: sp } as ParsedStreamEvent;
                         }
                     }
                     return;
@@ -725,7 +725,7 @@ export function createGoogleAdapter(
                     // standalone signature parts on the wire; record them once
                     // so a proxy-tool rebuild carries them back too.
                     for (const sp of standaloneSigParts(parsed)) {
-                        yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                        yield { kind: "standalone_signature", signature: sp.thoughtSignature, rawGooglePart: sp } as ParsedStreamEvent;
                     }
                 }
                 for (const [idx, tc] of pending) {
@@ -905,7 +905,7 @@ export function createGoogleAdapter(
                     const sigParts = standaloneSigParts(parsed);
                     if (sigParts.length > 0) {
                         for (const sp of sigParts) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                            yield { kind: "standalone_signature", signature: sp.thoughtSignature, rawGooglePart: sp } as ParsedStreamEvent;
                         }
                     }
                 }
