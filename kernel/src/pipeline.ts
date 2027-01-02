@@ -13,6 +13,15 @@ export interface PipelineContext {
    *  nodes (recommend) judge foldability on — set by processTurnIncremental
    *  only. undefined = judge on the node's own input (the full pass). */
   readonly ledgerView?: CoreMessage[];
+  /** #10286: the set of block ids that existed BEFORE the fold currently
+   *  being declared (compressTurn snapshots it at start). Blocks outside this
+   *  set were created by the compress call whose fold delta this pipeline
+   *  computes — their presence signals are structurally absent until the
+   *  pass's own prune renders the carrier, so sync-blocks must not deactivate
+   *  them on stillPresent. undefined = every block participates in
+   *  deactivation (pre-#10286 behaviour; the processTurn pipeline never
+   *  creates blocks). */
+  readonly preFoldBlockIds?: ReadonlySet<string>;
 }
 
 export interface NodeEffects {

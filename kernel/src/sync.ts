@@ -52,9 +52,27 @@ export interface SyncResult {
   deactivated: string[];
 }
 
+/** #10286: options for syncBlocks. */
+export interface SyncBlocksOptions {
+  /** The set of block ids that existed BEFORE the fold currently being
+   *  declared (the compressTurn pipeline snapshots it at start). A block
+   *  OUTSIDE this set was created by the compress call whose fold delta this
+   *  pass computes — its three presence signals (covered id / rendered
+   *  carrier / ledgerSeq stamp) are all structurally absent from the fold
+   *  view until THIS pass's prune renders the carrier, so the stillPresent
+   *  deactivation below must not touch it. (The #10286 incident: a t2
+   *  distillation's new block was deactivated at birth — the D op retired
+   *  the old carrier while the new summary never reached the flow table, so
+   *  the model never saw it and the context was gone.) undefined = every
+   *  block participates in deactivation — the pre-#10286 behaviour; the
+   *  processTurn pipeline never creates blocks, so it stays byte-identical. */
+  readonly preFoldBlockIds?: ReadonlySet<string>;
+}
+
 export function syncBlocks(
   messages: CoreMessage[],
   state: CompressionState,
+  opts?: SyncBlocksOptions,
 ): SyncResult {
   const presentIds = new Set(messages.map((message) => message.id));
   const presentBases = new Set<string>();
@@ -210,7 +228,19 @@ export function syncBlocks(
     // are transiently absent — deactivating it would break decompress on a fold
     // the user can still see. Gate the deactivation on NOT being a fresh fold;
     // host truncation (no visible exchange) still deactivates (truncation-fork).
-    if (!stillPresent && !freshFold) {
+    // #10286: freshFold keys on the compress exchange being VISIBLE in the
+    // view — on the proxy channel the compress exchange is ephemeral by design
+    // (settled in-place, never booked into the egress op-log), so the exemption
+    // never fired there and a fold's NEW block was deactivated at birth: the
+    // D op retired the old carrier while the new summary's carrier was never
+    // rendered (collectSummaryAnchors walks ACTIVE blocks only). A block
+    // outside preFoldBlockIds was created by the compress call currently
+    // folding — exempt it unconditionally: its absence is structural, not
+    // evidence the block no longer exists.
+    const createdThisFold =
+      opts?.preFoldBlockIds !== undefined &&
+      !opts.preFoldBlockIds.has(block.blockId);
+    if (!stillPresent && !freshFold && !createdThisFold) {
       block.active = false;
       deactivated.push(block.blockId);
     }

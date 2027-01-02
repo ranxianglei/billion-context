@@ -181,6 +181,15 @@ export interface FoldDeltaInput {
    *  the fold delta never renders regardless; kept for input-shape
    *  compatibility and ignored. */
   renderTags?: RenderStrategy;
+  /** #10286: the set of block ids that existed BEFORE the fold that produced
+   *  this delta (compressTurn snapshots it at start). Blocks outside this set
+   *  were created by the compress call currently folding and are exempt from
+   *  the sync-blocks presence deactivation — their carrier does not exist in
+   *  the fold view yet (it is THIS pass's product), so their absence is
+   *  structural, not evidence the block no longer exists. Omitted = every
+   *  block participates in deactivation (pre-#10286 behaviour for direct
+   *  callers). */
+  preFoldBlockIds?: ReadonlySet<string>;
 }
 export interface FoldDeltaResult {
   /** Post-fold state — the same mutation surface the old re-render
@@ -1438,6 +1447,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state: io.state,
       config: fold.config,
       tokenCount: 0,
+      // #10286: the snapshot compressTurn took BEFORE this fold — blocks
+      // outside it were created by the compress call currently folding and
+      // must survive the sync-blocks presence deactivation inside the delta.
+      preFoldBlockIds: ctx.preFoldBlockIds,
     });
     return { ...io, effects: { ...io.effects, foldDelta } };
   }
@@ -1677,6 +1690,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       config: input.config,
       tokenCount: input.tokenCount,
       countTokens,
+      preFoldBlockIds: input.preFoldBlockIds,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1955,7 +1969,9 @@ const syncBlocksNode: PipelineNode = {
     // view, or every block whose messages live in the seed would deactivate
     // on every turn. The full pass leaves ledgerView unset → io.messages,
     // byte-identical to pre-#9160.
-    const synced = syncBlocks(ctx.ledgerView ?? io.messages, io.state);
+    const synced = syncBlocks(ctx.ledgerView ?? io.messages, io.state, {
+      preFoldBlockIds: ctx.preFoldBlockIds,
+    });
     advanceSurvival(synced.state, ctx.config.promotionThreshold);
     return { ...io, state: synced.state };
   },
