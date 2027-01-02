@@ -3076,11 +3076,41 @@ const mergeBranch = (
           return { kind: "bool", t: recv.t.suffixOf(a0) };
         }
         case "indexOf": {
-          const a0 = isStr(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
+          const search = args[0];
+          if (!isStr(search)) {
+            degrade(st, at, "indexOf non-string search");
+            return { kind: "any" };
+          }
+          const a0 = search.t;
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
-          if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.indexOf(ac)) };
-          return { kind: "num", t: recv.t.indexOf(a0) };
+          if (args.length < 2) {
+            if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.indexOf(ac)) };
+            return { kind: "num", t: recv.t.indexOf(a0) };
+          }
+          const fromArg = args[1]!;
+          if (!isNum(fromArg)) {
+            degrade(st, at, "indexOf non-numeric from");
+            return { kind: "any" };
+          }
+          const fromRaw = numC(fromArg.t);
+          if (fromRaw === undefined) {
+            degrade(st, at, "indexOf dynamic from");
+            return { kind: "any" };
+          }
+          const from = Number.isNaN(fromRaw) ? 0 : Math.trunc(fromRaw);
+          if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.indexOf(ac, from)) };
+          const start = Math.max(0, from);
+          const lenT = lenR(recv.t);
+          const emptySearch = ac !== undefined
+            ? bool(ctx, ac.length === 0)
+            : numEq(ctx, lenR(a0), num(ctx, 0));
+          const emptyResult = ctx.If(num(ctx, start).le(lenT), num(ctx, start), lenT);
+          const nonEmptyResult = ctx.If(
+            num(ctx, start).ge(lenT),
+            num(ctx, -1),
+            ctx.ToReal(recv.t.indexOf(a0, ctx.Int.val(start)) as never) as Num,
+          );
+          return { kind: "num", t: ctx.If(emptySearch, emptyResult, nonEmptyResult) };
         }
         case "lastIndexOf": {
           const a0 = isStr(args[0]) ? args[0].t : null;
