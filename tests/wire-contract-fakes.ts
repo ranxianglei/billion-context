@@ -32,6 +32,13 @@ interface WireRule {
 
 export const WIRE_RULES: readonly WireRule[] = [
     {
+        id: "WC-028",
+        wire: "google",
+        summary: "systemInstruction is a Content object carrying a parts array ({ parts: [...] }) — a bare string is not a valid Google wire body",
+        provenance:
+            "bili #9947: the google nudge-decide side body rendered systemInstruction as the bare system string (regression from the #9174 1578d3fa8 lane-spine rewrite; the main lane rendered { parts: [{ text: flowSystem }] }). The Gemini wire expects a Content object and bili's own system-carrier reader (systemCarrierTexts, src/util.ts:827) reads systemInstruction.parts only, so a bare-string body both 400s upstream and loses system accounting. Fixed at the producer: the decide side body renders the same { parts: [{ text }] } object from the flow head the main lane renders.",
+    },
+    {
         id: "WC-027",
         wire: "responses",
         summary: "A function_call_output call_id, when present, must be a non-empty string; Codex named standalone notifications omit it",
@@ -708,6 +715,15 @@ export function validateCodexResponsesWsCreate(body: unknown): string[] {
 function validateGoogleBody(body: unknown, model?: string): string[] {
     const out: string[] = [];
     if (!isPlainObject(body)) return out;
+    // WC-028: systemInstruction is a Content object ({ parts: [...] }), never a
+    // bare string (#9947) — Gemini rejects the string body and bili's own
+    // system-carrier reader (systemCarrierTexts) reads systemInstruction.parts.
+    if (body.systemInstruction !== undefined) {
+        const si = body.systemInstruction;
+        if (!isPlainObject(si) || !Array.isArray(si.parts)) {
+            out.push("WC-028 systemInstruction must be a Content object carrying a parts array — a bare string is not a valid Google wire body");
+        }
+    }
     // WC-018: Vertex rejects a request whose user content carries plain
     // (unsigned, non-thought) text AFTER a functionResponse part — 400
     // "Requests ending with a model turn are not supported" (#3159). Runs
