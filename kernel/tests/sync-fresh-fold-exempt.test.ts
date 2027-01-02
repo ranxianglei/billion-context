@@ -151,8 +151,9 @@ test("#10286 control: a pre-existing block inside preFoldBlockIds with no presen
 });
 
 // Control: a block whose covered ids ARE present in the view stays active
-// through the same opts — the exemption never resurrects a deactivated
-// (expanded/retired) block, it only guards the stillPresent branch.
+// through the same opts — the exemption only guards the stillPresent
+// branch; the consumed/expanded/retired branches above it run before it and
+// are untouched by it.
 test("#10286 control: presence still wins — a new block whose covered messages are still in the view stays active", () => {
   const state = createInitialState();
   state.blocks.push(
