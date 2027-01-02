@@ -73,6 +73,25 @@ test("custom_tool_call variant is handled identically", () => {
     assertNoTrap(out);
 });
 
+test("a call id can be reused after each answer without moving the text between exchanges", () => {
+    const first = msg("first"), between = msg("between"), second = msg("second"), third = msg("third");
+    const input = [ct("b"), first, cto("b"), between, fc("b"), second, fo("b"), fc("b"), third, fo("b")];
+    const ordered = hoistTrappedToolItems(input);
+    assert.deepEqual(ordered, [first, ct("b"), cto("b"), between, second, fc("b"), fo("b"), third, fc("b"), fo("b")]);
+    assert.equal(hoistTrappedToolItems(ordered), ordered);
+});
+
+test("missing ids, overlapping duplicate ids and extra or mismatched outputs do not claim progress", () => {
+    const progress = msg("progress");
+    for (const input of [
+        [{ type: "function_call" }, progress, { type: "function_call_output" }],
+        [fc(""), progress, fo("")],
+        [fc("b"), fc("b"), progress, fo("b"), fo("b")],
+        [fc("b"), fo("b"), progress, fo("b")],
+        [ct("b"), progress, fo("b")],
+    ]) assert.equal(hoistTrappedToolItems(input), input);
+});
+
 test("item after the trailing output is not trapped", () => {
     const input: Item[] = [fc("z"), fo("z"), msg("after")];
     const out = hoistTrappedToolItems(input);

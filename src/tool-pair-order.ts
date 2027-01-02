@@ -21,34 +21,53 @@ function isOutput(type: string | undefined): boolean {
     return type !== undefined && OUTPUT_TYPES.has(type);
 }
 
-function idOf(item: ToolPairItem): string {
-    return typeof item.call_id === "string" ? item.call_id : "";
+// A call_id is reusable once its output arrives. Index by call position so
+// both the separator pass and wire hoist see each completed exchange once.
+export function responsesToolPairEnds<T>(
+    items: readonly T[], asTool: (item: T) => ToolPairItem | undefined,
+): Map<number, number> {
+    const pending = new Map<string, { start: number; remaining: number; outputType: string }>();
+    const ends = new Map<number, number>();
+    for (const [position, item] of items.entries()) {
+        const tool = asTool(item);
+        if (!tool || typeof tool.call_id !== "string" || !tool.call_id) continue;
+        const id = tool.call_id;
+        const open = pending.get(id);
+        if (isCall(tool.type)) {
+            if (open) {
+                // Concurrent calls with the same id have no unique owner.
+                // Drain their outputs before accepting a new occurrence.
+                open.start = -1;
+                open.remaining++;
+            } else {
+                pending.set(id, { start: position, remaining: 1, outputType: tool.type + "_output" });
+            }
+        } else if (open && isOutput(tool.type)) {
+            open.remaining--;
+            if (open.remaining > 0) continue;
+            pending.delete(id);
+            if (open.start >= 0 && tool.type === open.outputType) ends.set(open.start, position);
+        }
+    }
+    return ends;
 }
 
 export function hoistTrappedToolItems<T extends ToolPairItem>(items: T[]): T[] {
     const n = items.length;
     if (n < 3) return items;
 
-    const callPos = new Map<string, number>();
-    const outPos = new Map<string, number>();
-    for (let i = 0; i < n; i++) {
-        const id = idOf(items[i]);
-        if (!id) continue;
-        const t = items[i].type;
-        if (isCall(t) && !callPos.has(id)) callPos.set(id, i);
-        else if (isOutput(t) && !outPos.has(id)) outPos.set(id, i);
-    }
-    if (callPos.size === 0) return items;
+    const ends = responsesToolPairEnds(items, item => item);
+    if (!ends.size) return items;
 
+    // Merge in call order even when parallel outputs arrive in reverse.
     const groups: Array<{ start: number; end: number }> = [];
-    for (const [id, start] of callPos) {
-        const end = outPos.get(id);
-        if (end === undefined || end <= start) continue;
+    for (let start = 0; start < n; start++) {
+        const end = ends.get(start);
+        if (end === undefined) continue;
         const previous = groups.at(-1);
         if (previous && start < previous.end) previous.end = Math.max(previous.end, end);
         else groups.push({ start, end });
     }
-    if (groups.length === 0) return items;
 
     // Overlapping pairs form one group: hoisting into an earlier pair would create a new trap.
     const hoistBefore = new Array<number | null>(n).fill(null);

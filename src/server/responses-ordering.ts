@@ -56,6 +56,7 @@ import { hasForeignWireData, isVisibleResponsesMessage } from "../responses-tool
 import { rebuiltRowRid } from "../storage/egress-serve.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { egressStripLeadingTagText } from "../storage/egress-view.js";
+import { responsesToolPairEnds } from "../tool-pair-order.js";
 import { RESPONSES_TURN_SEPARATOR_ID_PREFIX } from "../turn-separator.js";
 import { isSeparatorCarrier, RESPONSES_TURN_SEPARATOR } from "./responses-separator.js";
 
@@ -141,6 +142,27 @@ function withWireItem(row: BiliMessage, rawResponsesItem: unknown): BiliMessage 
     return row.rawResponsesItem === rawResponsesItem ? row : { ...row, rawResponsesItem };
 }
 
+// Incremental CREATE gets the call from the lane-neutral ledger and only
+// its result from the client. Match occurrences before pruning, ignoring
+// wire type for this pass: the fresh result is the evidence of that type.
+function bindIncrementalCustomCalls(original: BiliMessage[]): void {
+    if (!original.some(row => (row.rawResponsesItem as ResponseInputItem | undefined)?.type === "custom_tool_call_output")) return;
+    const ends = responsesToolPairEnds(original, row => {
+        if (row.role === "assistant" && row.contentType === "tool-call") return { type: "function_call", call_id: row.toolCallId };
+        if (row.role === "tool" && row.contentType === "tool-result") return { type: "function_call_output", call_id: row.toolCallId };
+    });
+    for (const [start, end] of ends) {
+        const call = original[start]!;
+        const result = original[end]!.rawResponsesItem as ResponseInputItem | undefined;
+        if (result?.type !== "custom_tool_call_output" || result.call_id !== call.toolCallId
+            || rebuiltRowRid(call) === undefined || call.rawResponsesItem !== undefined
+            || !call.toolName || typeof call.text !== "string") continue;
+        original[start] = withWireItem(call, {
+            type: "custom_tool_call", call_id: call.toolCallId, name: call.toolName, input: call.text,
+        });
+    }
+}
+
 // The authority swap pairs client slots one-to-one, then appends ledger-only
 // carriers. Bind the current wire items at those positions BEFORE pruning.
 // Only a unique stamped row id can rejoin a survivor: a call_id may be reused
@@ -168,6 +190,7 @@ export function bindResponsesWireItems(
         const raw = item && (!item.id || item.id === row.id) && sameResponsesRow(row, item) ? item.rawResponsesItem : undefined;
         return withWireItem(row, raw);
     });
+    if (!wire && tailFrom === 0 && stampedIds.size) bindIncrementalCustomCalls(original);
     // The same ledger row may still have its pre-stamp id on the serve leg.
     // Only an actual read of the same rid can bridge it, never a text search.
     const resolved = stampedIds.size ? core.map(row => {
@@ -224,12 +247,17 @@ export function repairResponsesAssistantOrdering(
         }
     }
     const survivorCount = new Map<number, number>();
-    const firstOutput = new Map<string, number>();
-    for (const [position, m] of folded.entries()) {
+    for (const m of folded) {
         const r = m.role === "assistant" ? runOf.get(m.id) : undefined;
         if (r !== undefined) survivorCount.set(r, (survivorCount.get(r) ?? 0) + 1);
-        if (m.contentType === "tool-result" && m.toolCallId && !firstOutput.has(m.toolCallId)) firstOutput.set(m.toolCallId, position);
     }
+    const pairEnds = responsesToolPairEnds(folded, m => {
+        if (m.contentType !== "tool-call" && m.contentType !== "tool-result") return;
+        const raw = m.rawResponsesItem as ResponseInputItem | undefined;
+        if (raw && raw.call_id !== m.toolCallId) return;
+        const type = raw?.type ?? (m.contentType === "tool-call" ? "function_call" : "function_call_output");
+        return { type, call_id: m.toolCallId };
+    });
 
     const out: CoreMessage[] = [];
     const slots: SeparatorSlot[] = [];
@@ -294,8 +322,8 @@ export function repairResponsesAssistantOrdering(
             phase = Math.max(phase, 1);
         } else {
             phase = 2;
-            if (r !== undefined && r === nativeReasoningRun && m.toolCallId) {
-                pairedThrough = Math.max(pairedThrough, firstOutput.get(m.toolCallId) ?? -1);
+            if (r !== undefined && r === nativeReasoningRun) {
+                pairedThrough = Math.max(pairedThrough, pairEnds.get(position) ?? -1);
             }
         }
     }

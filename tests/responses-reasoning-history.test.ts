@@ -340,6 +340,40 @@ test("CONTINUE reuses only the supplied tail, even without a full projection", (
     assert.deepEqual(render({ laneState: undefined, parsed, relay }), [reason("rs_live"), custom, customOutput]);
 });
 
+// An incremental CREATE has only the new results on the wire. Both the
+// baseline prefix and the separately served core have lost wire sidecars.
+function incrementalCreate(seed: ResponseInputItem[], tail: ResponseInputItem[]) {
+    const { session, swap, wireBaseline } = ledgerProjection([...seed, ...tail], seed.length);
+    assert.equal(swap.egTailFrom, seed.length);
+    const core = serveFromLedger(buildEgressViewRows(wireBaseline, undefined), true, true);
+    assert.ok(core);
+    const args = { core, wireBaseline: swap.msgs, parsed: { input: tail }, session, flowSystem: "", log: () => {},
+        strictEchoArmed: false, relay: { tailDelta: { mode: "create" } } } as unknown as ToWireArgs;
+    const wire = CONVERTERS.responses.toWire(args).input as ResponseInputItem[];
+    assert.ok([...core, ...swap.msgs.slice(0, seed.length)].every(row => row.rawResponsesItem === undefined));
+    return wire;
+}
+
+test("incremental CREATE recovers only the ledger call answered by a fresh custom output", () => {
+    const builtIn = { type: "web_search_call", id: "ws_native", status: "completed" };
+    const prior = call("b", custom.name);
+    const action = { ...custom, input: "run(中文)\r\n" };
+    const seed = [user, prior, output("b"), fresh, reason("rs_old"), builtIn, action, call("a")];
+    const wire = incrementalCreate(seed, [output("a"), customOutput]);
+    assert.deepEqual(wire, [user,
+        { type: "function_call", call_id: "b", name: prior.name, arguments: prior.arguments }, output("b"), fresh,
+        { type: action.type, call_id: action.call_id, name: action.name, input: action.input },
+        { type: "function_call", call_id: "a", name: "exec", arguments: "{}" }, output("a"), customOutput,
+    ]);
+});
+
+test("an ambiguous or unmatched custom output cannot retype ledger calls", () => {
+    for (const seed of [[user, call("a")], [user, call("b"), custom]]) {
+        const wire = incrementalCreate(seed, [customOutput]);
+        assert.equal(wire.some(item => item.type === "custom_tool_call"), false);
+    }
+});
+
 test("a direct wire conversion binds only an intact projection or exact CONTINUE tail", () => {
     const tail = [reason("rs_hidden"), privateReceipt, reason("rs_live"), custom, customOutput];
     const { render, args, core } = ledgerTurn([user, ...tail], 6);
@@ -358,6 +392,27 @@ test("the fold-loop request never replays stale mixed-id projection slots", () =
     const rebound = msgs.map((m, i) => ({ ...m, id: wireBaseline[i]!.id }));
     assert.deepEqual(adapter.buildRequest(rebound, args.parsed).input, input);
     assert.deepEqual(adapter.buildRequest([rebound[0]!, rebound.at(-1)!], args.parsed).input, [user, fresh]);
+});
+
+test("a reused call id hoists progress within its own ledger turn", () => {
+    const prefix = [user, reason("rs_one"), call("b"), output("b"), fresh];
+    const input = [...prefix, reason("rs_two"), custom, progress, customOutput];
+    assert.deepEqual(ledgerTurn(input, input.length).render(), [...prefix, reason("rs_two"), progress, custom, customOutput]);
+});
+
+test("a reused function call precedes a same-name sibling with reversed outputs", () => {
+    const prefix = [user, reason("rs_one"), call("b"), output("b"), fresh, reason("rs_two")];
+    const second = { ...call("b"), id: "fc_second" };
+    const tail = [call("a"), output("a"), output("b")];
+    const input = [...prefix, second, progress, ...tail];
+    assert.deepEqual(ledgerTurn(input, input.length).render(), [...prefix, progress, second, ...tail]);
+});
+
+test("a prior answer cannot suppress the separator for an unresolved call", () => {
+    const prefix = [user, reason("rs_one"), call("b"), output("b"), fresh, reason("rs_two")];
+    const input = [...prefix, custom, progress];
+    const { msgs } = ledgerTurn(input, input.length);
+    assert.equal(repairResponsesAssistantOrdering(msgs, msgs).slots.length, 1);
 });
 
 test("matching is row-specific even with repeated call ids and divergent ledger bytes", () => {
