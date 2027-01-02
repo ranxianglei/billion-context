@@ -292,11 +292,11 @@ export interface PreflightDeps {
     unknownBaseline?: boolean;
     /** #1933 F1: origin of the upstream this request routes to. When it matches the route that learned the session's estimate-calibration factor k̂, every per-round text estimate is scaled by k̂ so gate, per-round exit and final fit judge one payload on the same scale as the trigger that started this invocation; absent or mismatched → raw estimates (legacy behavior). */
     upstreamOrigin?: string;
-    /** #2133: compress.streamSummary resolved true for this request (three-level cascade). The self-learn flag only sees 400 "stream required" rejections, so gateways that time out long non-streaming completions (Cloudflare 524) can never self-heal — this forces SSE from the first attempt instead. */
+    /** #2133: compress.streamSummary resolved true. Use SSE on the first attempt. */
     forceStreamSummary?: boolean;
     /** One external-summary deadline shared by every range/chunk in this invocation. */
     externalSummary?: ConfiguredSummaryPlan;
-    /** #2155: compress.streamSummary resolved FALSE for this request (explicit operator opt-out anywhere in the cascade). Neither learn path (400 "stream required" nor the 524/504 gateway-timeout first-hit learn) may arm, and an already-armed session flag is ignored — the operator said this upstream must never stream summaries. */
+    /** #2155: explicit false overrides force, learned preferences and stream probes. */
     streamSummaryOff?: boolean;
     /** #2189: the client's billing-attribution block from the INBOUND anthropic system (extractBillingAttributionBlock). Carried into every summary call as system[0]; absent → legacy string system unchanged. */
     billingBlock?: { type: "text"; text: string };
@@ -932,38 +932,25 @@ export function summaryPayload(protocol: PreflightProtocol, model: string, syste
 // outright with 400 "Stream must be set to true". #2494: no phrase list can
 // enumerate every vendor's wording for the same policy ("Non-stream chat
 // request is currently not supported", code 11101, defeats the original
-// regex), so the regex no longer GATES the adaptation — a 400 on a
-// NON-STREAMING summary call is itself the signal (the shape was rejected)
-// and gets exactly one SSE probe. The regex survives only to pick the more
-// specific log line.
+// regex). A generic 400 on a non-streaming summary earns one SSE probe
+// once explicit route, parameter and size errors have been ruled out.
 const STREAM_REQUIRED_RE = /\bstream\b[^\n]{0,60}\btrue\b/i;
 
-// #663: the same ChatGPT-login codex backend rejects the Responses
-// max_output_tokens parameter outright with 400 {"detail":"Unsupported
-// parameter: max_output_tokens"}. Matching the parameter name in a 400 body
-// is narrow enough — a 400 that names the parameter is about the parameter —
-// and robust to phrasing variants; omitting an optional parameter is always
-// a safe fallback (the model's default output cap applies).
-const MAX_OUTPUT_TOKENS_REJECTED_RE = /\bmax_output_tokens\b/i;
-
-// #663: per-endpoint learning of the max_output_tokens rejection. Keyed by
-// upstream URL + model (persisted with the session metadata, like #626's
-// stream flag) because the rejection is per-endpoint: a session can switch
-// models mid-conversation, and a model that accepts the limit must keep its
-// (model-clamped) summary cap.
-function noMaxOutputTokensKey(deps: PreflightDeps): string {
+// #626/#663: a session can switch routes mid-conversation. Keep the old
+// max_output_tokens key and hash the same pair for new SSE preferences.
+function summaryRouteKey(deps: PreflightDeps): string {
     return `${deps.url}\u0000${deps.model}`;
 }
 
 function hasLearnedNoMaxOutputTokens(deps: PreflightDeps): boolean {
     const learned = deps.session.metadata.preflightNoMaxOutputTokens;
-    return typeof learned === "object" && learned !== null && (learned as Record<string, unknown>)[noMaxOutputTokensKey(deps)] === true;
+    return typeof learned === "object" && learned !== null && (learned as Record<string, unknown>)[summaryRouteKey(deps)] === true;
 }
 
 function rememberNoMaxOutputTokens(deps: PreflightDeps): void {
     const learned = deps.session.metadata.preflightNoMaxOutputTokens;
     const map = (typeof learned === "object" && learned !== null ? learned : {}) as Record<string, unknown>;
-    map[noMaxOutputTokensKey(deps)] = true;
+    map[summaryRouteKey(deps)] = true;
     deps.session.metadata.preflightNoMaxOutputTokens = map;
 }
 
@@ -976,11 +963,17 @@ function rememberNoMaxOutputTokens(deps: PreflightDeps): void {
 // The original model request keeps the header and its reasoning fields; only
 // the side summary call drops it. Auth/routing headers are preserved.
 const SUMMARY_STRIP_HEADERS = new Set(["x-openai-internal-codex-responses-lite"]);
+// Responses summaries have their own JSON entity and transport. Rebuild
+// body-dependent headers before signing, including after a mode switch.
+const SUMMARY_BODY_HEADERS = new Set(["accept", "content-type", "content-length", "transfer-encoding", "content-encoding"]);
 
-function summaryHeaders(deps: PreflightDeps): Record<string, string> {
-    const headers: Record<string, string> = {};
+function summaryHeaders(deps: PreflightDeps, stream: boolean): Record<string, string> {
+    const responses = deps.protocol === "responses" && !deps.v1Meta;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (responses) headers.accept = stream ? "text/event-stream" : "application/json";
     for (const [k, v] of Object.entries(deps.headers)) {
-        if (SUMMARY_STRIP_HEADERS.has(k.toLowerCase())) continue;
+        const name = k.toLowerCase();
+        if (SUMMARY_STRIP_HEADERS.has(name) || (responses && SUMMARY_BODY_HEADERS.has(name))) continue;
         headers[k] = v;
     }
     return headers;
@@ -1165,6 +1158,340 @@ export function extractSummaryText(protocol: PreflightProtocol, json: Record<str
             return typeof part.text === "string" ? part.text : "";
         })
         .join("");
+}
+
+type SummaryPacket = Record<string, unknown>;
+
+function isSummaryPacket(value: unknown): value is SummaryPacket {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A route or protocol failure applies to the whole request. Splitting the
+ *  same input into smaller ranges cannot repair it. */
+class SummaryRequestFailure extends Error {
+    readonly failure: PreflightFailure;
+
+    constructor(detail: string, status?: number, retryable = false) {
+        super(detail);
+        this.failure = { kind: "upstream", detail, retryable };
+        if (status !== undefined) this.failure.status = status;
+    }
+}
+
+type SummaryDeps = PreflightDeps & { stopRetries?: AbortSignal };
+
+const ROUTE_REJECTION = /\b(?:model_not_supported|unsupported_model|model_not_found|access_denied|permission_denied|invalid_api_key|authentication_error)\b/i;
+
+function summaryRejectionDetail(status?: number): string {
+    return status === undefined ? "the upstream rejected the summarization call"
+        : "the summarization call was rejected by the upstream (HTTP " + status + ")";
+}
+
+// Inspect only the actual error. Echoed request settings and metadata can
+// contain the very same words without describing the rejection.
+function checkSummaryRejection(error: unknown, status?: number): SummaryPacket {
+    const detail: SummaryPacket = isSummaryPacket(error) ? error : { message: error };
+    if (detail.param === "model") throw new SummaryRequestFailure(summaryRejectionDetail(status) + ": model", status);
+    for (const value of [detail.code, detail.type, detail.reason, detail.message, detail.detail]) {
+        const code = typeof value === "string" && ROUTE_REJECTION.exec(value)?.[0];
+        if (code) {
+            throw new SummaryRequestFailure(summaryRejectionDetail(status) + ": " + code.toLowerCase(), status);
+        }
+    }
+    return detail;
+}
+
+type SummaryRejection = "size" | "max_output_tokens" | "stream" | "transient";
+
+function summaryRejection(status: number, body: string): SummaryRejection | undefined {
+    let packet: unknown;
+    try { packet = JSON.parse(body); } catch { packet = body; }
+    const root: SummaryPacket = isSummaryPacket(packet) ? packet : { message: packet };
+    const nested = isSummaryPacket(root.response) ? root.response.error : undefined;
+    const error = root.error ?? nested ?? root;
+    // #3606: retain a retry declaration on the error or envelope, excluding
+    // unrelated echoes such as metadata.retryable on a permanent rejection.
+    const signals = { retryable: root.retryable, actions: root.actions,
+        error: isSummaryPacket(error) ? { ...error, metadata: undefined } : error };
+    if (isTransientUpstreamError(status, JSON.stringify(signals))) return "transient";
+    const detail = checkSummaryRejection(error, status);
+    if (status !== 400) throw new SummaryRequestFailure(summaryRejectionDetail(status), status);
+    const message = typeof detail.message === "string" ? detail.message : typeof detail.detail === "string" ? detail.detail : "";
+    if (detail.code === "context_length_exceeded" || detail.type === "context_length_exceeded" ||
+        (!detail.param && detail.code !== "unsupported_parameter" && /context_length_exceeded|(?:input|context|prompt|request|messages?) (?:is |are )?too (?:long|large)/i.test(message))) return "size";
+    if (detail.param === "max_output_tokens" || (!detail.param && /\bmax_output_tokens\b/i.test(message))) return "max_output_tokens";
+    if (detail.param === "stream" && detail.code === "unsupported_parameter") return "stream";
+}
+
+function invalidSummary(reason: string): never {
+    throw new SummaryRequestFailure("invalid Responses summary: " + reason);
+}
+
+function checkSummaryPart(part: unknown): asserts part is SummaryPacket {
+    if (!isSummaryPacket(part) || part.type === "refusal" || part.type === "error" || part.refusal != null || part.error != null) {
+        invalidSummary("invalid or refused output");
+    }
+}
+
+function checkSummaryItem(item: unknown): asserts item is SummaryPacket {
+    checkSummaryPart(item);
+    if (item.incomplete_details != null && (item.status !== "incomplete" || !isSummaryPacket(item.incomplete_details) ||
+        item.incomplete_details.reason !== "max_output_tokens")) invalidSummary("invalid item details");
+    if (item.content == null) return;
+    if (!Array.isArray(item.content)) invalidSummary("invalid item content");
+    for (const part of item.content) checkSummaryPart(part);
+}
+
+function checkIncompleteSummary(packet: SummaryPacket): void {
+    if (packet.status != null && packet.status !== "incomplete") invalidSummary("conflicting incomplete response");
+    const details = packet.incomplete_details;
+    if (details != null) {
+        checkSummaryPart(details);
+        if (details.reason !== "max_output_tokens") invalidSummary("invalid incomplete details");
+    }
+    const items = packet.output ?? [];
+    if (!Array.isArray(items)) invalidSummary("invalid incomplete output");
+    for (const item of items) {
+        checkSummaryItem(item);
+        if (item.status != null && item.status !== "incomplete" && item.status !== "completed") invalidSummary("invalid incomplete item");
+    }
+}
+
+function summaryMessageText(item: SummaryPacket): string {
+    if ((item.role != null && item.role !== "assistant") || !Array.isArray(item.content)) invalidSummary("incomplete message");
+    for (const part of item.content) {
+        if (part.type && part.type !== "output_text") continue;
+        if (typeof part.text !== "string") invalidSummary("invalid message text");
+    }
+    return extractSummaryText("responses", { output: [item] });
+}
+
+interface SummaryOutputItem {
+    id?: string;
+    type?: string;
+    text?: string;
+    parts: Map<number, { delta: string; text?: string }>;
+}
+
+function orderedSummary<T>(items: Map<number, T>): T[] {
+    return [...items].sort(([a], [b]) => a - b).map(([, value]) => value);
+}
+
+/** The internal summary can be committed only once a terminal snapshot is
+ *  known. null signals a capacity error for the existing range-splitting path. */
+function parseResponsesSummary(text: string, json: unknown): string | null {
+    if (!text.trim()) return "";
+    const outputs = new Map<number, SummaryOutputItem>();
+    const indices = new Map<string, number>();
+    let responseId: string | undefined;
+    let indexed = false;
+    let incompleteItem = false;
+    function bindResponse(id: unknown): void {
+        if (id == null) return;
+        if (typeof id !== "string" || !id || (responseId && responseId !== id)) invalidSummary("mixed response IDs");
+        responseId = id;
+    }
+    function bindOutput(index: unknown, id: unknown, type: unknown): SummaryOutputItem {
+        if (index != null) indexed = true;
+        const known = typeof id === "string" ? indices.get(id) : undefined;
+        // Compatible servers omit the index on item.done. Resolve its ID
+        // first and infer a position only when there is a single candidate.
+        if (index == null && known == null && outputs.size > 1) invalidSummary("ambiguous output");
+        const position = index ?? known ?? outputs.keys().next().value ?? 0;
+        if (typeof position !== "number" || !Number.isSafeInteger(position) || position < 0) invalidSummary("invalid output index");
+        const output: SummaryOutputItem = outputs.get(position) ?? { parts: new Map() };
+        if (id != null) {
+            if (typeof id !== "string" || !id || (known != null && known !== position) || (output.id && output.id !== id)) invalidSummary("conflicting item IDs");
+            output.id = id;
+            indices.set(id, position);
+        }
+        if (type != null) {
+            if (typeof type !== "string" || (output.type && output.type !== type)) invalidSummary("conflicting item types");
+            output.type = type;
+        }
+        outputs.set(position, output);
+        return output;
+    }
+    function checkStatus(frame: SummaryPacket, type: unknown): "" | null | undefined {
+        const response = isSummaryPacket(frame.response) ? frame.response : frame;
+        bindResponse(frame.response_id);
+        if (frame.response != null || json != null) bindResponse(response.id);
+        if (frame.refusal != null || response.refusal != null) invalidSummary("refused output");
+        const error = frame.error ?? response.error;
+        if (type === "response.incomplete" || response.status === "incomplete" || frame.status === "incomplete") {
+            // #2309: a size signal can be repeated on the event and the
+            // response. Neither a conflicting terminal nor a refusal can be
+            // repaired by sending a smaller range.
+            if (error != null || (type != null && type !== "response.incomplete")) invalidSummary("conflicting incomplete response");
+            checkIncompleteSummary(frame);
+            if (frame !== response) checkIncompleteSummary(response);
+            if (frame.incomplete_details == null && response.incomplete_details == null) {
+                // A reasonless structured JSON truncation gets one bounded
+                // same-span redraw. Never use the enclosed partial text.
+                if (json === frame && Array.isArray(frame.output) && frame.output_text == null) return "";
+                invalidSummary("incomplete response");
+            }
+            return null;
+        }
+        if (frame !== response && (frame.incomplete_details != null ||
+            (frame.status != null && frame.status !== "completed" && (type === "response.completed" || frame.status !== response.status)))) {
+            invalidSummary("conflicting response status");
+        }
+        if (error != null || type === "error" || type === "response.error" || type === "response.failed" || response.status === "failed") {
+            const detail = error ?? frame;
+            if (isTransientUpstreamError(400, JSON.stringify(detail))) {
+                throw new SummaryRequestFailure("transient Responses summary failure", undefined, true);
+            }
+            const { code, type: errorType } = checkSummaryRejection(detail);
+            if (code === "context_length_exceeded" || errorType === "context_length_exceeded") return null;
+            invalidSummary("failed response");
+        }
+        if (type === "response.cancelled" || response.status === "cancelled") invalidSummary("cancelled response");
+    }
+    function completedText(response: unknown): string {
+        if (!isSummaryPacket(response) || (response.status != null && response.status !== "completed")) invalidSummary("missing completion");
+        if (incompleteItem || response.incomplete_details != null) invalidSummary("completion contains incomplete details");
+        const items = response.output ?? [];
+        if (!Array.isArray(items)) invalidSummary("invalid output");
+        // #2308: legacy gateways send anonymous text deltas and a final
+        // reasoning-only snapshot. An indexed message, in contrast, must
+        // belong to the completed output if that output is nonempty.
+        const inferred = indexed ? undefined : outputs.get(0);
+        const reasoningOnly = !json && inferred != null && !inferred.id && items.length > 0 &&
+            items.every(item => isSummaryPacket(item) && item.type === "reasoning");
+        // Without output_index, slot zero is provisional. A reasoning item
+        // may precede the message in the authoritative snapshot. Bind by ID
+        // when supplied, and by type only for an anonymous draft.
+        if (inferred && items.length > 1) {
+            const position = items.findIndex(item => isSummaryPacket(item) &&
+                (inferred.id ? item.id === inferred.id : (item.type || "message") === inferred.type));
+            if (position > 0) {
+                outputs.delete(0);
+                outputs.set(position, inferred);
+                if (inferred.id) indices.set(inferred.id, position);
+            }
+        }
+        const hasDraft = Array.from(outputs.values()).some(output => output.text?.trim() || output.parts.size);
+        let messages = "";
+        for (const [index, item] of items.entries()) {
+            checkSummaryItem(item);
+            if (item.status != null && item.status !== "completed") invalidSummary("incomplete output item");
+            const type = item.type || "message";
+            if (!reasoningOnly) bindOutput(index, item.id, type);
+            if (type === "message") messages += summaryMessageText(item);
+        }
+        if (reasoningOnly && response.output_text == null) return "";
+        // A nonempty final snapshot supersedes drafts, even when it omits
+        // the message. An omitted/empty output array may use assembled text.
+        const final = response.output_text ?? messages;
+        if (typeof final !== "string") invalidSummary("invalid output text");
+        if (!final.trim() && hasDraft && (items.length || response.output_text != null)) invalidSummary("missing final message");
+        return final;
+    }
+    if (json != null) {
+        if (!isSummaryPacket(json)) invalidSummary("invalid JSON response");
+        const recovery = checkStatus(json, json.type);
+        if (recovery !== undefined) return recovery;
+        if (typeof json.type === "string" && json.type.startsWith("response.") && json.type !== "response.completed") invalidSummary("nonterminal event");
+        return completedText(json.type === "response.completed" ? json.response : json);
+    }
+
+    let final: string | null | undefined;
+    let severed = false;
+    let lastSequence = -1;
+    let unreliableParts = false;
+    for (const { event, data } of bufferedSseEvents(text)) {
+        const raw = data.trim();
+        if (!raw) continue;
+        if (severed) invalidSummary("event after malformed SSE data");
+        if (raw === "[DONE]") {
+            if (final === undefined) invalidSummary("end marker before completion");
+            continue;
+        }
+        let frame: unknown;
+        try { frame = JSON.parse(raw); } catch {
+            // #780: only an unterminated fragment can be ignored after a
+            // complete snapshot. A second event or a named failure is fatal.
+            const declared = /"type"\s*:\s*"([^"]+)"/.exec(raw)?.[1];
+            // A single line ending terminates the data field. Only the next
+            // blank line dispatches the event, including on CR-only streams.
+            const tail = text.replace(/(?:\r\n|[\r\n])$/, "").trimEnd();
+            const boundary = /(?:\r\n|\r(?!\n)|\n){2}[ \t]*$/.test(text);
+            if (boundary || !tail.endsWith(raw) ||
+                (event && event !== "message" && event !== "response.output_text.delta") ||
+                (declared && declared !== "response.output_text.delta") || /"(?:error|refusal)"\s*:/.test(raw) ||
+                (final !== undefined && !final?.trim())) invalidSummary("malformed SSE data");
+            severed = true;
+            continue;
+        }
+        if (final !== undefined) invalidSummary("event after completion");
+        if (!isSummaryPacket(frame)) invalidSummary("invalid SSE object");
+        if (event && event !== "message" && frame.type && event !== frame.type) invalidSummary("contradictory event type");
+        const type = frame.type || event;
+        const part = frame.part;
+        if (part != null) checkSummaryPart(part);
+        if (type === "response.refusal.delta" || type === "response.refusal.done") invalidSummary("refused output");
+        const recovery = checkStatus(frame, type);
+        if (recovery !== undefined) {
+            final = recovery;
+            continue;
+        }
+        const seq = frame.sequence_number;
+        if (seq != null) {
+            if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 || (lastSequence >= 0 && seq !== lastSequence + 1)) unreliableParts = true;
+            else lastSequence = seq;
+        }
+        if (type === "response.completed") {
+            final = completedText(frame.response);
+        } else if (type === "response.output_item.added" || type === "response.output_item.done") {
+            const item = frame.item;
+            checkSummaryItem(item);
+            if (frame.item_id && item.id && frame.item_id !== item.id) invalidSummary("invalid item identity");
+            // An ID alone identifies the slot, not its type. Gateways may
+            // omit type even on a reasoning item that precedes a message.
+            const textContent = Array.isArray(item.content) && item.content.some(part => !part.type || part.type === "output_text");
+            const itemType = item.type || (textContent ? "message" : undefined);
+            const output = bindOutput(frame.output_index, item.id ?? frame.item_id, itemType);
+            if (type === "response.output_item.added") continue;
+            if (item.status === "incomplete") {
+                // A truncated message can precede response.incomplete, but
+                // must never be committed by response.completed.
+                incompleteItem = true;
+                continue;
+            }
+            if (item.status != null && item.status !== "completed") invalidSummary("incomplete output item");
+            if (!itemType && output.parts.size) unreliableParts = true;
+            if (itemType === "message") {
+                const value = summaryMessageText(item);
+                if (!value.trim() && output.parts.size) invalidSummary("completed message without text");
+                if (output.text != null && output.text !== value) invalidSummary("conflicting completed messages");
+                output.text = value;
+            }
+        } else if (type === "response.output_text.delta" || type === "response.output_text.done" ||
+            (type === "response.content_part.done" && part?.type === "output_text")) {
+            const output = bindOutput(frame.output_index, frame.item_id, "message");
+            const position = frame.content_index ?? 0;
+            if (typeof position !== "number" || !Number.isSafeInteger(position) || position < 0) invalidSummary("invalid content index");
+            const entry = output.parts.get(position) ?? { delta: "" };
+            if (type === "response.output_text.delta") {
+                if (typeof frame.delta !== "string" || entry.text != null || output.text != null) invalidSummary("invalid text delta");
+                entry.delta += frame.delta;
+            } else {
+                const value = type === "response.content_part.done" ? part?.text : frame.text;
+                if (typeof value !== "string") invalidSummary("invalid completed text");
+                // #780: some gateways reuse a content index for separate done
+                // parts. Only a full terminal snapshot resolves the ambiguity.
+                if (entry.text != null && entry.text !== value) unreliableParts = true;
+                entry.text = value;
+            }
+            output.parts.set(position, entry);
+        }
+    }
+    if (severed && final === undefined) return "";
+    if (final === undefined) invalidSummary("missing response.completed");
+    if (final === null || final) return final;
+    if (unreliableParts) invalidSummary("incomplete or conflicting text events");
+    return orderedSummary(outputs).map(output => output.text ?? orderedSummary(output.parts).map(part => part.text ?? part.delta).join("")).join("");
 }
 
 // #726: an HTTP-200 summarization body can still be a rejection — the upstream
@@ -1429,7 +1756,7 @@ function emptyCompletionDetail(json: Record<string, unknown>): string | null {
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 }
 
-async function summarizeRange(deps: PreflightDeps, content: string, startRef: string, endRef: string, lengthBudget?: number, systemOverride?: string): Promise<SummaryOutcome> {
+async function summarizeRange(deps: SummaryDeps, content: string, startRef: string, endRef: string, lengthBudget?: number, systemOverride?: string): Promise<SummaryOutcome> {
     // #1775: the cap used to be enforced only after the fact — an over-cap
     // assembly was discarded wholesale (the #1775 incident). Tell the model the
     // character budget up front so the first attempt already fits. Below
@@ -1451,77 +1778,95 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
         return result?.status === "success" ? { summary: result.summary, external: true }
             : { unusable: describeExternalSummaryFailure(batch), transient: false };
     }
-    // #626: the session remembers upstreams that require stream:true, so the
-    // extra 400 round-trip is paid at most once per session (persisted with
-    // the session metadata). #663: likewise, per URL+model, upstreams that
-    // reject the max_output_tokens parameter. Each capability is learned at
-    // most once (guarded below), so the compatibility retries are bounded:
-    // at most one extra attempt per capability, in either rejection order.
-    // #2133: compress.streamSummary forces SSE from the first attempt — the
-    // learn path below only sees 400 rejections of a NON-STREAMING attempt
-    // (#2494: any wording; originally just "stream … true") plus the 524/504
-    // first-hit timeout, which a gateway that cuts long non-streaming
-    // completions with a timeout status never produces as a 400. #2155: an
-    // explicit cascade FALSE (streamSummaryOff) opts the request out of SSE
-    // summaries entirely — all learn paths stay disarmed and a stale learned
-    // flag is ignored.
-    let stream = !deps.streamSummaryOff && (deps.session.metadata.preflightStreamSummary === true || deps.forceStreamSummary === true);
-    let includeMaxOutputTokens = !(deps.protocol === "responses" && hasLearnedNoMaxOutputTokens(deps));
+    // #626/#663: only learn SSE from a usable compatibility retry. An old
+    // session-wide flag cannot identify which Responses route accepted SSE.
+    const metadata = deps.session.metadata;
+    const route = deps.protocol === "responses"
+        ? "sha256:" + createHash("sha256").update(summaryRouteKey(deps)).digest("hex") : undefined;
+    const preferences = metadata.preflightStreamSummaryByRoute as Record<string, unknown> | undefined;
+    const learned = route ? preferences?.[route] === true : metadata.preflightStreamSummary === true;
+    const mode: SummaryMode = {
+        stream: !deps.streamSummaryOff && (learned || deps.forceStreamSummary === true),
+        includeMaxOutputTokens: !(route && hasLearnedNoMaxOutputTokens(deps)),
+        probing: false, sent: 0, limit: replayMaxAttempts(),
+    };
+    let learnStream = false;
     for (;;) {
         try {
-            return await requestSummary(deps, system, content, stream, includeMaxOutputTokens);
+            const result = await requestSummary(deps, system, content, mode);
+            if (route && learnStream && "summary" in result && !deps.signal?.aborted) {
+                const existing = metadata.preflightStreamSummaryByRoute;
+                const valid = existing && typeof existing === "object" && !Array.isArray(existing);
+                metadata.preflightStreamSummaryByRoute = { ...(valid ? existing : {}), [route]: true };
+            }
+            return result;
         } catch (err) {
-            if (err instanceof UpstreamHttpError && !stream && !deps.streamSummaryOff && (err.status === 524 || err.status === 504)) {
-                // #2155 D3: first-hit learn — the non-streaming summary call
-                // timed out at the gateway. Flip this session to SSE summaries
-                // (persisted, same slot as the #626/#2133 learn) and retry once;
-                // the streaming attempt itself keeps normal transient retry
-                // semantics inside requestSummaryBody.
-                deps.session.metadata.preflightStreamSummary = true;
-                stream = true;
-                deps.log("info", `[preflight] non-streaming summary timed out at the gateway (HTTP ${err.status}); retrying with SSE (learned for this session, #2155)`);
+            deps.signal?.throwIfAborted();
+            const status = err instanceof UpstreamHttpError ? err.status : undefined;
+            const rejection = err instanceof ResponsesClientError ? err.rejection : undefined;
+            if (rejection === "size" || status === 413) throw err;
+            // #663: adapt the parameter independently of the transport. Once
+            // a socket probe starts it can only spend the remaining attempts.
+            if (rejection === "max_output_tokens" && mode.includeMaxOutputTokens && (!mode.probing || mode.sent < mode.limit)) {
+                rememberNoMaxOutputTokens(deps);
+                mode.includeMaxOutputTokens = false;
+                deps.log("info", "[preflight] upstream rejects max_output_tokens for summaries; retrying without it");
                 continue;
             }
-            if (err instanceof SummaryTransportError && !stream && !deps.streamSummaryOff && deps.protocol !== "google" && err.code === UPSTREAM_FIRST_BYTE_TIMEOUT_CODE) {
-                // Non-streaming summary hit a tightened first-byte budget while
-                // buffering the full completion; flip the session to SSE so
-                // streaming headers/deltas arrive before the phase-1 budget.
-                deps.session.metadata.preflightStreamSummary = true;
-                stream = true;
-                deps.log("info", `[preflight] non-streaming summary timed out before first byte (${err.message}); retrying with SSE (learned for this session)`);
-                continue;
+            if (mode.probing) {
+                if (err instanceof SummaryTransportError) throw new SummaryRequestFailure(err.message, undefined, err.retryable);
+                if (err instanceof UpstreamHttpError) {
+                    const retryable = !isCredentialShapeRejection(err.status, err.body) && isTransientSummaryError(err);
+                    throw new SummaryRequestFailure("summary request failed after a slow socket (HTTP " + err.status + ")", err.status, retryable);
+                }
+                throw err;
             }
-            if (err instanceof UpstreamHttpError && err.status === 400) {
-                let adapted = false;
-                const paramRejected = deps.protocol === "responses" && includeMaxOutputTokens && MAX_OUTPUT_TOKENS_REJECTED_RE.test(err.body);
-                // #2494: probe on ANY wording (see STREAM_REQUIRED_RE note) —
-                // except when the 400 has an identified specific cause (the
-                // max_output_tokens parameter below): then the correct
-                // single-variable adaptation is dropping the param and keeping
-                // the transport, and if the upstream ALSO mandates streaming
-                // its next 400 triggers the probe. Also excluded: the Google
-                // wire, whose summary payload carries no stream field
-                // (:streamGenerateContent always streams), so the probe would
-                // only repeat the identical request.
-                if (!stream && !deps.streamSummaryOff && deps.protocol !== "google" && !paramRejected) {
-                    deps.session.metadata.preflightStreamSummary = true;
-                    stream = true;
-                    adapted = true;
-                    deps.log("info", STREAM_REQUIRED_RE.test(err.body)
-                        ? "[preflight] upstream requires stream for summaries; retrying with SSE (learned for this session)"
-                        : "[preflight] non-streaming summary rejected with HTTP 400; probing once with SSE — upstream likely requires streaming (learned for this session, #2494)");
-                }
-                if (paramRejected) {
-                    rememberNoMaxOutputTokens(deps);
-                    includeMaxOutputTokens = false;
-                    adapted = true;
-                    deps.log("info", `[preflight] upstream rejects max_output_tokens for summaries (model=${deps.model}); retrying without it (learned for this session+upstream+model)`);
-                }
-                if (adapted) continue;
+            // A rejected parameter or an exhausted retry budget cannot be
+            // fixed by switching to SSE or by halving the same input.
+            if (rejection !== undefined) {
+                throw new SummaryRequestFailure(summaryRejectionDetail(status), status, rejection === "transient");
+            }
+            // #2155/#2494: retain the normal gateway/first-byte and generic
+            // HTTP 400 compatibility retry, with its usual per-mode budget.
+            const firstByte = err instanceof SummaryTransportError && err.code === UPSTREAM_FIRST_BYTE_TIMEOUT_CODE;
+            const gateway = status === 504 || status === 524;
+            if (!mode.stream && !deps.streamSummaryOff && (gateway || (deps.protocol !== "google" && (firstByte || status === 400)))) {
+                if (route) learnStream = true;
+                else metadata.preflightStreamSummary = true;
+                mode.stream = true;
+                const reason = firstByte ? "first byte timeout" : err instanceof UpstreamHttpError && STREAM_REQUIRED_RE.test(err.body)
+                    ? "stream required" : "HTTP " + status;
+                deps.log("info", "[preflight] non-streaming summary failed (" + reason + "); retrying with SSE");
+                continue;
             }
             throw err;
         }
     }
+}
+
+interface SummaryMode {
+    stream: boolean;
+    includeMaxOutputTokens: boolean;
+    probing: boolean;
+    sent: number;
+    limit: number;
+}
+
+const SUMMARY_CLIENT_ERRORS = new Set([400, 401, 403, 404, 422]);
+
+// Carry the verdict through retries and both shrinking paths. Even an
+// unclassified 400 has already excluded unrelated metadata from retry hints.
+class ResponsesClientError extends UpstreamHttpError {
+    readonly rejection?: SummaryRejection;
+
+    constructor(status: number, body: string, attempts: number) {
+        super(status, body, attempts);
+        this.rejection = summaryRejection(status, body);
+    }
+}
+
+function isTransientSummaryError(err: UpstreamHttpError): boolean {
+    return err instanceof ResponsesClientError ? err.rejection === "transient" : isTransientUpstreamError(err.status, err.body);
 }
 
 // In-loop retry set — parity with the main model-request path's fail-fast
@@ -1561,31 +1906,32 @@ class SummaryTransportError extends Error {
     }
 }
 
-async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boolean): Promise<string> {
-    // #5904: log the upstream's origin+path (never the query — it can carry
-    // signed credentials) so progress lines stay greppable per-endpoint.
+async function requestSummaryBody(deps: SummaryDeps, payload: Record<string, unknown>, mode: SummaryMode): Promise<string> {
+    let body = JSON.stringify(payload);
+    // #5904: avoid logging query parameters from signed URLs.
     const safeUpstreamLabel = (raw: string): string => {
         try { const u = new URL(raw); return u.origin + u.pathname; } catch { return "upstream"; }
     };
-    const maxAttempts = replayMaxAttempts();
-    for (let attempt = 1; ; attempt++) {
+    const maxAttempts = mode.limit;
+    for (let attempt = mode.probing ? mode.sent + 1 : 1; ; attempt++) {
+        // A zero-backoff retry can outrun a sibling parsing a response in
+        // this same turn. Let settled workers publish their verdict first.
+        // The guard is not passed to fetch: in-flight successes can commit.
+        if (deps.stopRetries && mode.sent > 0) await new Promise<void>(resolve => setImmediate(resolve));
         deps.signal?.throwIfAborted();
+        deps.stopRetries?.throwIfAborted();
+        mode.sent++;
         let clearTimer: (() => void) | undefined;
-        let stage: "request" | "response body" = "request";
+        let status: number | undefined;
         let retryDetail: string;
         const sentAt = Date.now();
-        // #5904: a summary attempt could previously wedge between "sent" and
-        // "answered" with NO log line at all — a 5-minute silent hang was
-        // indistinguishable from a slow prefill. Emit send/receive progress so
-        // log timelines show exactly which attempt is in flight and for how long.
+        const stream = mode.stream;
+        let started: number | undefined;
         deps.log("info", `[preflight] summary attempt ${attempt}/${maxAttempts} sent (${body.length}b, stream=${stream}) → ${safeUpstreamLabel(deps.url)}`);
         try {
-            // #3226: build the header set first so a signed lane can re-sign over
-            // the summary's OWN bytes — forwarding the inbound signature verbatim
-            // (it covers the original request body) makes the gateway reject the
-            // summary call with 401 body-hash-mismatch and kill compression.
-            const outHeaders = { "content-type": "application/json", ...summaryHeaders(deps) };
+            const outHeaders = summaryHeaders(deps, stream);
             deps.resign?.(outHeaders, body);
+            started = performance.now();
             const result = await fetchWithTimeout(deps.url, {
                 method: "POST",
                 headers: outHeaders,
@@ -1593,39 +1939,44 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
                 dispatcher: proxyDispatcher(deps.proxyUrl),
             }, undefined, deps.signal);
             clearTimer = result.clearTimer;
-            stage = "response body";
+            status = result.response.status;
             deps.log("info", `[preflight] summary attempt ${attempt} headers received (${result.response.status}) after ${Date.now() - sentAt}ms`);
-            const text = await result.response.text();
+            const text = deps.protocol === "responses"
+                ? new TextDecoder("utf-8", { fatal: true }).decode(await result.response.arrayBuffer())
+                : await result.response.text();
             deps.signal?.throwIfAborted();
-            if (!result.response.ok) throw new UpstreamHttpError(result.response.status, text, attempt);
+            if (deps.protocol === "responses" && SUMMARY_CLIENT_ERRORS.has(status)) throw new ResponsesClientError(status, text, attempt);
+            if (!result.response.ok) throw new UpstreamHttpError(status, text, attempt);
             return text;
         } catch (err) {
             deps.signal?.throwIfAborted();
-            const failure = err instanceof UpstreamHttpError ? err : new SummaryTransportError(stage, err, attempt);
-            // #2155 D3: a gateway timeout (Cloudflare 524 / 504) on a
-            // NON-STREAMING summary must not burn the replay budget — each
-            // identical retry just waits out another ~100s edge timeout. Surface
-            // it immediately; summarizeRange learns SSE for the session and
-            // retries once with stream:true (the #2133 self-learn semantics,
-            // extended beyond the 400 "stream required" shape). Streaming
-            // attempts keep the normal transient replay below.
-            if (failure instanceof UpstreamHttpError && !stream && !deps.streamSummaryOff && (failure.status === 524 || failure.status === 504)) {
-                throw failure;
+            if (err instanceof SummaryRequestFailure) throw err;
+            const stage = status === undefined ? "request" : "response body";
+            let failure = err instanceof UpstreamHttpError ? err : new SummaryTransportError(stage, err, attempt);
+            if (deps.protocol === "responses" && status !== undefined && failure instanceof SummaryTransportError) {
+                // Keep known rejections. A 5xx body abort already spent the idle
+                // budget, so neither replay nor negotiate SSE on its status.
+                if (SUMMARY_CLIENT_ERRORS.has(status) || (status >= 500 && failure.aborted)) {
+                    throw new SummaryRequestFailure("summary HTTP " + status + " with interrupted error body", status);
+                }
+                if (err instanceof TypeError && "code" in err && err.code === "ERR_ENCODING_INVALID_ENCODED_DATA" && status < 300) {
+                    throw new SummaryRequestFailure("invalid UTF-8 in Responses summary", undefined, true);
+                }
+                if (status === 413 || isTransientUpstreamError(status, "")) failure = new UpstreamHttpError(status, "", attempt);
             }
-            if (failure instanceof SummaryTransportError && !stream && !deps.streamSummaryOff && deps.protocol !== "google" && failure.code === UPSTREAM_FIRST_BYTE_TIMEOUT_CODE) {
-                throw failure;
+            // #2155: surface gateway timeouts immediately to the normal SSE
+            // compatibility path. After a probe there is no new mode budget.
+            if (!mode.probing && !stream && !deps.streamSummaryOff) {
+                if (failure instanceof UpstreamHttpError && (failure.status === 524 || failure.status === 504)) throw failure;
+                if (failure instanceof SummaryTransportError && deps.protocol !== "google" && failure.code === UPSTREAM_FIRST_BYTE_TIMEOUT_CODE) throw failure;
             }
-            // #2189: retrying the identical shape cannot succeed — name it and fail fast.
-            const shapeRejection = failure instanceof UpstreamHttpError
-                && isCredentialShapeRejection(failure.status, failure.body);
+            const shapeRejection = failure instanceof UpstreamHttpError && isCredentialShapeRejection(failure.status, failure.body);
             if (shapeRejection) {
                 deps.log("warn", `[preflight] summary rejected with HTTP 429 rate_limit_error "Error" — suspected credential-shape rejection rather than a rate limit (upstream requires a request attribute missing from this summary call, e.g. the client's billing-attribution system block; #2189); not retrying`);
             }
-            const retryable = shapeRejection
-                ? false
-                : failure instanceof UpstreamHttpError
-                    ? isTransientUpstreamError(failure.status, failure.body)
-                    : failure.retryable;
+            const rejectedProbe = mode.probing && stream && failure instanceof ResponsesClientError && failure.rejection === "stream";
+            const retryable = !shapeRejection && (rejectedProbe || (failure instanceof UpstreamHttpError
+                ? isTransientSummaryError(failure) : failure.retryable));
             if (!retryable || attempt >= maxAttempts) {
                 if (failure instanceof UpstreamHttpError && failure.status >= 400 && failure.status < 500) {
                     dumpSummaryRejection(failure.status, deps.session.id, body, failure.body);
@@ -1633,6 +1984,21 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
                 deps.log("error", `[preflight] summary failed permanently after ${attempt} attempt${attempt === 1 ? "" : "s"} (${Date.now() - sentAt}ms): ${failure.message}`);
                 throw failure;
             }
+            // A long wait with no headers can mean the gateway buffered a
+            // whole JSON completion. Spend one existing retry on SSE. Never
+            // teach this heuristic to the session or reset the retry budget.
+            if (!mode.probing && !stream && !deps.streamSummaryOff && !deps.v1Meta &&
+                deps.protocol === "responses" && status === undefined && failure instanceof SummaryTransportError &&
+                failure.code === "UND_ERR_SOCKET" && started !== undefined && performance.now() - started >= 60_000) {
+                if (mode.sent >= maxAttempts) throw failure;
+                attempt = mode.sent;
+                mode.probing = true;
+                mode.stream = true;
+                deps.log("info", "[preflight] no headers for 60s before socket close; using the next retry for SSE");
+            } else if (rejectedProbe) {
+                mode.stream = false;
+            }
+            if (stream !== mode.stream) body = JSON.stringify({ ...payload, stream: mode.stream });
             retryDetail = failure instanceof UpstreamHttpError ? `HTTP ${failure.status}` : failure.message;
         } finally {
             clearTimer?.();
@@ -1660,10 +2026,11 @@ function wrapV1SummaryPayload(payload: Record<string, unknown>, meta: Record<str
     return wrapV1Internal(payload, cleanMeta);
 }
 
-async function requestSummary(deps: PreflightDeps, system: string, content: string, stream: boolean, includeMaxOutputTokens: boolean): Promise<SummaryOutcome> {
+async function requestSummary(deps: SummaryDeps, system: string, content: string, mode: SummaryMode): Promise<SummaryOutcome> {
+    const { stream, includeMaxOutputTokens } = mode;
     const rawPayload = summaryPayload(deps.protocol, deps.model, system, content, stream, includeMaxOutputTokens, safeHost(deps.url), deps.config.modelContextLimit, deps.billingBlock, isCodexClient(deps.headers));
     const wirePayload = deps.v1Meta ? wrapV1SummaryPayload(rawPayload, deps.v1Meta) : rawPayload;
-    const text = await requestSummaryBody(deps, JSON.stringify(wirePayload), stream);
+    const text = await requestSummaryBody(deps, wirePayload, mode);
     let json: unknown;
     try {
         json = JSON.parse(text);
@@ -1674,11 +2041,23 @@ async function requestSummary(deps: PreflightDeps, system: string, content: stri
     // stream:true call with plain JSON — accept either shape, and likewise for
     // a non-stream call answered with SSE (#829).
     const sseBody = SSE_DATA_LINE_RE.test(text);
-    const summary = (json && typeof json === "object"
-        ? extractSummaryText(deps.protocol, json as Record<string, unknown>)
-        : stream || sseBody
-            ? extractSummaryFromSse(deps.protocol, text)
-            : "").trim();
+    let summary: string;
+    if (deps.protocol === "responses") {
+        const parsed = parseResponsesSummary(text, json);
+        if (parsed === null) {
+            const unusable = diagnoseEmptySummary(text, json);
+            deps.log("warn", "[preflight] summary too short: " + unusable);
+            return { unusable, transient: false };
+        }
+        summary = parsed.trim();
+        if (mode.probing && summary.length < MIN_SUMMARY_CHARS) {
+            throw new SummaryRequestFailure("upstream returned a short summary during the SSE retry", undefined, true);
+        }
+    } else {
+        summary = (json && typeof json === "object"
+            ? extractSummaryText(deps.protocol, json as Record<string, unknown>)
+            : stream || sseBody ? extractSummaryFromSse(deps.protocol, text) : "").trim();
+    }
     if (!json && !stream && !sseBody) {
         deps.log("warn", `[preflight] summary response was not JSON: ${text.slice(0, 200)}`);
     }
@@ -2060,6 +2439,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // attempts keeps the #2662 no-backoff path intact.
     let poolQueueDrop = false;
     const triedKeys = new Set<string>();
+    let requestFailure: PreflightFailure | undefined;
     // #1993 parity, across rounds, for the fresh parallel lane: a summary call
     // rejected with a hard 400/413 means the full-size span will keep being
     // rejected — the serial walk retries the two halves within its own round
@@ -2305,6 +2685,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             try {
                 outcome = await summarizeRange(deps, content, first.blockId, last.blockId, undefined, system);
             } catch (error) {
+                if (error instanceof SummaryRequestFailure) failure = error.failure;
                 // #2952 review: a thrown summary error (network/relay) must stop
                 // recovery like the normal path does, not escape to the caller.
                 // #3226: an UpstreamHttpError carries the upstream body — surface a
@@ -2492,6 +2873,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             break;
         }
+        // A dispatched sibling may have restored fit. Stop after the normal
+        // measurement above, before scheduling any more summaries.
+        if (requestFailure) break;
         // #847: drop sub-minimum ranges at list level too — every chunk of a
         // sub-min range fails the apply-side gate, so walking them only burns
         // rounds and misreports "N viable ranges tried"; with them gone the
@@ -3143,6 +3527,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                             if (laneFailure === undefined || f === ABORTED_FAILURE) laneFailure = f;
                         };
                         type FreshOutcome = { candidate?: string; reason?: string };
+                        const stopRetries = new AbortController();
+                        const freshDeps: SummaryDeps = { ...deps, stopRetries: stopRetries.signal };
                         const outcomes = await Promise.all(freshNoms.map(async (nom): Promise<FreshOutcome> => {
                             // #1775: spread maxSummaryLength across the chunks so
                             // each call carries a per-chunk character ceiling.
@@ -3151,11 +3537,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 : undefined;
                             const partTexts: string[] = [];
                             for (const chunk of nom.chunks) {
+                                if (requestFailure) return { reason: requestFailure.detail };
                                 if (summaryCalls >= summaryBudget) { budgetHit = true; break; }
                                 if (deps.signal?.aborted) return { reason: "client aborted" };
                                 summaryCalls += 1;
                                 try {
-                                    let part = await summarizeRange(deps, chunk, nom.startRef, nom.endRef, perChunkBudget);
+                                    let part = await summarizeRange(freshDeps, chunk, nom.startRef, nom.endRef, perChunkBudget);
                                     let transientTries = 0;
                                     while (
                                         "unusable" in part && part.transient &&
@@ -3168,8 +3555,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                         transientRetryBudget -= 1;
                                         const delayMs = replayBackoffMs(transientTries);
                                         await sleep(delayMs, deps.signal);
+                                        if (requestFailure) return { reason: "summary request failed in another range" };
                                         summaryCalls += 1;
-                                        part = await summarizeRange(deps, chunk, nom.startRef, nom.endRef, perChunkBudget);
+                                        part = await summarizeRange(freshDeps, chunk, nom.startRef, nom.endRef, perChunkBudget);
                                     }
                                     if ("unusable" in part) {
                                         if (part.deterministic) {
@@ -3189,9 +3577,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 } catch (err) {
                                     if (deps.signal?.aborted) {
                                         laneFailure = ABORTED_FAILURE;
+                                    } else if (err instanceof SummaryRequestFailure) {
+                                        requestFailure ??= err.failure;
+                                        stopRetries.abort(err);
+                                        return { reason: requestFailure.detail };
                                     } else if (err instanceof UpstreamHttpError) {
                                         // #1993/#2189 parity with the walk's catch:
-                                        const transient = isTransientUpstreamError(err.status, err.body);
+                                        const transient = isTransientSummaryError(err);
                                         const shapeRejection = isCredentialShapeRejection(err.status, err.body);
                                         const bodySnippet = safePrefix(err.body.trim(), 200);
                                         setLaneFailure({
@@ -3293,15 +3685,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 deps.log("warn", `[preflight] fresh-parallel range ${nom.skipKey} not folded this round (${out.reason}) — re-nominated next round, walk takes over only if this lane commits nothing`);
                                 continue;
                             }
-                            commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.effectiveMessageIds, false, nom.targetKey);
-                            committed += 1;
+                            if (commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.effectiveMessageIds, false, nom.targetKey)) committed += 1;
                         }
-                        // A successful commit cleared any stale verdict via
-                        // commitFold's #1993 reset; nothing more to do here —
-                        // see the pre-commit assignment above for the walk-
-                        // parity reasoning.
-                        void committed;
+                        // A committed sibling is measured before the request
+                        // failure becomes final. Never retry it serially.
                         deps.log("info", `[preflight] fresh-parallel fold: ${committed}/${freshNoms.length} range(s) committed in ${Date.now() - startedAt}ms (${freshReservedCalls} concurrent in-model summarization call(s))`);
+                        if (requestFailure) {
+                            failure = requestFailure;
+                            if (committed > 0) continue;
+                            break;
+                        }
                     }
                 }
         }
@@ -3627,11 +4020,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                             }
                         }
                     } catch (err) {
+                        if (err instanceof SummaryRequestFailure) {
+                            failure = err.failure;
+                            deps.log("warn", "[preflight] " + err.message);
+                            break;
+                        }
                         if (err instanceof UpstreamHttpError) {
                             // #1993: the rejection body is the only evidence for WHY the
                             // upstream said no — log it the way the main paths already do
                             // and carry a bounded snippet into the client-visible detail.
-                            const transient = isTransientUpstreamError(err.status, err.body);
+                            const transient = isTransientSummaryError(err);
                             const shapeRejection = isCredentialShapeRejection(err.status, err.body);
                             const bodySnippet = safePrefix(err.body.trim(), 200);
                             failure = {
@@ -3767,7 +4165,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             tierRecoveryAttempted = true;
             const rec = await attemptTierRecovery();
             deps.log("info", `[preflight] tier-distillation recovery finished: ${rec.recovered ? "recovered" : "not recovered"}; ${rec.callsUsed} summary call(s), net ~${rec.netSaved} tok saved (#2952)`);
-            if (!rec.recovered) {
+            if (!rec.recovered && !failure) {
                 failure = { kind: "exhausted", detail: rec.honestDetail };
             }
         }

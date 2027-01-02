@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// #9568: built-in preflight runs on the non-egress path.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // One attempt per failed summary call so the 524 repro fails fast instead of
 // burning the default replay budget against the fake gateway.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
@@ -179,7 +182,7 @@ test("e2e #2133 (global config ON): 524 gateway → SSE forced first-shot, fold 
         // error-driven marker, distinct from the config-forced mode).
         const sess = listSessions().find((s) => s.id.includes("s2133-on-1"));
         assert.ok(sess, "session recorded");
-        assert.equal(sess?.metadata?.preflightStreamSummary, undefined, "no error-driven learning needed under the config-forced mode");
+        assert.equal(sess?.metadata?.preflightStreamSummaryByRoute, undefined, "no error-driven learning needed under the config-forced mode");
     } finally {
         await closeAll([proxy, upstream]);
     }
@@ -272,7 +275,7 @@ test("e2e #2133 (per-provider scope): only the route carrying compress.streamSum
 
 test("e2e #2155/#2133 (stale learned flag): explicit OFF ignores a flag learned under the unset default", async () => {
     // The disclosed opt-out contract has a third clause beyond the two learn
-    // paths: an ALREADY-learned metadata.preflightStreamSummary (acquired under
+    // paths: an ALREADY-learned stream preference (acquired under
     // the #2155 first-hit default while the cascade was unset) must be inert
     // once the operator sets an explicit streamSummary:false on the route. The
     // flag is seeded directly on the live session to simulate that prior
@@ -304,8 +307,10 @@ test("e2e #2155/#2133 (stale learned flag): explicit OFF ignores a flag learned 
 
         const sess = listSessions().find((s) => s.id.includes("s2155-stale-flag"));
         assert.ok(sess, "session recorded by the warmup");
-        assert.equal(sess?.metadata?.preflightStreamSummary, undefined, "no flag before seeding");
-        sess!.metadata.preflightStreamSummary = true;
+        const route = "http://127.0.0.1:" + upstreamPort + "/responses\0gpt-6-astra";
+        const key = "sha256:" + createHash("sha256").update(route).digest("hex");
+        assert.equal(sess.metadata.preflightStreamSummaryByRoute, undefined, "no flag before seeding");
+        sess.metadata.preflightStreamSummaryByRoute = { [key]: true };
         // Identity-fast-path guard: the warmup settles a genuine same-origin
         // usage baseline, which alone would open the trusted fast path and
         // forward the over-window payload. This pin targets the explicit-OFF
@@ -323,7 +328,7 @@ test("e2e #2155/#2133 (stale learned flag): explicit OFF ignores a flag learned 
             `explicit OFF keeps every attempt non-stream even with a learned flag, got ${JSON.stringify(calls)}`,
         );
         assert.equal(forwardBodies.length, forwardedAfterWarmup, "the over-window payload was never forwarded (its preflight failed)");
-        assert.equal(sess?.metadata?.preflightStreamSummary, true, "the opt-out leaves the stale flag set but inert");
+        assert.deepEqual(sess.metadata.preflightStreamSummaryByRoute, { [key]: true }, "the opt-out leaves the stale flag set but inert");
     } finally {
         await closeAll([proxy, upstream]);
     }

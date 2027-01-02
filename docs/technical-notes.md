@@ -390,16 +390,20 @@ bypass and side lanes never earn credit):
   `SELF_HEAL_SUPPRESS_CAP_MS` (10 min) wall-clock after arming — re-arming
   then costs a fresh full `SELF_HEAL_WINDOW` of idle rounds. Recovery: any
   compression reduction or bili tool use lifts the suppression early.
-- **D3 gateway-killed summaries** — a **non-streaming** preflight summary that
-  dies with HTTP 524/504 (Cloudflare class) is not retried in place (the old
-  transient-retry path burned ~100 s per attempt against a dead gateway);
-  instead the session learns `metadata.preflightStreamSummary = true` on the
-  **first** hit and the summary is re-requested as SSE — the same learned
-  store as the manual `compress.streamSummary` knob (#2133), auto-armed.
-  The cascade is honored in both directions: an explicit `streamSummary:
-  false` anywhere (global → provider → model) is the operator's opt-out —
-  neither learn path arms and a stale learned flag is ignored
-  (`streamSummaryOff` in `PreflightDeps`).
+- **D3 summary transport recovery** — a non-streaming HTTP 504/524 can
+  switch preflight to SSE. Responses also negotiates streaming on a first-byte
+  timeout or a generic HTTP 400 after checking for specific rejections. A
+  usable retry stores a preference in `metadata.preflightStreamSummaryByRoute`
+  under a hash of the URL and model. Other protocols keep the session-wide
+  `metadata.preflightStreamSummary` preference. The resolved
+  `compress.streamSummary` setting takes precedence. True streams immediately,
+  false disables automatic switching and ignores learned preferences.
+- For built-in Responses summaries, a socket close (`UND_ERR_SOCKET`) after
+  at least 60 seconds without headers can spend the next existing attempt on
+  SSE. This probe shares the retry budget and does not train a preference.
+  A complete JSON reply or a valid SSE completion takes precedence over draft
+  text. A refusal, conflicting terminal or interrupted stream cannot commit
+  partial output. Explicit input-length limits retain the range reduction path.
 
 Observability: `session.metadata.selfHeal = { detected, action, since }` is
 exposed in `/__bili/sessions`, badged in the web UI ("heal"), and every

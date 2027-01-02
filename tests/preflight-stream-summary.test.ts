@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// #9568: built-in preflight runs on the non-egress path.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // Fail fast on 4xx retries so the #626 learn path exercises immediately
 // instead of burning the default replay attempts.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
@@ -154,10 +157,12 @@ test("e2e #626 (Responses, delta SSE): stream-only upstream → learn on 400, su
         const forwardBodies = calls.filter((c) => !c.summary).length;
         assert.ok(forwardBodies >= 1, "the folded payload was forwarded");
 
-        // Learned: metadata carries the sticky flag.
+        // Responses persists the preference only for this URL and model.
         const sess = listSessions().find((s) => s.id.includes("s626-resp-1"));
         assert.ok(sess, "session recorded");
-        assert.equal(sess?.metadata?.preflightStreamSummary, true, "stream preference learned on the session");
+        const route = "http://127.0.0.1:" + upstreamPort + "/responses\0gpt-6-astra";
+        const key = "sha256:" + createHash("sha256").update(route).digest("hex");
+        assert.deepEqual(sess.metadata.preflightStreamSummaryByRoute, { [key]: true });
 
         // Second preflight on the same session: stream first-shot — no more
         // non-stream 400 round-trips.
@@ -209,6 +214,28 @@ test("e2e #626 (Responses, completed-only SSE): summary extracted from response.
             void Promise.allSettled([once(proxy, "close"), once(upstream, "close")]).then(() => resolve(), reject);
         });
     }
+});
+
+test("e2e #9568: the same over-window Responses turn skips summaries under egress authority", async t => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    t.after(() => { process.env.BILI_ROLLOUT_EGRESS_PLANE = "0"; });
+    const calls: Call[] = [];
+    const upstream = makeResponsesUpstream(calls, false);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    t.after(() => { proxy.close(); proxy.closeAllConnections(); });
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const response = await driveResponsesPreflight(proxyPort, upstreamPort, "s9568-egress", calls);
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.deepEqual(calls, [{ stream: true, summary: false }]);
+    const session = listSessions().find(s => s.id.includes("s9568-egress"));
+    assert.equal(session?.metadata.egressAuthority, true);
+    assert.equal(session?.metadata.preflightStreamSummaryByRoute, undefined);
 });
 
 // Anthropic-flavored variant: same learn-and-retry on /v1/messages.
