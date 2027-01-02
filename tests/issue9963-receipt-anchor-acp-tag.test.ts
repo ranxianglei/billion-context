@@ -39,6 +39,7 @@ import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { bookEgressCompressFold } from "../src/egress-fold-booking.ts";
+import { probeIncrResend, assembleIncrementalView } from "../src/server/egress-incremental.ts";
 import type { Session } from "../src/session.ts";
 
 setRegistryForTest({});
@@ -171,4 +172,74 @@ test("#9963: the plugin channel (skipCarrierBooking) books no carrier and return
     const view = s.st.egressStateView(s.sid);
     const carriers = view.filter((r) => (r.msgid ?? "").startsWith("acp_summary_"));
     assert.equal(carriers.length, 0, "the plugin channel lands no carrier row");
+});
+
+test("#9963 e2e: the stamped receipt anchor, carried by an INTERRUPTED-turn client, is SERVED at the gate (warn) — the pre-fix dead/500 anchor path is gone", { timeout: 60_000 }, () => {
+    const s = setup("s-9963-e2e");
+    // 1. Real fold through the real booking chain → the receipt stamped with the
+    //    carrier anchor (<bili-anchor rid=N> + acp tag sharing rid N).
+    const receipt = bookEgressCompressFold({
+        session: s.session,
+        foldSrc: s.foldSrc,
+        fold: s.fold,
+        receiptText: "folded receipt 9963 e2e",
+    });
+    const m = STAMP_RE.exec(receipt);
+    assert.ok(m, "the receipt must be stamped with the carrier anchor");
+    const carrierRid = Number(m[1]);
+
+    // 2. The carrier rid is a LIVE ledger row in the real store — this is exactly
+    //    the property the pre-fold dead anchor lacked (and that hard-500'd).
+    const view = s.st.egressStateView(s.sid);
+    assert.ok(view.some((r) => r.rid === carrierRid), "the carrier rid is a live ledger row");
+
+    // 3. INTERRUPTED turn: the last anchor the server ISSUED (ext = EGRESS_LAST_ANCHOR_KEY,
+    //    written only by save() on the last booked reply) sits BELOW the carrier — the
+    //    fold's turn was interrupted before save() could issue a reply anchor above it.
+    //    So the client's receipt anchor (carrierRid) is AHEAD of ext. Pre-fix this AHEAD
+    //    arm hard-500'd ("stale anchor"); now it must serve. (This harness records every
+    //    row dir=req, so the highest ledger row below the carrier stands in for that
+    //    issued anchor — the gate only compares rid magnitudes.)
+    const ridsBelow = view
+        .filter((r) => typeof r.rid === "number" && r.rid < carrierRid)
+        .map((r) => r.rid as number);
+    assert.ok(ridsBelow.length > 0, "there is a ledger row below the carrier to act as the issued anchor");
+    const ext = Math.max(...ridsBelow);
+    assert.ok(ext < carrierRid, "the issued anchor sits below the carrier (the interrupted-turn precondition)");
+
+    // 4. The client body: the stamped receipt (carrying the anchor) is the LAST element —
+    //    the turn was interrupted right after the compress receipt. openai wire; the probe
+    //    accepts a receipt anchor on a role:"tool" message (#9076).
+    const body = JSON.stringify({
+        model: "test-model",
+        messages: [
+            { role: "system", content: "SYS-9963" },
+            { role: "user", content: "u1 " + "A".repeat(50) },
+            { role: "tool", tool_call_id: "call_compress", content: receipt },
+        ],
+    });
+
+    // 5. The REAL probe locates the anchor on the receipt.
+    const probe = probeIncrResend({ gate: { protocol: "openai", pfOwned: false, responsesCompact: false }, bodyText: body, gateOn: true });
+    assert.ok(probe !== null, "the probe accepts the receipt anchor");
+    assert.equal(probe.hit.anchorRid, carrierRid, "the probe locates the receipt's carrier anchor");
+
+    // 6. assembleIncrementalView against the REAL store with ext below the carrier.
+    //    Pre-fix: the AHEAD arm threw IncrementalResendError (500) → deadlock. Now: warn + serve.
+    const logs: string[] = [];
+    const v = assembleIncrementalView({
+        hit: probe.hit,
+        st: s.st,
+        sessionId: s.sid,
+        log: (_lvl, msg) => { logs.push(msg); },
+        lastAnchorRid: ext,
+    });
+    assert.ok(v !== null, "the ahead-but-live receipt anchor is SERVED (warn), NOT a hard 500 (#9963)");
+    assert.equal(v.reconcile, false, "ahead does not reconcile (reconcile stays behind-only)");
+    assert.ok(logs.some((msg) => msg.includes("AHEAD") && msg.includes("warn")), "the ahead arm logs loudly (rule 0 observability)");
+    //    The seed (what the model is re-fed) is rebuilt from the ledger up to the carrier,
+    //    so it carries the folded summary — the model is not blind to its own fold.
+    assert.ok(v.seedCount >= 1, "the seed is non-empty");
+    const seedText = v.seed.map((msg) => (typeof (msg as { text?: unknown }).text === "string" ? (msg as { text: string }).text : "")).join("\n");
+    assert.ok(seedText.includes("Folded summary"), "the seed carries the folded summary (the carrier)");
 });
