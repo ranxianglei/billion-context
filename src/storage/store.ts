@@ -3259,6 +3259,38 @@ export class UnifiedStore {
         return birth !== undefined;
     }
 
+    /** #10137: the fold retire ranges ([start, end] rid pairs) recorded as D ops
+     *  in the append-only egress_flow. A fold D-retires a contiguous rid range;
+     *  the D payloads are the ONLY bounded record of WHICH rid interval a rid
+     *  was retired from — the live view (egress_state) cannot answer that (a
+     *  fold carrier takes the current max rid while sitting mid-view, so view
+     *  rids are not monotonic and a positional scan of the view cannot locate a
+     *  retired anchor). Scans D rows only (one per fold — bounded; never loads
+     *  the whole flow). Malformed / inverted ranges are skipped, mirroring the
+     *  retired-rid expansion convention. */
+    egressFoldRanges(sessionId: string): Array<{ start: number; end: number }> {
+        const rows = this.db
+            .prepare(`SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D'`)
+            .all(sessionId) as Array<{ payload: string }>;
+        const ranges: Array<{ start: number; end: number }> = [];
+        for (const row of rows) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(row.payload);
+            } catch {
+                continue;
+            }
+            if (parsed === null || typeof parsed !== "object") continue;
+            const start = (parsed as { start?: unknown }).start;
+            const end = (parsed as { end?: unknown }).end;
+            if (typeof start !== "number" || typeof end !== "number") continue;
+            if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+            if (start < 1 || end < start) continue;
+            ranges.push({ start, end });
+        }
+        return ranges;
+    }
+
     /** #7398: delete the session's egress op-log rows (state AND flow AND
      *  the usage event stream). Egress rows are self-contained (ruling
      *  7439-1: the bytes live in the rows) — there is no content-CAS to

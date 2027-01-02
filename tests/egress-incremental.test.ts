@@ -783,11 +783,15 @@ test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalR
 // tests/repro-case2-dead-anchor.test.ts, which also pins the cross-session scoping
 // against the real store.
 
-/** A store whose flow ledger reports an explicit issued-set for egressFlowHasRid. */
-function mockStoreWithFlow(rows: MockRow[], issued: (rid: number) => boolean): EgressOpLogStore {
+/** A store whose flow ledger reports an explicit issued-set for egressFlowHasRid and,
+ *  optionally, an explicit fold D-range set for egressFoldRanges (#10137: a dead
+ *  anchor's POSITION comes from the flow's D ranges — without them the resolver
+ *  cannot place the anchor and fails closed). */
+function mockStoreWithFlow(rows: MockRow[], issued: (rid: number) => boolean, foldRanges?: Array<{ start: number; end: number }>): EgressOpLogStore {
     return {
         egressStateView: () => rows as never,
         egressFlowHasRid: (_sid: string, rid: number) => issued(rid),
+        egressFoldRanges: () => foldRanges ?? [],
     } as unknown as EgressOpLogStore;
 }
 
@@ -815,9 +819,11 @@ test("assemble: #9963 — a NEVER-ISSUED (forged) anchor rid hard-fails even wit
 });
 
 test("assemble: #9963 — a dead-but-legitimate anchor with an EMPTY live view hard-fails (nothing to re-anchor to)", () => {
-    // Legitimate (the flow has a birth row for rid 2) but the live view is empty:
-    // there is no row to cut after, so a re-anchor would be a false resolution.
-    const st = mockStoreWithFlow([], (_rid) => true);
+    // Legitimate (the flow has a birth row for rid 2, retired by a fold D-range so
+    // the resolver can place it) but the live view is empty: there is no row to cut
+    // after, so a re-anchor would be a false resolution. (#10137: position comes
+    // from the flow's D ranges; the empty-view branch sits inside the folded case.)
+    const st = mockStoreWithFlow([], (_rid) => true, [{ start: 1, end: 2 }]);
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -856,21 +862,22 @@ test("assemble: #9963 — a store WITHOUT egressFlowHasRid (shim) fails CLOSED o
     );
 });
 
-test("assemble: #9963 — a dead-but-legitimate anchor re-anchors to a live view with NO compression carrier (generic, not fold-specific)", () => {
-    // The general case the fix must honor: the anchored row died from something
-    // OTHER than a compress fold, so the live view holds NO acp_summary carrier.
-    // Anchor legitimacy is a plain "was this rid ever issued" check against the
-    // append-only flow — nothing to do with compression. rid 5 was issued (a birth
-    // row exists in the flow) but is no longer live; the live view is just system +
-    // two content rows. The re-anchor must still succeed and seed the whole live
-    // view — proving no block ledger / coveredRanges / carrier is consulted on this
-    // path. (Pre-fix, a dead anchor hard-500ed here regardless of cause.)
+test("assemble: #10137 — a dead-but-legitimate anchor is located by its flow D-range on a carrier-less view (seeds the whole live view)", () => {
+    // #10137: legitimacy is "was this rid ever issued" (the birth I row); POSITION
+    // comes from the flow's fold D-ranges — never from a positional scan of the
+    // live view. Here the anchored rid 5 was issued and retired (D-range [5,5]), but
+    // the live view holds NO acp_summary carrier (the carrier itself was later
+    // folded away, or the retire carried no carrier) — a legitimate carrier-less
+    // shape. No live row lies after the D-range, so the cut falls at the view's
+    // last row and the seed is the whole live view. (Pre-fix, a dead anchor either
+    // hard-500ed (#9963) or cut by a position scan that drifts with folds
+    // (#10137 defect 1).)
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req"),
         coreRow(2, "a2", "assistant", "world", "res"),
     ];
-    const st = mockStoreWithFlow(rows, (rid) => rid === 1 || rid === 2 || rid === 5);
+    const st = mockStoreWithFlow(rows, (rid) => rid === 1 || rid === 2 || rid === 5, [{ start: 5, end: 5 }]);
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(5, "ghost") }, // the dead anchor rid 5
@@ -883,6 +890,32 @@ test("assemble: #9963 — a dead-but-legitimate anchor re-anchors to a live view
     const coreText = v.core.map((m) => m.text ?? "").join("\n");
     assert.match(coreText, /hello/, "the re-anchored seed carries the live view's user row");
     assert.match(coreText, /world/, "the re-anchored seed carries the live view's assistant row");
+});
+
+test("assemble: #10137 — an issued rid that NO fold D-range retired (and that is not live) fails CLOSED — position unlocatable, never a guess", () => {
+    // #10137: a dead anchor's position comes from the flow's D ranges. A rid that
+    // was issued but retired by no D range while absent from the view is a
+    // state/flow divergence — the resolver must refuse to guess a position
+    // (rule 0: never a silent re-anchor / false resolution).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    // rid 7 is issued (birth row) and NOT live, but the flow reports NO D ranges.
+    const st = mockStoreWithFlow(rows, (rid) => rid === 1 || rid === 2 || rid === 7, []);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(7, "ghost") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 7);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "an issued-but-never-retired dead anchor must hard-fail — the resolver refuses to guess a position (#10137)",
+    );
 });
 
 test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {

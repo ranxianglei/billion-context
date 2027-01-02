@@ -397,6 +397,16 @@ export interface EgressOpLogStore {
      *  the legacy hard fail (a retired rid then 500s — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowHasRid?(sessionId: string, rid: number): boolean;
+    /** #10137: the fold retire ranges (D-op [start, end] rid pairs) in the
+     *  append-only egress_flow — the bounded record of which rid interval a
+     *  retired anchor was folded from, so its position can be located WITHOUT
+     *  a positional scan of the deformable live view (fold carriers take the
+     *  current max rid while sitting mid-view; view rids are not monotonic).
+     *  Scans D rows only — never the whole flow. Optional: a shim without it
+     *  fails closed (a dead anchor without a covering range is an inconsistent
+     *  state and hard-fails; shims also lack egressFlowHasRid, so they fail at
+     *  legitimacy first); the production UnifiedStore implements it. */
+    egressFoldRanges?(sessionId: string): Array<{ start: number; end: number }>;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
