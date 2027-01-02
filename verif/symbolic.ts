@@ -1610,6 +1610,10 @@ const mergeBranch = (
     }
     if (ts.isTypeOfExpression(expr)) {
       const v = evalExpr(expr.expression, frame, st, depth);
+      if (v.kind === "any") {
+        degrade(st, expr, "typeof of a degraded value");
+        return { kind: "str", t: ctx.String.const(ctx.fresh("typeof")) };
+      }
       const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
       const base = v.kind === "str" ? "string" : v.kind === "num" ? "number" : v.kind === "bool" ? "boolean"
         : v.kind === "obj" || v.kind === "null" || v.kind === "arr" ? "object"
