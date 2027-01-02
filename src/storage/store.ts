@@ -2074,7 +2074,7 @@ export class UnifiedStore {
             // via reapDestroyedSubstrate) — they would resurrect on every
             // unified load. Drop absent ids first, releasing their content
             // refs inside the same transaction (deleteSession discipline).
-            // #5744: ONE full-row read serves both the stale sweep and the
+            // #5744: ONE metadata read serves both the stale sweep and the
             // unchanged-row skip below (previously: 1 hash-only sweep read +
             // 1 point read per block per save).
             type StoredBlockRow = {
@@ -2082,14 +2082,14 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null;
+                has_summary_bytes: number;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes " +
+                    "summary_bytes IS NOT NULL AS has_summary_bytes " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {
@@ -2336,10 +2336,9 @@ export class UnifiedStore {
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
                     ex.payload_json === b.payloadJson &&
-                    // summary_hash is the content address of these bytes (putContent
-                    // hashes them), so a matching hash already proves equality — decoding
-                    // 118 MB of stored summary text per save was the block phase's cost.
-                    ex.summary_bytes !== null) {
+                    // Compare the content address above. Only SQL NULL needs a backfill,
+                    // so leave the stored payload in SQLite on every comparison read.
+                    ex.has_summary_bytes === 1) {
                     continue;
                 }
                 const incomingSummaryBytes = b.summaryBytes ?? b.summary;
