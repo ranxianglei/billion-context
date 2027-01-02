@@ -405,9 +405,11 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
  *  custom_tool_call_output item? Tool output is where documentation echoes
  *  literal <bili-anchor> examples (the egress-echo.ts docstring pins two
  *  <bili-anchor rid="2"> samples in its text). A genuine compress receipt
- *  anchor (#9076) is minted exactly once, so an AMBIGUOUS anchor riding a
- *  tool-result carrier is always a quoted/documentation look-alike, never a
- *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
+ *  anchor (#9076) is minted once per channel (#10234/#10247: the visible marker
+ *  copy plus the reasoning copy on the replying element), so an AMBIGUOUS
+ *  anchor riding a tool-result carrier is a quoted/documentation look-alike or
+ *  the same receipt echoed into the tool result — never its own fork point.
+ *  Mirrors the #9076 branch of anchorElementIsServerReply. */
 function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
     try {
         const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
@@ -428,6 +430,124 @@ function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): 
     } catch {
         return false;
     }
+}
+
+/** #10247: the two channels a genuine compress-receipt anchor pair may ride on
+ *  ONE server-reply element, and the wire fields that carry them. bili renders
+ *  the receipt anchor exactly TWICE per reply: once on the visible marker line
+ *  (`src/loop/core.ts` emitMarker -> the adapter's CONTENT stream) and once
+ *  through `emitReasoning` (#9963 Bug C — the same proven channel as the
+ *  per-turn wire anchor). Carrier fields per wire:
+ *    openai    content:   `content` (string) or `content[].type:"text"`.text
+ *              reasoning: `reasoning_content` (the upstream aliases `reasoning`
+ *                         / `reasoning_text` are rewritten to it, adapter-
+ *                         openai.ts)
+ *    anthropic content:   `content[].type:"text"`.text
+ *              reasoning: `content[].type:"thinking"`.thinking
+ *    google    content:   `parts[].text` (thought !== true)
+ *              reasoning: `parts[].text` (thought === true)
+ *    responses content:   `content[].type:"output_text"`.text (message item)
+ *              reasoning: `summary[].type:"summary_text"` (reasoning item) /
+ *                         `content[].type:"reasoning_text"`
+ *  Any OTHER field (tool-call arguments/input, tool output, ids, part types
+ *  foreign to the wire) is NOT a channel: an anchor riding it is unattributable
+ *  and can never complete the accepted pair. NOTE the responses wire renders
+ *  the pair in two SEPARATE items (a `message` item plus a `reasoning` item),
+ *  so a dual-channel pair inside ONE responses item does not exist — a repeated
+ *  responses anchor stays a hard rejection. */
+function anchorChannelCarriers(protocol: WireProtocol, el: unknown): { content: string[]; reasoning: string[] } {
+    const content: string[] = [];
+    const reasoning: string[] = [];
+    if (el === null || typeof el !== "object") return { content, reasoning };
+    const o = el as Record<string, unknown>;
+    if (protocol === "openai") {
+        if (typeof o.content === "string") content.push(o.content);
+        else if (Array.isArray(o.content)) {
+            for (const part of o.content) {
+                if (part === null || typeof part !== "object") continue;
+                const p = part as { type?: unknown; text?: unknown };
+                if (typeof p.text === "string" && (p.type === undefined || p.type === "text")) content.push(p.text);
+            }
+        }
+        for (const key of ["reasoning_content", "reasoning", "reasoning_text"]) {
+            const v = o[key];
+            if (typeof v === "string") reasoning.push(v);
+        }
+        return { content, reasoning };
+    }
+    if (protocol === "anthropic") {
+        if (!Array.isArray(o.content)) return { content, reasoning };
+        for (const block of o.content) {
+            if (block === null || typeof block !== "object") continue;
+            const b = block as { type?: unknown; text?: unknown; thinking?: unknown };
+            if (b.type === "text" && typeof b.text === "string") content.push(b.text);
+            if (b.type === "thinking" && typeof b.thinking === "string") reasoning.push(b.thinking);
+        }
+        return { content, reasoning };
+    }
+    if (protocol === "google") {
+        if (!Array.isArray(o.parts)) return { content, reasoning };
+        for (const part of o.parts) {
+            if (part === null || typeof part !== "object") continue;
+            const p = part as { text?: unknown; thought?: unknown };
+            if (typeof p.text !== "string") continue;
+            if (p.thought === true) reasoning.push(p.text);
+            else content.push(p.text);
+        }
+        return { content, reasoning };
+    }
+    // responses: `el.content[]` (message items) and `el.summary[]` (reasoning
+    // items) — two different item types, so both channels never share one item.
+    for (const blocks of [o.content, o.summary]) {
+        if (!Array.isArray(blocks)) continue;
+        for (const block of blocks) {
+            if (block === null || typeof block !== "object") continue;
+            const b = block as { type?: unknown; text?: unknown };
+            if (typeof b.text !== "string") continue;
+            if (b.type === "output_text" || b.type === "text") content.push(b.text);
+            else if (b.type === "summary_text" || b.type === "reasoning_text") reasoning.push(b.text);
+        }
+    }
+    return { content, reasoning };
+}
+
+/** #10247: count the rendered anchors of `rid` in a set of carrier strings.
+ *  Decoded carrier text holds the bare ` rid="N"` form; the scan accepts both
+ *  that and the wire-escaped ` rid=\"N\"` form (egress-anchor.ts). */
+function countRidAnchors(texts: readonly string[], rid: number): number {
+    let count = 0;
+    for (const text of texts) {
+        for (const tag of scanAnchorTags(text)) if (tag.rid === rid) count++;
+    }
+    return count;
+}
+
+/** #10247: classify every rendered copy of `rid` ON one element by the channel
+ *  field that carries it. `total` counts the copies in the RAW element bytes
+ *  (escaped forms included), so copies riding an unattributable field remain
+ *  visible in the arithmetic: total - (content + reasoning) > 0 means at least
+ *  one copy cannot be attributed to either channel (fail closed). Returns null
+ *  when the element cannot be decoded — the caller then falls back to the
+ *  anchor-set count and the later structural gates reject the element anyway. */
+function elementAnchorChannels(
+    protocol: WireProtocol,
+    body: IncrBodySource,
+    span: RawSpan,
+    rid: number,
+): { content: number; reasoning: number; total: number } | null {
+    const raw = body.sliceText(span.start, span.end);
+    let el: unknown;
+    try {
+        el = JSON.parse(raw);
+    } catch {
+        return null;
+    }
+    const carriers = anchorChannelCarriers(protocol, el);
+    return {
+        content: countRidAnchors(carriers.content, rid),
+        reasoning: countRidAnchors(carriers.reasoning, rid),
+        total: countRidAnchors([raw], rid),
+    };
 }
 
 /** #9506: does this element carry a genuine MODEL tool call — openai
@@ -743,9 +863,10 @@ function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanVi
  *    body does not miss the gate: every other outcome below arms the incremental
  *    path (anchored / anchor-lost fork / bootstrap) or throws.
  *  - HARD REJECTION (the body carries an anchor, but the fork point is
- *    ambiguous or unusable: duplicate rid, anchor not on a conversation
- *    element, anchor not on a server-reply element, oversized tail,
- *    undecodable system; or an un-synthesizable body): THROWS
+ *    ambiguous or unusable: duplicate rid (other than the #10247
+ *    content+reasoning receipt pair on ONE server-reply element), anchor not on
+ *    a conversation element, anchor not on a server-reply element, oversized
+ *    tail, undecodable system; or an un-synthesizable body): THROWS
  *    IncrementalResendError. A body that carries an anchor may be a
  *    client-truncated [anchor + delta] whose conversation prefix lives ONLY
  *    in the server ledger — falling back to the full parse would silently
@@ -816,8 +937,10 @@ export function probeFromScan(opts: {
     // ledger's real last res row (ANY content type), so a reply ending on a
     // tool-call / reasoning part no longer leaves the fork point stuck on the
     // last TEXT row (the #9036 stale-anchor 500). Same gates: unambiguous (its
-    // rid appears exactly once WITHIN THE ANCHOR SET — a quoted copy is a HARD
-    // rejection, #9072-H1) and on the server-reply element itself (A#F2 / B#2).
+    // rid names exactly ONE logical anchor WITHIN THE ANCHOR SET — the real
+    // content+reasoning receipt pair on one server-reply element counts as one,
+    // #10234/#10247; any other quoted copy is a HARD rejection, #9072-H1) and on
+    // the server-reply element itself (A#F2 / B#2).
     // Every gate below this line throws when the body carries an anchor: the
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
@@ -825,8 +948,9 @@ export function probeFromScan(opts: {
     // the anchor set is a quoted/echoed copy or a documentation look-alike —
     // never a cut point. Tool-result carriers are where tool output echoes
     // documentation (see anchorElementIsToolResultCarrier), and a genuine
-    // compress receipt anchor (#9076) is minted exactly once — so an ambiguous
-    // anchor riding a tool-result carrier is always a look-alike. Skip those
+    // compress receipt anchor (#9076) also reaches the client as a tool-result
+    // copy (#9963) — so an ambiguous anchor riding a tool-result carrier is a
+    // look-alike or the receipt's own echo, never its own fork point. Skip those
     // and fork on the last anchor that is NOT an ambiguous tool-carrier anchor.
     // Res-side / user-element anchors keep the existing gates below: a
     // duplicated res-side or user rid still hard-rejects (#9072-H1, rule 0).
@@ -966,22 +1090,60 @@ export function probeFromScan(opts: {
     }
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
-    let sameRid = 0;
     // #9072-H1 (collision fix): count only NON-look-alike anchors. A tool-carrier
     // look-alike sharing the real anchor's rid is documentation, not a quoted
     // copy of a real cut point — excluding it keeps a rid collision (real reply
     // rid == look-alike rid) from falsely reading as ambiguous. Duplicated
     // res-side / user anchors are NOT look-alikes, so they still count and still
     // hard-reject (A#F2 / B#2, rule 0).
-    for (const t of anchors) if (t.rid === anchorRid && !lookAlikePos.has(t.pos)) sameRid++;
+    // #10247 (narrows #10234): ONE logical anchor may be rendered TWICE on one
+    // server-reply element — once on the visible marker line (CONTENT channel)
+    // and once through the reasoning channel (#9963). #10234 accepted ANY number
+    // of same-rid copies on that element; this narrows the tolerance to the
+    // REAL pair and nothing else: exactly one CONTENT copy AND exactly one
+    // REASONING copy inside ONE server-reply element. Every other shape — two
+    // copies inside one channel, three copies overall, copies split across
+    // elements, copies on a non-server-reply element, copies whose carrier field
+    // is neither channel — is an ambiguous cut point and hard-rejects
+    // (#9072-H1, rule 0: never guess).
+    let sameRid = 0;
+    let unmapped = false;
+    const ridElements = new Map<number, number>();
+    for (const t of anchors) {
+        if (t.rid !== anchorRid || lookAlikePos.has(t.pos)) continue;
+        sameRid++;
+        const idx = findElementIndex(view.messageSpans, t.pos);
+        if (idx < 0) {
+            unmapped = true;
+            continue;
+        }
+        ridElements.set(idx, (ridElements.get(idx) ?? 0) + 1);
+    }
+    // The element-local carrier scan re-counts every copy ON the element itself,
+    // so the ruling also holds when the caller handed over fewer anchors than the
+    // body carries (the streaming arm resolves only the LAST anchor —
+    // body-stream.ts resolveLastAnchor) — both arms judge the same shape.
+    const soleIndex = ridElements.size === 1 ? [...ridElements.keys()][0] : -1;
+    const channels = soleIndex >= 0
+        ? elementAnchorChannels(gate.protocol, body, view.messageSpans[soleIndex], anchorRid)
+        : null;
+    const observed = Math.max(sameRid, channels?.total ?? 0);
+    // A single rendered copy keeps the legacy acceptance (a lone tool-result
+    // receipt anchor (#9076) was never the duplicate question); a REPEATED rid
+    // is accepted ONLY as the real dual-channel pair.
+    const dualChannelPair = channels !== null
+        && channels.total === 2
+        && channels.content === 1
+        && channels.reasoning === 1
+        && anchorElementIsServerReply(body, view.messageSpans[soleIndex], gate.protocol);
     // #9072-H1: an ambiguous anchor is a hard rejection, NOT a silent full
     // parse. The body carries an anchor — it may be a client-truncated
     // [anchor+delta] whose prefix lives only in the ledger; the full parse
     // would drop it (rule 0). A duplicate rid means a quoted/echoed copy of
     // the anchor rode into the body: the cut point is ambiguous, fail loudly.
-    if (sameRid !== 1) {
+    if (ridElements.size > 1 || (observed > 1 && !dualChannelPair) || (unmapped && sameRid > 1)) {
         throw new IncrementalResendError(
-            `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} appears ${sameRid}x (quoted copy or forge); ambiguous cut point, refusing silent full parse (#9072-H1)`,
+            `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} appears ${Math.max(observed, 1)}x (quoted copy or forge); ambiguous cut point, refusing silent full parse (#9072-H1)`,
         );
     }
 
