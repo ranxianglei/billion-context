@@ -1491,6 +1491,15 @@ export function readPiConfig(piHome: string): PiConfig {
     return { providers };
 }
 
+function ompYamlValue(raw: string): string | undefined {
+    const v = raw.trim();
+    if (!v) return undefined;
+    const unquoted = unquoteYaml(v);
+    if (unquoted !== v) return unquoted;
+    const m = /^(\S+)/.exec(v);
+    return m ? m[1] : undefined;
+}
+
 /**
  * Targeted YAML reader for omp's ~/.omp/agent/models.yml: each
  * `providers.<name>.baseUrl`. String values only; NOT a general YAML parser —
@@ -1517,8 +1526,8 @@ export function parseOmpYaml(text: string): OmpConfig {
         pending = undefined;
     };
     for (const rawLine of text.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
+        const trimmed = yamlLineContent(rawLine);
+        if (trimmed === null) continue;
         const indent = rawLine.length - rawLine.trimStart().length;
         if (providersIndent === -1) {
             if (/^providers:\s*(#.*)?$/.test(trimmed)) providersIndent = indent;
@@ -1538,10 +1547,11 @@ export function parseOmpYaml(text: string): OmpConfig {
                 currentProvider = null;
             }
         } else if (indent > providerIndent && currentProvider) {
-            const idMatch = /^-\s+id:\s*(\S+)/.exec(trimmed);
-            if (modelsIndent >= 0 && indent > modelsIndent && idMatch) {
+            const idMatch = /^-\s+id:\s*(.*)$/.exec(trimmed);
+            const idValue = idMatch ? ompYamlValue(idMatch[1]) : undefined;
+            if (modelsIndent >= 0 && indent > modelsIndent && idValue !== undefined) {
                 flushPending();
-                pending = { id: idMatch[1] };
+                pending = { id: idValue };
                 dashIndent = indent;
             } else if (modelsIndent >= 0 && dashIndent >= 0 && indent > dashIndent) {
                 const cw = /^contextWindow:\s*([0-9]+)/.exec(trimmed);
@@ -1553,8 +1563,9 @@ export function parseOmpYaml(text: string): OmpConfig {
                 dashIndent = -1;
                 flushPending();
             } else if (modelsIndent < 0 || indent <= modelsIndent) {
-                const m = /^baseUrl:\s*(\S+)/.exec(trimmed);
-                if (m) providers[currentProvider]!.baseUrl = m[1];
+                const m = /^baseUrl:\s*(.*)$/.exec(trimmed);
+                const url = m ? ompYamlValue(m[1]) : undefined;
+                if (url !== undefined) providers[currentProvider]!.baseUrl = url;
             }
         }
     }
