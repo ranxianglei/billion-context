@@ -12,7 +12,8 @@
 //      the seam has its OWN cohort ramp so turning one's own install on via
 //      env never requires bumping an unrelated rollout — pluginLaneServerHistory
 //      governs where stamped ids get pinned to rows, which this seam FEEDS);
-//      either may allow a harvest, neither defaulting on;
+//      either may allow a harvest; the rollout key is GA at percent 100
+//      (#8279), so an unset env defers to it;
 //   2. the loopback-only trust boundary (a remote caller may never trigger a
 //      local-file read keyed on headers it controls — same boundary as the
 //      #3248 capabilities probe and the loopback-gated turn path);
@@ -185,7 +186,8 @@ export function harvestIdentity(ctx: IdentityHarvestCtx): HarvestResult {
     let allowed = enabledSources();
     if (allowed === null) {
         // No per-install env switch: only the cohort-wide rollout key may act
-        // (defaulting OFF), and without an env scope it covers all sources.
+        // (GA, percent 100 — #8279), and without an env scope it covers all
+        // sources.
         if (!featureEnabled("identityChannelHarvest")) return null;
         allowed = new Set(sources.map((s) => s.id));
     }

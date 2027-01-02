@@ -58,13 +58,13 @@ entries:
     desc_ja: "ネストされたロールアウト：指定された機能の有効化コホート内でのみこの機能を評価し、パーセンテージがその母集団に対する相対値となる（Aのユーザーに対してBをロールアウト；チェーンは許可、サイクルはクローズドに失敗する）。"
   - key: rollout.features.identityChannelHarvest
     type: "boolean | number"
-    default: "0 (off)"
-    default_zh: "0(关)"
+    default: "100 (on, GA)"
+    default_zh: "100(开,已 GA)"
     env: BILI_ROLLOUT_IDENTITY_CHANNEL_HARVEST
     group: behavior
-    desc_en: "Identity-channel harvest cohort gate (#5825): allows the loopback-only transcript/sqlite harvest (src/identity-harvest.ts: claude-code / codebuddy / mcode / goose / qwen lanes) without any per-install env switch, when neither the per-install switch (BILI_IDENTITY_HARVEST) nor this key is set nothing ever reads client storage. Owner ruling 2026-11-07: this cohort key is deliberately separate from rollout.features.pluginLaneServerHistory (which governs row PINNING of admitted ids) — either enabler may activate harvesting. Default 0%; raise after small-cohort observation of the degrade warn-once rate. See identity-channels.md."
-    desc_zh: "身份信道采集的灰度门(#5825):当安装级开关(BILI_IDENTITY_HARVEST)未设置时,允许仅由本灰度键激活回环专属的转录/SQLite 采集(claude-code / codebuddy / mcode / goose / qwen 车道);两者都不设则永不读客户端存储。owner 裁定 2026-11-07:本灰度键与 rollout.features.pluginLaneServerHistory(它管已接纳 id 的行钉住)刻意分离——任一使能方可激活采集。默认 0%,小流量观察退化率后再抬。见 identity-channels.zh-CN.md。"
-    desc_ja: "IDチャネル収穫コホートゲート (#5825)：インストールごとの環境スイッチなしで、ループバック専用のトランスクリプト/sqlite収穫（`src/identity-harvest.ts`: claude-code / codebuddy / mcode / goose / qwen レーン）を許可する。インストールごとのスイッチ（`BILI_IDENTITY_HARVEST`）もこのキーも設定されていない場合、クライアントストレージは一切読み取られない。オーナー裁定 2026-11-07：このコホートキーは `rollout.features.pluginLaneServerHistory`（承認済みIDの行固定を管理）とは意図的に分離されている — いずれかのイネーブラーが収穫を有効化できる。デフォルト 0%；小規模コホートでの degrade warn-once レートの観察後に引き上げる。`identity-channels.md` を参照。"
+    desc_en: "Identity-channel harvest cohort gate (#5825): allows the loopback-only transcript/sqlite harvest (src/identity-harvest.ts: claude-code / codebuddy / mcode / goose / qwen lanes) without any per-install env switch. Owner ruling 2026-11-07: this cohort key is deliberately separate from rollout.features.pluginLaneServerHistory (which governs row PINNING of admitted ids) — either enabler may activate harvesting. The per-install env switch BILI_IDENTITY_HARVEST is off by default (when set, it scopes harvesting to the named sources and bypasses this key); when it is unset, harvesting is governed by this key, which since GA (#8279, owner ruling 2026-12-05) defaults to 100% — harvesting stays loopback-only and source-matched. Set 0 to roll back to the pre-GA state. See identity-channels.md."
+    desc_zh: "身份信道采集的灰度门(#5825):允许回环专属的转录/SQLite 采集(src/identity-harvest.ts:claude-code / codebuddy / mcode / goose / qwen 车道),无需安装级 env 开关。owner 裁定 2026-11-07:本灰度键与 rollout.features.pluginLaneServerHistory(它管已接纳 id 的行钉住)刻意分离——任一使能方可激活采集。安装级开关 BILI_IDENTITY_HARVEST 默认关(设置后按点名来源圈定采集并绕过本键);未设时由本键裁决,自 GA 起(#8279,owner 裁定 2026-12-05)默认 100%——采集仍只限回环来源且需来源匹配。设 0 回滚到 GA 前状态。见 identity-channels.zh-CN.md。"
+    desc_ja: "IDチャネル収穫コホートゲート (#5825)：インストールごとの環境スイッチなしで、ループバック専用のトランスクリプト/sqlite収穫（`src/identity-harvest.ts`: claude-code / codebuddy / mcode / goose / qwen レーン）を許可する。オーナー裁定 2026-11-07：このコホートキーは `rollout.features.pluginLaneServerHistory`（承認済みIDの行固定を管理）とは意図的に分離されている — いずれかのイネーブラーが収穫を有効化できる。インストールごとのスイッチ `BILI_IDENTITY_HARVEST` はデフォルト OFF（設定すると指定ソースに収穫を限定しこのキーをバイパスする）；未設定時はこのキーが支配し、GA 以降（#8279、オーナー裁定 2026-12-05）デフォルト 100% — 収穫はループバック専用・ソース一致のままである。0 に設定すると GA 前の状態にロールバックする。`identity-channels.md` を参照。"
   - key: rollout.features.pluginLaneServerHistory
     type: "boolean | number"
     default: "100 (on, GA)"
