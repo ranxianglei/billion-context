@@ -226,7 +226,7 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
         </table>
         <ul class="obj-list">
 <!-- bili:gen compress-objlist -->
-          <li data-i18n-html="co.absorb"><code>absorb</code> — opt-in instant distillation of tool results into short abstracts; originals go to the content store; by default only image-bearing results qualify (<span class='mech'>enabled, minToolTokens (default 1000), contextThresholdPct, excludeTools, mediaOnly (default true), toolName "absorb"</span>).</li>
+          <li data-i18n-html="co.absorb"><code>absorb</code> — opt-in instant distillation of tool results into short abstracts; originals go to the content store; by default only image-bearing results qualify (<span class='mech'>enabled, minToolTokens (default 4000), contextThresholdPct, excludeTools, mediaOnly (default true), toolName "absorb"</span>).</li>
           <li data-i18n-html="co.degenerateRetry"><code>degenerateRetry</code> — retry budget for zero-visible-output turns; the continuation nudge rides the retry body only, never persisted (<span class='mech'>maxAttempts (default 1, 0 = off, max 5), nudges (1–8 custom sentences)</span>).</li>
           <li data-i18n-html="co.blockops"><code>blockOps</code> — opt-in compressed-block lifecycle tools (acp_retire / acp_restore / acp_rewrite); off by default so the wire surface stays byte-identical to pre-#5765 (<span class='mech'>enabled</span>).</li>
           <li data-i18n-html="co.searchRoot"><code>search</code> — search-behavior settings for search_context; currently holds <code>planAware</code>.</li>
