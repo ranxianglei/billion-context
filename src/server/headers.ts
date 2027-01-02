@@ -54,6 +54,9 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // applied-seq ack. Pure host↔bili bookkeeping; like the pf-* handshake
     // headers above it must never reach a model endpoint, so strip at egress.
     "x-bili-turn-id",
+    // Output-budget rewrite marker (src/agent/output-budget.ts): stash id for
+    // the #3304 direct-send guard — host↔bili bookkeeping, never for a provider.
+    "x-bili-output-budget-rewrite",
     // #5825: stamped msgid channel — opencode V2 (and any host that can't
     // rewrite its body) rides the host message ids here, comma-joined. Pure
     // host↔bili bookkeeping like the pf-* handshake above; the real upstream

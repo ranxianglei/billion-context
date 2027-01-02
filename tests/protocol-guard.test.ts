@@ -100,6 +100,9 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
     // 7c8cc0e36 pinned the flip: x-bili-turn-id (the #5658 incremental-lane
     // turn correlation id, stripped at egress) is tolerated, not rejected.
     assert.deepEqual(inspectProtocolHeaders({ "x-bili-turn-id": "5" }), []);
+    // Same family: the output-budget rewrite marker (src/agent/output-budget.ts)
+    // is tolerated on the plugin lane and stripped at egress, never 400'd.
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-output-budget-rewrite": "ob-1" }), []);
 });
 
 test("inspectProtocolHeaders is case-insensitive and surfaces every offender", () => {

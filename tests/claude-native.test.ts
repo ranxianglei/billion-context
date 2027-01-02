@@ -405,6 +405,14 @@ test("UPSTREAM_HOP_HEADERS includes expect to prevent undici UND_ERR_NOT_SUPPORT
     assert.ok(UPSTREAM_HOP_HEADERS.has("expect"));
 });
 
+test("UPSTREAM_HOP_HEADERS strips the output-budget rewrite marker like x-bili-turn-id", () => {
+    // The dsh client stamps x-bili-output-budget-rewrite next to x-bili-turn-id
+    // (src/agent/output-budget.ts); both are host↔bili bookkeeping and must never
+    // reach a model endpoint.
+    assert.ok(UPSTREAM_HOP_HEADERS.has("x-bili-turn-id"));
+    assert.ok(UPSTREAM_HOP_HEADERS.has("x-bili-output-budget-rewrite"));
+});
+
 test("OMP recovery ownership marker is stripped before provider egress", () => {
     assert.ok(UPSTREAM_HOP_HEADERS.has("x-bili-host-recovery-owner"));
     const out = buildForwardHeaders({ "x-bili-host-recovery-owner": "omp", "content-type": "application/json" });

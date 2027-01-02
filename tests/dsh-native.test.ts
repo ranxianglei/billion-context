@@ -8,12 +8,34 @@ import { pathToFileURL } from "node:url";
 import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, type PluginContext } from "../src/agent/dsh-native.ts";
 import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
-import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
+import { __resetIncrementalClientForTests, createPrepareDirectSend, OUTPUT_BUDGET_REWRITE_HEADER } from "../src/agent/incremental-client.ts";
 import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { configureSessionGate, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
+import { applyOutputBudgetCapability } from "../src/agent/output-budget.ts";
+test("output-budget: the client raises a collapsed budget to the declared capability and never above it", () => {
+    // Wire shapes seen from the dsh host (pi-ai buildBaseOptions): openai chat uses
+    // max_completion_tokens (newer) or max_tokens (older); responses uses
+    // max_output_tokens; gemini nests it. Every shape is rewritten in place, key
+    // order preserved, and a value already >= capability is left untouched.
+    const chat = { model: "m", messages: [{ role: "user", content: "x" }], max_completion_tokens: 1, stream: true };
+    const r1 = applyOutputBudgetCapability(chat, 128_000);
+    assert.equal(JSON.parse(r1!).max_completion_tokens, 128_000);
+    assert.deepEqual(Object.keys(JSON.parse(r1!)), ["model", "messages", "max_completion_tokens", "stream"], "key order preserved");
+    const older = { max_tokens: 4242, messages: [] };
+    assert.equal(JSON.parse(applyOutputBudgetCapability(older, 128_000)!).max_tokens, 128_000, "mid-band decay raised too");
+    const responses = { max_output_tokens: 1, input: [] };
+    assert.equal(JSON.parse(applyOutputBudgetCapability(responses, 128_000)!).max_output_tokens, 128_000);
+    const gemini = { generationConfig: { maxOutputTokens: 1 } };
+    assert.equal(JSON.parse(applyOutputBudgetCapability(gemini, 128_000)!).generationConfig.maxOutputTokens, 128_000);
+    const healthy = { max_tokens: 200_000 };
+    assert.equal(applyOutputBudgetCapability(healthy, 128_000), undefined, "a host budget above the capability is not lowered");
+    const none = { messages: [] };
+    assert.equal(applyOutputBudgetCapability(none, 128_000), undefined, "no budget field: nothing to rewrite");
+    assert.equal(applyOutputBudgetCapability(null, 128_000), undefined);
+});
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -672,7 +694,7 @@ function mockCtx() {
     let initiator: { session?: { id?: unknown; requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined } } | undefined = undefined;
     // #955 runtime-info sources: tests can attach llm/agentDefaultModel and
     // replay them through the same dynamic ctx.inject path production uses.
-    let llm: { resolveModelInfo?: (provider: string, model: string) => Promise<{ context?: { contextWindow?: number }; defaultMaxTokens?: number } | undefined> } | undefined = undefined;
+    let llm: { resolveModelInfo?: (provider: string, model: string) => Promise<{ context?: { contextWindow?: number; maxOutputTokens?: number } } | undefined> } | undefined = undefined;
     let agentDefaultModel: { currentSelection?: () => { provider?: string; model?: string } | undefined } | undefined = undefined;
     // #1772 profile diagnostics: replayed through the same dynamic inject path.
     let profileContext: { startedBundles?: readonly string[] } | undefined = undefined;
@@ -1425,7 +1447,7 @@ test("apply() runtime-info (#955): model services stamp model/window/max-output 
                     resolveModelInfo: async (provider, model) => {
                         assert.equal(provider, "deepseek");
                         assert.equal(model, "qwen-ri");
-                        return { context: { contextWindow: 262144 }, defaultMaxTokens: 32768 };
+                        return { context: { contextWindow: 262144, maxOutputTokens: 32768 } };
                     },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "qwen-ri" }) },
@@ -1507,6 +1529,117 @@ test("#9882: knob OFF — the escape hatch: the local toolset registers, identit
     }
 });
 
+test("apply() runtime-info: defaultMaxTokens is request policy, not an output-capability claim", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-policy-only-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // A real host can still report a request default; an older host
+            // has no capability field at all. Neither may become a ceiling.
+            const legacyInfo = { context: { contextWindow: 262144 }, defaultMaxTokens: 32768 };
+            ctx.setModelServices(
+                { resolveModelInfo: async () => legacyInfo },
+                { currentSelection: () => ({ provider: "deepseek", model: "policy-only-model" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (policy-only)");
+            ctx.setInitiator({ session: { id: "session-policy-only" } });
+            const stamp = () => _stateHeadersForTest()?.("http://example.test/v1/chat/completions");
+            await waitFor(() => stamp()?.["x-bili-plugin-context-window"] === "262144", "policy-only model info stamped");
+            assert.equal(stamp()?.["x-bili-plugin-model"], "policy-only-model");
+            assert.equal(stamp()?.["x-bili-plugin-max-output"], undefined);
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("apply() runtime-info: reported output capability wins over a different request default", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-capability-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            const info = { context: { contextWindow: 262144, maxOutputTokens: 128000 }, defaultMaxTokens: 4096 };
+            ctx.setModelServices(
+                { resolveModelInfo: async () => info },
+                { currentSelection: () => ({ provider: "deepseek", model: "capability-plus-policy" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (capability)");
+            ctx.setInitiator({ session: { id: "session-capability" } });
+            const stamp = () => _stateHeadersForTest()?.("http://example.test/v1/chat/completions");
+            await waitFor(() => stamp()?.["x-bili-plugin-context-window"] === "262144", "capability model info stamped");
+            assert.equal(stamp()?.["x-bili-plugin-max-output"], "128000");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("beforeSend: a wire budget of 1 is raised to the declared capability on the proxied body, and the original stays restorable", async () => {
+    // The 2027-01-02 incident on the wire: DSH -> bili carried
+    // `"max_completion_tokens":1` on a 9 MB raw body (pi-ai clamp over the RAW
+    // history). The proxy compresses that body, so the host's 1 is the wrong
+    // input; the client — the only party that knows both facts — rewrites it.
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-budget-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            __resetIncrementalClientForTests();
+            const ctx = mockCtx();
+            ctx.setModelServices(
+                { resolveModelInfo: async (_provider, model) => model === "group/coding" ? { context: { contextWindow: 400_000, maxOutputTokens: 128_000 } } : { context: { contextWindow: 400_000 } } },
+                { currentSelection: () => ({ provider: "magpie", model: "group/coding" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (budget)");
+            ctx.setInitiator({ session: { id: "session-budget", requestHeader: () => ({ config: { provider: "magpie", model: "group/coding" } }) } });
+            const stamp = () => _stateHeadersForTest()?.("http://example.test/v1/chat/completions");
+            await waitFor(() => stamp()?.["x-bili-plugin-max-output"] === "128000", "capability model info stamped");
+            const beforeSend = _stateBeforeSendForTest();
+            assert.ok(beforeSend, "conversion seams armed");
+            const url = `${proxy.origin}/v1/chat/completions`;
+            const original = JSON.stringify({ model: "group/coding", messages: [{ role: "user", content: "x" }], max_completion_tokens: 1, stream: true });
+            const init: RequestInit = { method: "POST", body: original };
+            await beforeSend(url, init);
+            const sent = JSON.parse(init.body as string) as { max_completion_tokens?: number };
+            assert.equal(sent.max_completion_tokens, 128_000, "the proxied body carries the declared capability, not the host's 1");
+            const id = new Headers(init.headers).get(OUTPUT_BUDGET_REWRITE_HEADER);
+            assert.ok(id, "the rewrite marker rides the same init as the body swap");
+            const url2 = url;
+            // A degraded direct send (proxy died mid-turn) goes through the #3304 guard:
+            // the marker proves the body was replaced, so the host's original bytes come back.
+            assert.deepEqual(await createPrepareDirectSend()(url2, url2, init), { outcome: "restored", body: original }, "the host's original budget is what a direct send would carry");
+            // A model with no declared capability: the body is forwarded byte-identical.
+            // (the session's live model switches via its requestHeader — the same
+            // source headersFor stamps from, so the two never disagree; the resolver
+            // is model-dependent because apply() captures the services once)
+            ctx.setInitiator({ session: { id: "session-budget", requestHeader: () => ({ config: { provider: "magpie", model: "nocap" } }) } });
+            const plain = JSON.stringify({ model: "nocap", messages: [], max_completion_tokens: 1 });
+            const init2: RequestInit = { method: "POST", body: plain };
+            stamp(); // drives the async refresh for the newly selected model
+            await waitFor(() => stamp()?.["x-bili-plugin-model"] === "nocap" && stamp()?.["x-bili-plugin-max-output"] === undefined, "no-capability model info stamped");
+            await beforeSend(url, init2);
+            assert.equal(JSON.parse(init2.body as string).max_completion_tokens, 1, "no capability: the host's value is not rewritten");
+            assert.equal(init2.body, plain, "no capability: nothing is rewritten");
+            assert.equal(new Headers(init2.headers).get(OUTPUT_BUDGET_REWRITE_HEADER), null, "no marker without a rewrite");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 test("apply() runtime-info (#956): a mid-resolve model switch discards the stale resolve", async () => {
     const proxy = await startMockProxy([]);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-race-"));
@@ -1516,7 +1649,7 @@ test("apply() runtime-info (#956): a mid-resolve model switch discards the stale
             const ctx = mockCtx();
             // mutable live selection: A at startup, switched to B mid-resolve
             let selection = { provider: "deepseek", model: "qwen-a" };
-            type ModelInfoLike = { context?: { contextWindow?: number }; defaultMaxTokens?: number };
+            type ModelInfoLike = { context?: { contextWindow?: number; maxOutputTokens?: number } };
             let releaseA: ((v: ModelInfoLike) => void) | undefined;
             const gateA = new Promise<ModelInfoLike>((r) => {
                 releaseA = r;
@@ -1524,7 +1657,7 @@ test("apply() runtime-info (#956): a mid-resolve model switch discards the stale
             ctx.setModelServices(
                 {
                     resolveModelInfo: async (_provider, model) =>
-                        model === "qwen-a" ? gateA : { context: { contextWindow: 12345 }, defaultMaxTokens: 4096 },
+                        model === "qwen-a" ? gateA : { context: { contextWindow: 12345, maxOutputTokens: 4096 } },
                 },
                 { currentSelection: () => selection },
             );
@@ -1536,7 +1669,7 @@ test("apply() runtime-info (#956): a mid-resolve model switch discards the stale
             assert.equal(stamp()?.["x-bili-plugin-context-window"], undefined);
             // switch the LIVE selection to B while A is still resolving
             selection = { provider: "deepseek", model: "qwen-b" };
-            releaseA?.({ context: { contextWindow: 999999 }, defaultMaxTokens: 8888 });
+            releaseA?.({ context: { contextWindow: 999999, maxOutputTokens: 8888 } });
             await new Promise((r) => setTimeout(r, 20));
             // the stale A result must NOT have been committed or stamped
             assert.equal(stamp()?.["x-bili-plugin-context-window"], undefined);
@@ -1569,7 +1702,7 @@ test("apply() runtime-info (#1812): a failed window resolve retries after the co
                     resolveModelInfo: async () => {
                         attempts += 1;
                         if (attempts <= 2) throw new Error("catalog not ready");
-                        return { context: { contextWindow: 262144 }, defaultMaxTokens: 32768 };
+                        return { context: { contextWindow: 262144, maxOutputTokens: 32768 } };
                     },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "qwen-ri" }) },
@@ -1607,9 +1740,9 @@ test("apply() runtime-info (#1942): binds resolveModelInfo to its service receiv
     // Shaped like dsh-llm: resolveModelInfo reaches its own state through
     // 	his, so a detached call throws instead of silently working.
     class LlmService {
-        async resolveModelInfo(): Promise<{ context?: { contextWindow?: number }; defaultMaxTokens?: number }> {
+        async resolveModelInfo(): Promise<{ context?: { contextWindow?: number; maxOutputTokens?: number } }> {
             try {
-                return { context: { contextWindow: this.capacity() }, defaultMaxTokens: 32768 };
+                return { context: { contextWindow: this.capacity(), maxOutputTokens: 32768 } };
             } catch (err) {
                 detached = err instanceof Error ? err.message : String(err);
                 throw err;
@@ -1669,8 +1802,8 @@ test("beforeSend (#5841): warms the model-window cache so the FIRST synchronous 
                 {
                     resolveModelInfo: async (_provider, model) =>
                         model === "swift-local"
-                            ? { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 }
-                            : { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 },
+                            ? { context: { contextWindow: 16384, maxOutputTokens: 4096 } }
+                            : { context: { contextWindow: 262144, maxOutputTokens: 8192 } },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
             );
@@ -1774,9 +1907,9 @@ test("beforeSend (#5841): a transient first-resolve failure (catalog boot race) 
                         if (model === "swift-local") {
                             swiftAttempts += 1;
                             if (swiftAttempts === 1) throw new Error("host llm catalog still loading");
-                            return { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 };
+                            return { context: { contextWindow: 16384, maxOutputTokens: 4096 } };
                         }
-                        return { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 };
+                        return { context: { contextWindow: 262144, maxOutputTokens: 8192 } };
                     },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
@@ -1828,8 +1961,8 @@ test("apply() runtime-info (#2381): stamps the session's own model/window from i
                 {
                     resolveModelInfo: async (provider, model) => {
                         resolved.push({ provider, model });
-                        if (model === "swift-local") return { context: { contextWindow: 240000 }, defaultMaxTokens: 4096 };
-                        return { context: { contextWindow: 111111 }, defaultMaxTokens: 8192 };
+                        if (model === "swift-local") return { context: { contextWindow: 240000, maxOutputTokens: 4096 } };
+                        return { context: { contextWindow: 111111, maxOutputTokens: 8192 } };
                     },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
@@ -1877,7 +2010,7 @@ test("apply() runtime-info (#2381): per-key cache — switching sessions re-stam
                             return { context: { contextWindow: 111111 } };
                         }
                         callsB += 1;
-                        return { context: { contextWindow: 222222 }, defaultMaxTokens: 2048 };
+                        return { context: { contextWindow: 222222, maxOutputTokens: 2048 } };
                     },
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
@@ -1920,7 +2053,7 @@ test("apply() runtime-info (#2381): a missing or throwing session requestHeader 
             const ctx = mockCtx();
             ctx.setModelServices(
                 {
-                    resolveModelInfo: async () => ({ context: { contextWindow: 111111 }, defaultMaxTokens: 8192 }),
+                    resolveModelInfo: async () => ({ context: { contextWindow: 111111, maxOutputTokens: 8192 } }),
                 },
                 { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
             );

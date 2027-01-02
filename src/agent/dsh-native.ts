@@ -78,6 +78,7 @@ import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWi
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
+import { applyOutputBudgetCapability, stashOriginalBudgetBody } from "./output-budget.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, nativeCompactionEnabled } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
@@ -171,7 +172,7 @@ export type PluginContext = {
     // Runtime-info sources (#955), resolved via dynamic ctx.inject when the
     // host exposes them (both are core dsh services; optional so older dsh
     // builds or stripped hosts keep the plugin alive without model info).
-    llm?: { resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ context?: { contextWindow?: number }; defaultMaxTokens?: number } | undefined> };
+    llm?: { resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ context?: { contextWindow?: number; maxOutputTokens?: number } } | undefined> };
     agentDefaultModel?: { currentSelection?: () => { provider?: string; model?: string } | undefined };
     // #1772: boot-provided profile diagnostics ({startedBundles, ...}) — lets
     // the plugin warn when the active profile runs its compaction inside an
@@ -540,7 +541,7 @@ function sweepLiveDshTitles(): void {
 
 // Runtime-info cache (#955, rekeyed per model in #2381): one entry per
 // (provider, model) the host actually routes — what ctx.llm resolved for it
-// (contextWindow / defaultMaxTokens). Written by async refreshes; read
+// (contextWindow / maxOutputTokens capability). Written by async refreshes; read
 // synchronously by headersFor on every model request. The pre-#2381 single
 // slot tracked the GLOBAL agent default selection while headersFor ran under
 // a SESSION initiator: a session on another model stamped the default model's
@@ -719,11 +720,12 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 provider,
                 model,
                 contextWindow: typeof info?.context?.contextWindow === "number" && info.context.contextWindow > 0 ? Math.floor(info.context.contextWindow) : undefined,
-                // #2904: forwarded verbatim from the host's defaultMaxTokens — bili never
-                // guesses. An undeclared custom model yields undefined here, emptying the
-                // ceiling chain (poisoned high-water, max-tokens truncation); fix home is
-                // DSH-side (report its configured default). See docs/technical-notes.md.
-                maxOutput: typeof info?.defaultMaxTokens === "number" && info.defaultMaxTokens > 0 ? Math.floor(info.defaultMaxTokens) : undefined,
+                // #2904: the host reports model output capacity independently.
+                // defaultMaxTokens is a request-budget policy, not a claim about
+                // that capacity; using it here let a shrinking request budget
+                // become the model ceiling and restore itself forever. Unknown
+                // capability stays undefined, never derived from request history.
+                maxOutput: typeof info?.context?.maxOutputTokens === "number" && info.context.maxOutputTokens > 0 ? Math.floor(info.context.maxOutputTokens) : undefined,
             });
             evictModelInfoEntries();
             if (modelInfo.byKey.get(key)?.contextWindow !== undefined) modelInfo.retryAtByKey.delete(key);
@@ -3245,11 +3247,39 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (winTarget !== undefined) {
             await withTimeout(warmModelWindow(register.base, winTarget), MODEL_INFO_WARM_TIMEOUT_MS);
         }
+        await maybeRewriteOutputBudget(ctx, init);
         emitHostParseDiagnostic(init);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
     state.prepareDirectSend = createPrepareDirectSend();
+
+    // Output-budget rewrite for proxied main turns (src/agent/output-budget.ts).
+    // The host sizes the budget from the RAW history (pi-ai clamp, floor 1);
+    // the proxy compresses that history, so a collapsed budget is the wrong
+    // input. Raise it to the model's declared capability — the SAME value
+    // headersFor stamps as x-bili-plugin-max-output — and never above that.
+    // Runs after the incremental swap so the envelope body (not the replaced
+    // original) carries the budget; the delta shape has no budget field, so
+    // in practice only full-resend turns rewrite. The marker + stash make a
+    // degraded direct send restore the host's original bytes (#3304 guard).
+    const maybeRewriteOutputBudget = async (ctx: PluginContext, init: RequestInit | undefined): Promise<void> => {
+        if (init === undefined || typeof init.body !== "string" || init.body.length === 0) return;
+        // Incremental envelopes are lane-only payloads (no budget field) and
+        // already carry their own mutation marker — leave them alone.
+        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) return;
+        const target = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+        if (target === undefined) return;
+        const cached = modelInfo.byKey.get(modelInfoKey(target.provider, target.model));
+        const capability = cached?.maxOutput;
+        if (capability === undefined) return;
+        const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
+        const rewritten = applyOutputBudgetCapability(parsed, capability);
+        if (rewritten === undefined) return;
+        stashOriginalBudgetBody(init, init.body);
+        init.body = rewritten;
+        logHostEvent("info", "[dsh-client]", `bili-native-dsh: output budget raised to declared capability ${capability} (host stamped a collapsed value; raw history is compressed by the proxy)`);
+    };
 
     // #3248 incremental turns (#3370 hardened): reference wiring for the
     // native fetch lanes; opencode/omp-native follow the same recipe:
