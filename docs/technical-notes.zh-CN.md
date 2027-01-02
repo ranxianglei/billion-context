@@ -31,6 +31,10 @@ hook 附着前先探测候选者的 `/__bili/health`:armed → 附着并注册 w
 
 附着发现在**所有**存活实例间是 lane 感知的(#1232):启动器探测实例注册表里的每一条存活记录,而不只是单个实例文件(last-writer-wins —— 并发多客户端下它可能指向别的客户端的代理),并对每个候选应用上面的门禁。兼容候选中,lane 与启动器自身声明一致的最新实例胜出;未声明 lane 的实例(用户主权区守护进程)在 lane 轴上通配,且门禁默认豁免(#1660)。`another bili instance is running` 告警(#394)也是 lane 感知的:同 lane 或无 lane 共存时触发,两个*不同声明* lane 之间保持沉默(它们的会话文件互不相交)。
 
+## 启动时重建 SQLite WAL 索引 (#4762)
+
+独立代理在监听端口前，首次同步打开会话库时会通知事件循环看门狗。WAL 达到 64 MiB 后，工作线程以 `index.db-shm` 文件大小的新高判断重建进度。旧索引在首次增长前截短时，可重设一次基准。每次增长最多延后一个硬超时间隔（默认 300 秒），从开始打开起最多两小时。文件状态不可读、增长停滞或打开结束时，按常规心跳判断。其他进程也能使该文件增长。边界和恢复心跳的行为由 `tests/event-loop-watchdog-recovery.test.ts` 覆盖。
+
 ## 共享 state 目录与多实例安全边界(#394、#1724)
 
 同一台 host 上的每个 bili 实例读写的是**同一组** per-host 存储:XDG data 目录(`~/.local/share/billion-context/` —— 会话记录、CCR content-store、prefix-affinity)加 state 目录(`~/.local/state/billion-context/` —— 日志、实例注册表)。控制面是 lane 感知的(#1232:附着发现与 #394 共存告警都尊重已声明 lane),但**数据面没有分区** —— 既无按会话的属主,也无按 lane 的磁盘隔离。由此带来两个后果:

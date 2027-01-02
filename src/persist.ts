@@ -407,6 +407,8 @@ const STALE_COLD_LOAD_WARN_MIN = 30;
 // #5408: how often the frozen-skip ERROR may repeat per session.
 const FROZEN_SKIP_NOTICE_COOLDOWN_MS = 10 * 60_000;
 
+export type WatchSqliteOpen = (dbPath: string) => () => void;
+
 export class SessionStore {
     /** #5188: args of the SYNCHRONOUS first-open path only. When that path ran
      *  and failed, the save path retries maybeOpen on a cooldown; intentional
@@ -599,7 +601,7 @@ export class SessionStore {
     private readonly capWarnAt = new Map<string, number>();
     private readonly debounceMs: number;
 
-    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow }) {
+    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; watchSqliteOpen?: WatchSqliteOpen }) {
         const debounceMs = opts?.debounceMs ?? defaultDebounce();
         this.enabled = (opts?.enabled ?? true) && debounceMs >= 0;
         this.debounceMs = Math.max(0, debounceMs);
@@ -698,7 +700,12 @@ export class SessionStore {
                 // triggered a paced retry — stamping here kept that read failing
                 // closed for a full cooldown window.
                 this.syncSidecarOpen = { legacyLoad };
-                this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageBackend(), fileStorageJsonWriter()) ?? undefined;
+                const finishOpen = opts?.watchSqliteOpen?.(path.join(this.sessionsDir, "index.db"));
+                try {
+                    this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageBackend(), fileStorageJsonWriter()) ?? undefined;
+                } finally {
+                    finishOpen?.();
+                }
             } else {
                 this.shadow = undefined;
             }
@@ -4760,9 +4767,9 @@ export function peekStoredTailView(sessionId: string): BiliMessage[] | null {
     return messages;
 }
 
-export function getStore(): SessionStore {
+export function getStore(watchSqliteOpen?: WatchSqliteOpen): SessionStore {
     if (!_store) {
-        _store = new SessionStore({ enabled: persistEnabled(), log: defaultLogger });
+        _store = new SessionStore({ enabled: persistEnabled(), log: defaultLogger, watchSqliteOpen });
         if (globalSessionCommitListener !== undefined) _store.setSessionCommitListener(globalSessionCommitListener);
     }
     return _store;
