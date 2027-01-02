@@ -1827,11 +1827,29 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
         if (m.ts === stamped) return m;
         // Attached earlier (persisted before the #5608-C gate existed): keep the
         // provider-cached bytes verbatim — stability beats retrospective gating.
-        // Unattached: render the attribute only for ELIGIBLE current refs (minted
-        // after the feature became effective for this session).
+        // Unattached with a ref: render the attribute only for ELIGIBLE current
+        // refs (minted after the feature became effective for this session).
+        // Unattached with NO ref (#9321): the id carries a persisted stamp but
+        // is absent from the pre-pass map — the message is arriving NOW, so
+        // attach the persisted stamp IMMEDIATELY and unconditionally. The
+        // (stamp, no-ref) state is reachable for ids that were once live — the
+        // host prunes the ref map to live ids (#395 archive / #2695 reap —
+        // pruneRefsToLiveIds) while tsStamps is never pruned, and a re-arriving
+        // instance of the pruned content re-claims the id. (This pass's
+        // assign-refs mints the ref above hwm, so the attribute is also
+        // #5608-C-eligible, but the attach does not wait on that.) Skipping
+        // here and attaching on the NEXT pass (once the ref exists) flips the
+        // time attribute ∅→T at a shared-prefix position — that mid-history
+        // byte drift is exactly what collapses the upstream cache match (#9321).
         const cur = knownIds[m.id];
         const seq = cur === undefined ? null : refToIndex(cur);
-        if (seq === null || seq <= hwm) return m;
+        if (seq === null) {
+          changed = true;
+          return { ...m, ts: stamped };
+        }
+        if (seq <= hwm) {
+          return m;
+        }
         changed = true;
         return { ...m, ts: stamped };
       }
