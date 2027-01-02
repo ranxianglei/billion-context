@@ -914,39 +914,104 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     return mergeVal(cond, a, b);
   };
 
+  /** JS && / || value semantics: the selected operand's VALUE (not a
+   *  boolean coercion) is returned; incompatible kinds are unrepresentable
+   *  in the single-kind SymVal model and degrade loudly. In boolean context
+   *  only truthiness is observable, so fold truthy(a) op truthy(b). */
+  const logicalCtx: { at: ts.Node; st: RunState }[] = [];
+  const withLogicalCtx = <T>(at: ts.Node, st: RunState, fn: () => T): T => {
+    logicalCtx.push({ at, st });
+    try { return fn(); } finally { logicalCtx.pop(); }
+  };
+  const requireLogicalCtx = (): { at: ts.Node; st: RunState } => {
+    const c = logicalCtx[logicalCtx.length - 1];
+    if (!c) throw new Error("logical &&/|| evaluated outside evalExpr binary context");
+    return c;
+  };
+  const isBooleanContext = (node: ts.Node): boolean => {
+    let cur: ts.Node = node;
+    for (;;) {
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isParenthesizedExpression(p) && p.expression === cur) { cur = p; continue; }
+      if (ts.isIfStatement(p) && p.expression === cur) return true;
+      if ((ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === cur) return true;
+      if (ts.isForStatement(p) && p.condition === cur) return true;
+      if (ts.isConditionalExpression(p) && p.condition === cur) return true;
+      if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+      if (ts.isBinaryExpression(p)
+        && (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        && (p.left === cur || p.right === cur)) { cur = p; continue; }
+      return false;
+    }
+  };
+  const logicalSelect = (cond: Bool<"main">, keep: SymVal, alt: SymVal, st: RunState, at: ts.Node, op: string): SymVal => {
+    if (keep.kind === "any" || alt.kind === "any") return { kind: "any" };
+    if (keep.kind !== alt.kind) {
+      degrade(st, at, `${op} across incompatible operand kinds (${keep.kind}/${alt.kind})`);
+      return { kind: "any" };
+    }
+    return iteVal(cond, keep, alt);
+  };
+
   /** JS ?: on symbolic values. */
   const jsOr = (a: SymVal, b: () => SymVal): SymVal => {
+    const { at, st } = requireLogicalCtx();
+    const boolCtx = isBooleanContext(at);
     const t = truthy(ctx, a);
     if (t === null) return { kind: "any" };
     // JS || short-circuits: provably-true left → a (right never evaluated).
     const tf = constBool(t);
-    if (tf === true) return a.kind === "bool" ? { kind: "bool", t } : a;
+    if (boolCtx) {
+      if (tf === true) return { kind: "bool", t };
+      if (tf === false) {
+        const tbv = truthy(ctx, b());
+        return tbv === null ? { kind: "any" } : { kind: "bool", t: tbv };
+      }
+      const tbv = truthy(ctx, b());
+      if (tbv === null) return { kind: "any" };
+      return { kind: "bool", t: orFold(t, tbv) ?? bool(ctx, true) };
+    }
+    if (tf === true) return a;
     if (tf === false) return b();
-    const av = a;
     const bv = b();
-    // (a || b): if a truthy → a else b
-    return iteVal(t, av.kind === "bool" ? { kind: "bool", t: t } : av, bv);
+    // Pure boolean operands: `a || b` is exactly truthy(a) ∨ truthy(b).
+    if (a.kind === "bool" && bv.kind === "bool") {
+      const tbv = truthy(ctx, bv);
+      if (tbv !== null) return { kind: "bool", t: orFold(t, tbv) ?? bool(ctx, true) };
+    }
+    // Value context: JS a || b yields a when a is truthy, else b.
+    return logicalSelect(t, a, bv, st, at, "||");
   };
   const jsAnd = (a: SymVal, b: () => SymVal): SymVal => {
+    const { at, st } = requireLogicalCtx();
+    const boolCtx = isBooleanContext(at);
     const t = truthy(ctx, a);
     if (t === null) return { kind: "any" };
     // JS && short-circuits: a provably-false left operand must NOT evaluate
     // the right (the whole reason dead guards like Array.isArray(x) && x.some(...)
     // stay translatable without touching the right side's degradations).
-    const tf = t === null ? null : constBool(t);
-    if (tf === false) return a.kind === "bool" ? a : iteVal(t as never, a, a);
+    const tf = constBool(t);
+    if (boolCtx) {
+      if (tf === false) return { kind: "bool", t };
+      if (tf === true) {
+        const tbv = truthy(ctx, b());
+        return tbv === null ? { kind: "any" } : { kind: "bool", t: tbv };
+      }
+      const tbv = truthy(ctx, b());
+      if (tbv === null) return { kind: "any" };
+      return { kind: "bool", t: andFold(t, tbv) ?? bool(ctx, false) };
+    }
+    if (tf === false) return a;
     if (tf === true) return b();
-    if (t !== null) {
-      const bb = b();
-      // Prefer exact truthiness when both sides coerce: `(a && b)` in a
-      // boolean context is `truthy(a) ∧ truthy(b)`. Operand-identity
-      // (`a && b` evaluating to `a` when falsy) is only observable via
-      // value-equality/aliasing patterns absent from the guarded subset.
+    const bb = b();
+    // Pure boolean operands: `a && b` is exactly truthy(a) ∧ truthy(b).
+    if (a.kind === "bool" && bb.kind === "bool") {
       const tbv = truthy(ctx, bb);
       if (tbv !== null) return { kind: "bool", t: andFold(t, tbv) ?? bool(ctx, false) };
-      return iteVal(t, bb, a.kind === "bool" ? { kind: "bool", t: t } : a);
     }
-    return iteVal(t, b(), a.kind === "bool" ? { kind: "bool", t: t } : a);
+    // Value context: JS a && b yields a when a is falsy, else b.
+    return logicalSelect(t, bb, a, st, at, "&&");
   };
 
   const evalBinary = (expr: ts.BinaryExpression, frame: Frame, st: RunState, depth: number): SymVal => {
@@ -1631,7 +1696,9 @@ const mergeBranch = (
       if (expr.operator === ts.SyntaxKind.PlusToken) return evalExpr(expr.operand, frame, st, depth);
       bad(expr, `prefix ${ts.SyntaxKind[expr.operator]}`);
     }
-    if (ts.isBinaryExpression(expr)) return evalBinary(expr, frame, st, depth);
+    if (ts.isBinaryExpression(expr)) {
+      return withLogicalCtx(expr, st, () => evalBinary(expr, frame, st, depth));
+    }
     if (ts.isConditionalExpression(expr)) {
       const c = truthy(ctx, evalExpr(expr.condition, frame, st, depth));
       if (!c) { degrade(st, expr, "ternary condition degraded"); return { kind: "any" }; }
