@@ -1,6 +1,6 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
-import { coveredRangesOf, prune } from "./prune.js";
+import { coveredRangesOf, prune, isSummaryMessageId } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
@@ -36,6 +36,8 @@ import {
 import {
   warnScreenDrop,
   createConsoleWarnSink,
+  computeProtectedRefs,
+  refNumber,
   type WarnSink,
 } from "./recommend.js";
 import { MessageRangeStrategy } from "./recommend-strategy.js";
@@ -56,6 +58,7 @@ import type {
   CompressionTier,
   Config,
   ContextBreakdown,
+  ContextRanges,
   CoreMessage,
   NudgeConfig,
   NudgeDecision,
@@ -2158,6 +2161,140 @@ const turnStrategy = new TurnStrategy();
 // the SAME instance so an advertised range can never be one the plan rejects.
 const recommendPlanGate = new DefaultPlanStrategy();
 
+// #10296 GAP INVARIANT (user: "给裂缝直接打断言,有裂缝就直接跑错"). A contiguous
+// alive compressible region of significant reclaimable mass MUST be offered. If a
+// whole region is stranded — no recommended range spans it — the recommendation
+// funnel has a silent dead zone: the context keeps growing while compression
+// reports "nothing to fold" (the live 444→535 / ~49K gap that rode a session to
+// 89% with pendingT1=0). Fail LOUD naming the stranded span; red is the
+// deliverable, never a silent leak. Exported so the invariant is unit-testable
+// with a constructed gap independent of the full funnel.
+export interface CompressionGapInput {
+  /** The strategy's raw compressible regions (pre screen/plan). */
+  contextRanges: ContextRanges;
+  /** The FINAL offer (post strategy screen + DefaultPlanStrategy.plan). */
+  recommendedRanges: ReadonlyArray<{ startRef: string; endRef: string }>;
+  /** Array the offer was BUILT on (ref→message mass measurement). */
+  buildArray: CoreMessage[];
+  /** Array apply/screen judge on (projection source). */
+  screenArray: CoreMessage[];
+  state: CompressionState;
+  config: Config;
+  countTokens: (text: string) => number;
+}
+/**
+ * #10296 compression-gap invariant: fail loud when a significant, projection-
+ * foldable region survives into contextRanges.compressible but the funnel never
+ * offers it (strategy/screen dropped it, or the plan gate silently rejected it).
+ *
+ * SCOPE / KNOWN BLIND SPOTS (this is a targeted invariant, NOT a proof of "no gap
+ * exists"): it only sees regions that SURVIVE into contextRanges.compressible.
+ * Content removed UPSTREAM is invisible to it — integrity withdrawals INV1/2/3
+ * (computeIntegrityWithdrawals, e.g. reasoning beside a kept protected call, the
+ * #5531 monotonic-residue class), an empty compressible set, and a gap fragmented
+ * into sub-minCompressRange islands (#10215). Those dead-zone classes need their
+ * own guards; this assertion covers the "alive foldable region unoffered" class.
+ */
+export function assertNoCompressionGap(input: CompressionGapInput): void {
+  if (input.contextRanges.compressible.length === 0) return;
+  const { contextRanges, recommendedRanges, buildArray, screenArray, state, config, countTokens } = input;
+  const gapMinMass = config.compress.minCompressRange;
+  // Spanned = covered by the FINAL offer (recommendedRanges, post plan-gate). A
+  // significant foldable region the funnel never offers — whether the
+  // strategy/screen dropped it or the plan gate silently rejected it — is the
+  // dead zone. Carrier mass is excluded below so a legitimate #9963
+  // carrier-endpoint rejection never false-positives.
+  const offeredSpans = recommendedRanges
+    .map((r) => [refNumber(r.startRef), refNumber(r.endRef)] as const)
+    .filter((s): s is [number, number] => s[0] !== null && s[1] !== null);
+  // ref -> message, to measure ONLY genuinely foldable content. A summary
+  // carrier (acp_summary_bN) is NOT foldable into itself — its text must not
+  // count as reclaimable mass, or every carrier-endpoint region false-positives.
+  const msgByRefNum = new Map<number, CoreMessage>();
+  for (const m of buildArray) {
+    const n = refNumber(refForRaw(state.messageRefs, m.id) ?? "");
+    if (n !== null) msgByRefNum.set(n, m);
+  }
+  // A region is only partly safe if the offer covers ALL of it. Subtract the
+  // offered spans from each compressible region and inspect the UNCOVERED runs:
+  // offering the tail of a region while stranding its head (the #10296 shape —
+  // tail m00536+ offered, gap m00444–m00534 left behind) must still fire. An
+  // any-overlap test would wrongly call such a region "spanned".
+  const candidates: { startRef: string; endRef: string; mass: number }[] = [];
+  for (const region of contextRanges.compressible) {
+    const lo = refNumber(region.startRef);
+    const hi = refNumber(region.endRef);
+    if (lo === null || hi === null || hi < lo) continue;
+    const covered = new Uint8Array(hi - lo + 1);
+    for (const [rlo, rhi] of offeredSpans) {
+      for (let n = Math.max(lo, rlo); n <= Math.min(hi, rhi); n++) covered[n - lo] = 1;
+    }
+    // Maximal uncovered runs.
+    let runStart = -1;
+    for (let n = lo; n <= hi + 1; n++) {
+      const isUncovered = n <= hi && covered[n - lo] === 0;
+      if (isUncovered && runStart < 0) runStart = n;
+      if (!isUncovered && runStart >= 0) {
+        const runEnd = n - 1;
+        let mass = 0;
+        for (let k = runStart; k <= runEnd; k++) {
+          const m = msgByRefNum.get(k);
+          if (!m || isSummaryMessageId(m.id)) continue; // carrier: not foldable
+          mass += (m.text ?? "").length + thinkingTokenValue(m.thinkingTokens) * 4;
+        }
+        if (mass >= gapMinMass) {
+          candidates.push({ startRef: indexToRef(runStart), endRef: indexToRef(runEnd), mass });
+        }
+        runStart = -1;
+      }
+    }
+  }
+  // A stranded region is only a GAP if it is genuinely foldable. Re-run the SAME
+  // projection the screen/apply use: a region the projection dooms (fatal: splits
+  // a turn/pair/run, or nothing foldable) is legitimately unofferable, not a leak.
+  // Only a foldable region the funnel still refuses to offer is the dead zone.
+  // The projection is built lazily — only when a candidate exists does a session
+  // pay the O(n) shared-derivation cost (the candidate scan itself is O(n)).
+  const stranded: string[] = [];
+  if (candidates.length > 0) {
+    const coverage = collectCoverage(state);
+    const shared = buildProjectionShared(screenArray, state, config, countTokens);
+    const protectedRefs = computeProtectedRefs(screenArray, state, config, countTokens);
+    for (const { startRef, endRef, mass } of candidates) {
+      let foldable = false;
+      try {
+        const proj = projectUnit({
+          messages: screenArray,
+          state,
+          config,
+          startRef,
+          endRef,
+          preExistingCoverage: coverage,
+          protectedMessageIds: protectedRefs,
+          shared,
+        });
+        // Require REAL foldable raw content (filteredIds>0). A span that only
+        // consumes active blocks (filteredIds=0) is a guaranteed apply-time
+        // no-op the screen legitimately drops — not a gap.
+        foldable = proj.fatal === null && proj.filteredIds.length > 0;
+      } catch (e) {
+        // Mirror the screen (#3406 item 9): an unresolvable boundary is an
+        // expected silent skip; any OTHER error is a real fault — let it surface
+        // rather than masking a potential gap behind "not foldable" (rule 0).
+        if (e instanceof BoundaryNotFoundError) foldable = false;
+        else throw e;
+      }
+      if (foldable)
+        stranded.push(`${startRef}–${endRef}(${Math.round(mass)}chars)`);
+    }
+  }
+  if (stranded.length > 0) {
+    throw new Error(
+      `[#10296 compression-gap] significant foldable region(s) stranded by the recommendation funnel (alive non-carrier content >= minCompressRange, projection-foldable, yet no recommended range spans them): ${stranded.join(", ")}. The context grows while compression reports nothing-to-fold — fix the recommendation/plan gate.`,
+    );
+  }
+}
+
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
   run(io, ctx) {
@@ -2249,6 +2386,24 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       state: io.state,
       config: ctx.config,
     }).ranges;
+    // #10296 GAP INVARIANT (user: "给裂缝直接打断言,有裂缝就直接跑错"): a contiguous
+    // alive compressible region of significant reclaimable mass MUST be offered.
+    // If a whole region is stranded — no recommended range spans it — the
+    // recommendation funnel has a silent dead zone: the context keeps growing
+    // while compression reports "nothing to fold" (the live 444→535 / ~49K gap
+    // that rode a session to 89% with pendingT1=0). Fail LOUD naming the stranded
+    // span; red is the deliverable, never a silent leak. Sub-threshold regions
+    // (< minCompressRange reclaimable chars) are legitimately unofferable alone
+    // and excluded; protected/recency regions are not in contextRanges.compressible.
+    assertNoCompressionGap({
+      contextRanges,
+      recommendedRanges,
+      buildArray,
+      screenArray,
+      state: io.state,
+      config: ctx.config,
+      countTokens: ctx.countTokens,
+    });
     const nothingToCompress = contextRanges.compressible.length === 0;
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
