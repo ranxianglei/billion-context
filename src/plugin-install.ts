@@ -1880,14 +1880,15 @@ function dshInstall(spec?: LaneInstallSpec): string {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
     // A spec change must REPLACE the previous dep (dsh has no in-place dep
-    // update): remove the exact spec the profile currently declares first.
+    // update): pnpm remove only accepts the package name, so remove
+    // DSH_PACKAGE first (the declared spec is display-only).
     const replacing = spec !== undefined;
     for (const dir of dirs) {
         const name = path.basename(dir);
         if (replacing) {
             const cur = dshProfileDepSpec(dir);
             if (cur !== undefined) {
-                runDshPlugin(["plugin", "--profile", name, "remove", cur]);
+                runDshPlugin(["plugin", "--profile", name, "remove", DSH_PACKAGE]);
                 notes.push(`${name}: previous dep ${cur} removed (spec change)`);
             }
         }
