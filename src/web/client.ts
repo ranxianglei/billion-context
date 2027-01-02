@@ -4200,7 +4200,7 @@ function changelogCatOf(rawLine) {
             const goneBadge = r.deleted ? '<span class="badge">' + t("det.flow_deleted") + "</span>" : "";
             // #10288 (owner ask): a row whose nudge column carries an injection
             // record gets a nudge badge — the expansion shows the ranges.
-            const nudgeBadge = r.nudgeInject ? '<span class="badge" style="background:#3b6d8a">' + t("det.flow_nudge") + "</span>" : "";
+            const nudgeBadge = r.nudgeInject ? '<span class="badge nudge">' + t("det.flow_nudge") + "</span>" : "";
             const ref = r.ref ? ' <span class="mono faint">' + escapeHtml(r.ref) + "</span>" : "";
             const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
             const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
@@ -4253,9 +4253,10 @@ function changelogCatOf(rawLine) {
                                 if (p && typeof p === "object" && p.injectRecord && typeof p.injectRecord === "object") nudgeRec = p.injectRecord;
                             } catch (e) {}
                             if (nudgeRec) {
-                                let nh = '<div style="margin-top:8px"><div class="small mono faint">' + t("det.flow_nudge_injected") + " · " + escapeHtml(String(nudgeRec.kind ?? ""))
+                                let nh = '<div style="margin-top:8px;padding:8px 10px;border:1px solid var(--accent);border-radius:6px;background:var(--accent-soft)"><div class="small mono" style="font-weight:600">' + escapeHtml(t("det.flow_nudge_injected")) + " · " + escapeHtml(String(nudgeRec.kind ?? ""))
                                     + (nudgeRec.tier !== null && nudgeRec.tier !== undefined ? " · T" + escapeHtml(String(nudgeRec.tier)) : "") + "</div>";
                                 const ranges = Array.isArray(nudgeRec.ranges) ? nudgeRec.ranges : [];
+                                if (ranges.length === 0) nh += '<div class="small">' + escapeHtml(t("det.flow_nudge_no_ranges")) + "</div>";
                                 for (const rg of ranges) {
                                     if (!rg || typeof rg !== "object") continue;
                                     nh += '<div class="small mono">mref ' + escapeHtml(String(rg.startRef ?? "?")) + "–" + escapeHtml(String(rg.endRef ?? "?"))
