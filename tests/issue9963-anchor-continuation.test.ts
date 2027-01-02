@@ -161,8 +161,11 @@ test("#9963: continuation books the tail with NO D op — the fold summary carri
         assert.notEqual(v.reconcile, true);
         assert.equal(v.reconcileAnchorRid, undefined);
 
-        // record the client's fresh tail (production records ONLY the tail), exactly
-        // as the incremental lane does: incrementalResend=true, reanchor=false.
+        // Record the client's fresh tail through the same planner dispatch the
+        // incremental lane uses (incrementalResend=true, reanchor=false → the
+        // upsertEgressRows leg). Production records the kernel output minus the
+        // carrier with prev=base (lane-run.ts / core-pipeline.ts #9556); here we
+        // isolate the tail to prove the leg itself never D-retires the carrier.
         const tailConv = [
             { id: "u-new", role: "user", text: "the client's new question after the fold" },
             { id: "a-new", role: "assistant", text: "the regenerated reply", direction: "res" },
@@ -176,6 +179,129 @@ test("#9963: continuation books the tail with NO D op — the fold summary carri
         const newOps = ustore().egressFlowPage(sid, maxSeqBefore, 100000).rows;
         assert.ok(newOps.length > 0 && newOps.every((r) => r.rowType !== "D"), "only I/U ops after the fold, never D");
         assert.ok(view3.some((r) => typeof r.rid === "number" && r.rid > (carrier!.rid as number)), "the tail booked fresh above the carrier");
+    } finally {
+        closeStore(store, dir, db);
+        rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+// ---- Test C: fail-closed shim — a store WITHOUT the flow probe must hard-fail
+// on a dead (fold-retired) anchor, even though the rid WAS issued (no silent
+// recovery without flow validation, rule 0). ----
+test("#9963: a store shim lacking egressFlowRidIssued fails closed on a dead anchor", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "9963-shim-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    try {
+        const sid = "9963-shim";
+        const ctx = makeCtx(sid);
+        ctx.session.metadata["egressAuthority"] = true;
+        const ustore = () => store.egressOpLogStore()!;
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
+        await store.writeNow(persistable(ctx, ctx.messages));
+        const view1 = ustore().egressStateView(sid);
+        const anchorRid = view1.filter((r) => r.direction === "res" && typeof r.rid === "number" && r.rid >= 10 && r.rid <= 40)[0]!.rid as number;
+        store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, anchorRid);
+        const view0 = ustore().egressStateView(sid);
+        const byRaw = ctx.session.state.messageRefs.byRaw;
+        const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+        const rebuilt = rebuildCoreFromLog(conversation);
+        assert.ok(rebuilt);
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
+        ctx.messages = stamped as unknown as CoreMessage[];
+        assert.equal(applyRanges(SPEC(), ctx).outcome, "applied");
+        ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" });
+        const view2 = ustore().egressStateView(sid);
+        assert.equal(view2.filter((r) => r.direction === "res" && r.rid === anchorRid).length, 0, "anchor retired by the fold");
+        assert.equal(ustore().egressFlowRidIssued!(sid, anchorRid), true, "the dead anchor WAS issued");
+        // The shim has egressStateView but NO flow probe → cannot prove issuance →
+        // must hard-fail rather than continue (fail closed).
+        const real = ustore();
+        const shim = { egressStateView: (s: string) => real.egressStateView(s) } as never;
+        const hit = {
+            anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
+            elementSpans: [], body: {} as never, imageProbeHit: true,
+            protocol: "anthropic", bodySystemText: "",
+        } as never;
+        let caught: unknown = null;
+        try {
+            assembleIncrementalView({ hit, st: shim, sessionId: sid, log: () => {}, lastAnchorRid: anchorRid });
+        } catch (e) { caught = e; }
+        assert.ok(caught instanceof IncrementalResendError, "a shim without the flow probe must hard-fail (fail closed)");
+        assert.match((caught as Error).message, /is not a live ledger row in the egress ledger/);
+    } finally {
+        closeStore(store, dir, db);
+        rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+// ---- Test D: a NON-EMPTY client tail through the assembler — the continuation
+// seeds the whole live view (carrier included) AND appends + re-keys the decoded
+// tail (exercises parseTailElements/convertTail/rekeyWindowCores, not just the
+// record leg). ----
+test("#9963: continuation appends a non-empty client tail onto the carrier-bearing seed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "9963-tail-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    try {
+        const sid = "9963-tail";
+        const ctx = makeCtx(sid);
+        ctx.session.metadata["egressAuthority"] = true;
+        const ustore = () => store.egressOpLogStore()!;
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
+        await store.writeNow(persistable(ctx, ctx.messages));
+        const view1 = ustore().egressStateView(sid);
+        const anchorRid = view1.filter((r) => r.direction === "res" && typeof r.rid === "number" && r.rid >= 10 && r.rid <= 40)[0]!.rid as number;
+        store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, anchorRid);
+        const view0 = ustore().egressStateView(sid);
+        const byRaw = ctx.session.state.messageRefs.byRaw;
+        const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+        const rebuilt = rebuildCoreFromLog(conversation);
+        assert.ok(rebuilt);
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
+        ctx.messages = stamped as unknown as CoreMessage[];
+        const res = applyRanges(SPEC(), ctx);
+        assert.equal(res.outcome, "applied");
+        ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" });
+        const view2 = ustore().egressStateView(sid);
+        assert.ok(view2.find((r) => r.type === "acp_summary"), "fold booked a carrier");
+        assert.equal(view2.filter((r) => r.direction === "res" && r.rid === anchorRid).length, 0, "anchor retired by the fold");
+
+        // Build a real wire body: [anchor element (server reply), tail user, tail assistant].
+        const elems = [
+            { role: "assistant", content: [{ type: "text", text: "the old reply carrying the dead anchor" }] },
+            { role: "user", content: [{ type: "text", text: "the client's new question after the fold" }] },
+            { role: "assistant", content: [{ type: "text", text: "the regenerated reply" }] },
+        ];
+        const elemTexts = elems.map((e) => JSON.stringify(e));
+        let bodyText = '{"messages":[';
+        const spans: { start: number; end: number }[] = [];
+        elemTexts.forEach((t, i) => {
+            if (i > 0) bodyText += ",";
+            const start = bodyText.length;
+            bodyText += t;
+            spans.push({ start, end: bodyText.length });
+        });
+        bodyText += "]}";
+        const body = {
+            totalBytes: Buffer.byteLength(bodyText, "utf8"),
+            sliceText: (s: number, e: number) => bodyText.slice(s, e),
+            fullText: async () => bodyText,
+            materialize: async () => Buffer.from(bodyText, "utf8"),
+            imageReserveText: async () => bodyText,
+        } as never;
+        const hit = {
+            anchorRid, anchorIndex: 0, total: 3, arrayKey: "messages",
+            elementSpans: spans, body, imageProbeHit: true,
+            protocol: "anthropic", bodySystemText: "",
+        } as never;
+        const v = assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: () => {}, lastAnchorRid: anchorRid });
+        assert.notEqual(v.reconcile, true, "continuation must not reconcile");
+        assert.equal(v.tailCount, 2, "the two post-anchor elements form the tail");
+        assert.ok(JSON.stringify(v.seed).includes("the thirty-one folded messages agree to refactor the cache layer"), "seed keeps the carrier");
+        assert.ok(v.core.length > v.seed.length, "the tail was appended onto the seed");
+        assert.ok(JSON.stringify(v.core).includes("the client's new question after the fold"), "the decoded tail rides in the served core");
+        assert.ok(JSON.stringify(v.core).includes("the regenerated reply"), "both tail elements appended");
     } finally {
         closeStore(store, dir, db);
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

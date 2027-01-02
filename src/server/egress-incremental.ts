@@ -1393,6 +1393,18 @@ export function assembleIncrementalView(opts: {
             //     the dead anchor) that the client's truncated tail can never re-supply
             //     — permanent content loss (#10147's bug). The next turn's save() mints
             //     a fresh anchor on a live row and the session self-heals.
+            //
+            // SCOPE NOTE (review): the probe validates ISSUANCE only (an I birth row
+            // exists), not WHY the row died, and does not itself assert a carrier is
+            // live. That is safe by construction: a compress fold books its D-run and
+            // the carrier-I in ONE atomic txn (egress-state.ts), so a flow-issued dead
+            // anchor in a folded ledger ALWAYS has a live carrier in the view; and a
+            // non-fold retirement (#9301 reconcile) keeps the client's anchor LIVE, so
+            // it never reaches this dead-anchor arm. A rid retired with NO carrier
+            // (a discarded partial) was either never an I row (issued=false → hard
+            // fail) or is the anchor-lost fork handled above. Empty view → anchorRowIdx
+            // = -1 → the prefix-rebuild guard below hard-fails (no silent empty seed);
+            // unreachable in production since an empty ledger routes to bootstrap.
             const issued = st.egressFlowRidIssued?.(sessionId, hit.anchorRid) ?? false;
             if (!issued) {
                 log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row and never issued in the flow — hard fail`);
