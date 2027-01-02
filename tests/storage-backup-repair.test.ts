@@ -25,11 +25,15 @@
  *      stolen out from under an active writer);
  *   5. the verdict helpers classify healthy / corrupt / unopenable files
  *      correctly, and --json output is machine-parseable.
+ *   6. repair requires a positive corruption verdict: an inspection blocked
+ *      by a SQLite lock leaves the index and its sidecars in place, for
+ *      both backup restore and no-backup salvage (#8368).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqliteDatabase, probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
@@ -142,6 +146,59 @@ test("quickCheckVerdict: healthy db passes, truncation is a corrupt FAIL verdict
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+for (const phase of ["open", "quick_check"] as const) {
+    test(`quickCheckVerdict: numeric SQLite exception codes at ${phase}`, { skip: !probeBuiltinSqlite() && "node:sqlite is unavailable" }, (t) => {
+        const sqlite = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+        const cases: Array<{ name: string; errcode: unknown; corrupt: boolean }> = [
+            { name: "CORRUPT", errcode: 11, corrupt: true },
+            { name: "NOTADB", errcode: 26, corrupt: true },
+            { name: "CORRUPT_VTAB", errcode: 267, corrupt: true },
+            { name: "CORRUPT_SEQUENCE", errcode: 523, corrupt: true },
+            { name: "CORRUPT_INDEX", errcode: 779, corrupt: true },
+            { name: "BUSY", errcode: 5, corrupt: false },
+            { name: "BUSY_SNAPSHOT", errcode: 517, corrupt: false },
+            { name: "IOERR", errcode: 10, corrupt: false },
+            { name: "IOERR_READ", errcode: 266, corrupt: false },
+            { name: "IOERR_CORRUPTFS", errcode: 8458, corrupt: false },
+            { name: "LOCKED", errcode: 6, corrupt: false },
+            { name: "CANTOPEN", errcode: 14, corrupt: false },
+            { name: "READONLY", errcode: 8, corrupt: false },
+            { name: "ERROR", errcode: 1, corrupt: false },
+            { name: "string", errcode: "11", corrupt: false },
+            { name: "fraction", errcode: 11.5, corrupt: false },
+            { name: "NaN", errcode: Number.NaN, corrupt: false },
+            { name: "missing", errcode: undefined, corrupt: false },
+            { name: "outside int32", errcode: 2 ** 32 + 11, corrupt: false },
+            { name: "negative", errcode: -245, corrupt: false },
+        ];
+        const dir = tmpDir();
+        try {
+            const dbPath = buildSeedDb(dir);
+            const original = readFileSync(dbPath);
+            for (const entry of cases) {
+                const error = Object.assign(new Error("simulated SQLite inspection failure"), {
+                    code: "ERR_SQLITE_ERROR", errcode: entry.errcode,
+                });
+                function throwError(): never { throw error; }
+                const mocked = phase === "open"
+                    ? t.mock.method(sqlite, "DatabaseSync", throwError)
+                    : t.mock.method(sqlite.DatabaseSync.prototype, "prepare", throwError);
+                try {
+                    assert.deepEqual(quickCheckVerdict(dbPath), {
+                        ok: false, detail: error.message, corrupt: entry.corrupt,
+                    }, entry.name);
+                } finally {
+                    mocked.mock.restore();
+                }
+            }
+            assert.deepEqual(readFileSync(dbPath), original, "mocked inspections must not alter the healthy file");
+            assert.equal(quickCheckVerdict(dbPath).ok, true);
+        } finally {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+        }
+    });
+}
 
 test("liveWriterPid: live pid detected, dead/stale/absent/malformed all clear", { skip: SKIP_NO_ENGINE }, () => {
     const dir = tmpDir();
@@ -376,6 +433,51 @@ test("repair refuses to swap a HEALTHY index for a backup (rollback-by-typo guar
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+for (const fromBackup of [true, false]) {
+    test(`repair ${fromBackup ? "--from" : "without --from"}: refuses a healthy index locked by another connection`, { skip: SKIP_NO_ENGINE }, async () => {
+        const dir = tmpDir();
+        let writer: ReturnType<typeof openSqliteDatabase>["db"] | undefined;
+        try {
+            const dbPath = buildSeedDb(dir);
+            const backup = await runStorageBackupCommand({ dir, json: true });
+            assert.equal(backup.code, 0, backup.text);
+            const backupPath = (JSON.parse(backup.text) as { backup: string }).backup;
+            writer = openSqliteDatabase(dbPath).db;
+            writer.exec("PRAGMA journal_mode=DELETE");
+            writer.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, 'openai', 'active', 1, 1, '{}', '{}')").run("newer-session");
+            const original = readFileSync(dbPath);
+            writer.exec("BEGIN EXCLUSIVE");
+            const files = readdirSync(dir).sort();
+            const blocked = quickCheckVerdict(dbPath);
+            assert.equal(blocked.ok, false);
+            assert.equal(blocked.corrupt, false, blocked.detail);
+            assert.match(blocked.detail, /locked/i);
+
+            const result = await runStorageRepairCommand({ dir, from: fromBackup ? backupPath : undefined, json: true });
+            assert.equal(result.code, 1, result.text);
+            assert.match(result.text, /cannot confirm corruption/i);
+            assert.match(result.text, /locked/i);
+            assert.deepEqual(readdirSync(dir).sort(), files, "refusal must leave the file set in place");
+            assert.deepEqual(readFileSync(dbPath), original, "refusal must not replace or rewrite index.db");
+
+            writer.exec("ROLLBACK");
+            writer.close();
+            writer = undefined;
+            const { db } = openSqliteDatabase(dbPath);
+            try {
+                const rows = db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as Array<{ session_id: string }>;
+                assert.deepEqual(rows.map((row) => row.session_id), ["newer-session", "s0-seed", "s1-seed", "s2-seed"]);
+            } finally {
+                db.close();
+            }
+            assert.equal(quickCheckVerdict(dbPath).ok, true, "the original database is healthy after releasing the lock");
+        } finally {
+            writer?.close();
+            rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+        }
+    });
+}
 
 test("repair (no --from): salvage extracts what survived into a fresh schema", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();
