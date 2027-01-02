@@ -560,6 +560,10 @@ const responsesAdapter: WireLaneAdapter = {
     dialect: "function",
     imageReserveWire: "responses",
     conversationField: "input",
+    // #9527: responses is the only wire whose hosts declare msgids in RUN
+    // form (#8732 fan-out — adjacent equal wire ids share one declared
+    // entry). Policy data for the R3 identity gate; the spine never tests it.
+    msgidRunForm: true,
     renderStrategy: ({ isCompactionTrigger }) => (knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result"),
     // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
     // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
