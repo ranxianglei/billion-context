@@ -1748,9 +1748,10 @@ async function handleRequest(
         // receipts (kernel-no-touch, #388) — the two gates move together.
         // detectAcpArtifacts stays last — it
         // re-encodes the whole history and must only run for the all-bili
-        // subset (same short-circuit discipline as the demotedSide gate below;
-        // proxy-mode traffic never reaches it because the plugin header gate
-        // fails first).
+        // subset (the demotedSide gate below no longer shares this conjunct —
+        // #9929 moved demotion to marker classification — but the same
+        // short-circuit discipline applies here; proxy-mode traffic never
+        // reaches it because the plugin header gate fails first).
         const sideAgent = pluginRequestAgentHeader(req.headers);
         // #5135: claude code session-title sidecar (proxy mode, header-less):
         // fires ~1ms ahead of the first main turn under the SAME

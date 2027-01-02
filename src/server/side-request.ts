@@ -794,11 +794,12 @@ export function isAuxiliarySidecarByHeaders(headers: Record<string, string | str
 }
 
 // #2170 measure 1: the two lane gates extracted from src/server.ts so they have
-// ONE home and an exhaustive truth-table test. They are PURE — the two effects
-// that guard demotion (detectAcpArtifacts' full-history re-encode and the
-// stripLeakedBiliTools mutation) stay in the caller and MUST stay lazily
-// evaluated after demoteGate (never hoisted — see the sideRequestLike note in
-// src/server.ts: the artifact scan may only run for the all-bili subset).
+// ONE home and an exhaustive truth-table test. They are PURE — the effects that
+// guard demotion (the per-request classifyPluginSource ruling and the
+// stripLeakedBiliTools mutation) stay in the caller, and the mutation MUST stay
+// lazily evaluated LAST behind the cheap gate conjuncts (never hoisted — #2170
+// discipline; the pre-#9929 detectAcpArtifacts content scan is retired and no
+// longer guards demotion).
 export interface DemoteGateSignals {
     countTokens: boolean;
     responsesCompact: boolean;
@@ -824,7 +825,8 @@ export interface SideLaneSignals {
     responsesCompact: boolean;
     protocol: WireProtocol | null;
     // stripLeakedBiliTools() ran and stripped (only ever true when demoteGate
-    // held and detectAcpArtifacts returned null — the caller's short-circuit).
+    // held and classifyPluginSource returned a non-conversation source — the
+    // caller's short-circuit).
     stripApplied: boolean;
     sideIntent: boolean;
     requestAgent: string | undefined;
