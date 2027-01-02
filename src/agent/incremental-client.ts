@@ -34,6 +34,13 @@ export const INCREMENTAL_TURN_MARKER_HEADER = "x-bili-plugin-turn";
  * purpose (the lane ignores it) — pure in-process correlation. */
 export const INCREMENTAL_TURN_ID_HEADER = "x-bili-turn-id";
 
+/** Marks an init whose output-budget field the client rewrote to the model's
+ *  declared capability (see src/agent/output-budget.ts); value = stash id.
+ *  Honored by createPrepareDirectSend exactly like the incremental id: a
+ *  degraded direct send must carry the host's ORIGINAL budget, never the
+ *  rewritten one — the raw body really would overflow upstream. */
+export const OUTPUT_BUDGET_REWRITE_HEADER = "x-bili-output-budget-rewrite";
+
 let turnIdCounter = 0;
 
 /** Fresh per-request turn id: time base + process counter + random tail.
@@ -87,15 +94,20 @@ export function originalBodyForTurn(turnId: string): string | null {
  *  (every non-incremental traffic) keep today's byte-identical behavior. */
 export function createPrepareDirectSend(): (url: string, input: string | URL | Request, init: RequestInit | undefined) => Promise<DirectSendPrep> {
     return async (_url, input, init) => {
-        let turnId: string | null = null;
+        let stashId: string | null = null;
         try {
             const src = (init?.headers ?? (input instanceof Request ? input.headers : undefined)) as ConstructorParameters<typeof Headers>[0] | undefined;
-            if (src !== undefined) turnId = new Headers(src).get(INCREMENTAL_TURN_ID_HEADER);
+            if (src !== undefined) {
+                const h = new Headers(src);
+                // Either mutation marker proves the body was replaced; both
+                // stash under the same TTL'd map, so one lookup covers both.
+                stashId = h.get(INCREMENTAL_TURN_ID_HEADER) ?? h.get(OUTPUT_BUDGET_REWRITE_HEADER);
+            }
         } catch {
-            turnId = null;
+            stashId = null;
         }
-        if (turnId === null) return { outcome: "as-is" };
-        const body = originalBodyForTurn(turnId);
+        if (stashId === null) return { outcome: "as-is" };
+        const body = originalBodyForTurn(stashId);
         return body === null ? { outcome: "unrestorable" } : { outcome: "restored", body };
     };
 }

@@ -456,6 +456,35 @@ test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#
     assert.equal(starved.max_tokens, 393_216, "starve target logic is untouched by the lane flag");
 });
 
+test("restoreOutputBudget: the 2027-01-02 dsh signature — wire max_completion_tokens=1 — restores to the declared capability, never to a learned 1", () => {
+    // Incident replay (magpie group/coding, openai chat wire, 9 MB raw body): pi-ai's
+    // clampMaxTokensToContext sizes the budget from the RAW history (floor 1), so
+    // every main turn reached the proxy with max_completion_tokens=1. With NO ceiling
+    // the restore could only learn 1 from the session — the self-confirming loop that
+    // ended a turn after 4242 tokens. The capability header is what breaks it.
+    _resetDshMidBandWarningsForTest();
+    const lines: string[] = [];
+    const log = (_lvl: string, msg: string): void => { lines.push(msg); };
+    const tools = [{ type: "function", function: { name: "bash" } }];
+    const M = "magpie/group/coding";
+    const CAP = 128_000;
+    const s = metaSession("dsh-wire-one");
+    const starved = { max_completion_tokens: 1, tools, model: M };
+    restoreOutputBudget(starved, s, log, CAP, true);
+    assert.equal(starved.max_completion_tokens, CAP, "wire 1 is restored to the declared capability");
+    assert.equal(s.metadata.outputBudgetHighWater, undefined, "a 1 is never recorded as the high-water");
+    assert.ok(lines.some((l) => l.includes("output budget restored 1 -> 128000")), "the restore names both values");
+    // Without any declared capability the floor is the absolute 32768 — the
+    // pre-#3438 behavior, unchanged by the lane flag (and NOT 1: a learned 1 is
+    // below the >200 gate, so it can never be replayed as a ceiling).
+    const bare = metaSession("dsh-wire-one-no-cap");
+    bare.metadata.outputBudgetHighWater = 1;
+    const floor = { max_completion_tokens: 1, tools, model: M };
+    restoreOutputBudget(floor, bare, log, undefined, true);
+    assert.equal(floor.max_completion_tokens, OUTPUT_RESTORE_ABSOLUTE_FLOOR, "no capability: absolute floor");
+    assert.equal(bare.metadata.outputBudgetHighWater, 1, "the stray 1 is not promoted");
+});
+
 test("restoreOutputBudget: dsh-lane mid-band WITHOUT a ceiling forwards verbatim and warns once per session+model (#3438)", () => {
     _resetDshMidBandWarningsForTest();
     const warns: string[] = [];

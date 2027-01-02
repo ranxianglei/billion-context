@@ -215,6 +215,11 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     // lane, hanging e2e-native-opencode's one-shot + compress lanes on the 400
     // (envelope FAULT). Proven to belong, re-added here.
     "x-bili-turn-id",
+    // Output-budget rewrite marker (src/agent/output-budget.ts
+    // OUTPUT_BUDGET_REWRITE_HEADER): same family as x-bili-turn-id — pure
+    // host↔bili bookkeeping on the plugin lane, stripped at egress by
+    // src/server/headers.ts, so the guard must tolerate it.
+    "x-bili-output-budget-rewrite",
     // zcode memory-attribution family (src/session-id.ts zcodeMemoryConversation):
     // -query-source, -session-type. tests/zcode-memory-isolation.test.ts sends
     // them on the plugin lane; the guard 400'd x-zcode-session-type.

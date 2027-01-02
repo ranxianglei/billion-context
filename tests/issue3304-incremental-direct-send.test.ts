@@ -8,7 +8,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installNativeFetchIntercept, withRestoredBody, _resetForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
-import { createPrepareDirectSend, incrementalEnvelopeConversationId, INCREMENTAL_TURN_ID_HEADER, rememberOriginalBody, originalBodyForTurn, __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
+import { stashOriginalBudgetBody } from "../src/agent/output-budget.ts";
+import { createPrepareDirectSend, incrementalEnvelopeConversationId, INCREMENTAL_TURN_ID_HEADER, OUTPUT_BUDGET_REWRITE_HEADER, rememberOriginalBody, originalBodyForTurn, __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 
 const ORIGINAL_BODY = JSON.stringify({ model: "claude-test", max_tokens: 1024, messages: [{ role: "user", content: "hello" }] });
 const DELTA_BODY = JSON.stringify({ conversationId: "conv-1", sinceSeq: 3, path: "/v1/messages", request: { model: "claude-test" }, messages: [{ role: "assistant", content: "hi" }] });
@@ -31,6 +32,26 @@ test("#3304 createPrepareDirectSend: no turn id on bare string input ⇒ as-is",
     const hook = createPrepareDirectSend();
     const prep = await hook("http://x/v1/messages", "http://x/v1/messages", undefined);
     assert.deepEqual(prep, { outcome: "as-is" });
+});
+
+test("output-budget rewrite: a degraded direct send restores the host's ORIGINAL budget (the raw body really would overflow)", async () => {
+    // The client raised max_completion_tokens 1 -> 128000 for the PROXIED send. If
+    // the proxy dies before the send lands, the interceptor falls back to a direct
+    // upstream send of the same init; that send must carry the host's own 1 again, or
+    // a 9 MB raw body would be offered 128000 output tokens it can never get.
+    try {
+        __resetIncrementalClientForTests();
+        const hostBody = JSON.stringify({ model: "group/coding", messages: [{ role: "user", content: "x" }], max_completion_tokens: 1 });
+        const rewritten = JSON.stringify({ model: "group/coding", messages: [{ role: "user", content: "x" }], max_completion_tokens: 128000 });
+        const init: RequestInit = { method: "POST", body: rewritten };
+        const id = stashOriginalBudgetBody(init, hostBody);
+        assert.equal(new Headers(init.headers).get(OUTPUT_BUDGET_REWRITE_HEADER), id);
+        assert.deepEqual(await createPrepareDirectSend()("http://x/v1/chat/completions", "http://x/v1/chat/completions", init), { outcome: "restored", body: hostBody });
+        // No rewrite marker on an untouched request: byte-identical as-is.
+        assert.deepEqual(await createPrepareDirectSend()("http://x/v1/chat/completions", "http://x/v1/chat/completions", { method: "POST", body: hostBody }), { outcome: "as-is" });
+    } finally {
+        __resetIncrementalClientForTests();
+    }
 });
 
 test("#3304 createPrepareDirectSend: turn id + stashed original ⇒ restored (init headers)", async () => {
