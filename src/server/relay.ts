@@ -3107,7 +3107,9 @@ async function forwardCapturedInner(
                     // next turn serves the identical bytes. The current loop round's
                     // own output (acp_loop_* reasoning/text) is not booked yet (deferred
                     // to res-done) and rides on top; the compress call/result frames are
-                    // dropped because the booked receipt now carries them.
+                    // ephemeral and never booked (owner ruling 2027-01-03, #10297) — the
+                    // carrier / receipt row IS the durable compression tail — so
+                    // isCompressLoopFrame drops them here.
                     let viewed: BiliMessage[] = [];
                     let servedFromLedger = false;
                     if (egMode) {
