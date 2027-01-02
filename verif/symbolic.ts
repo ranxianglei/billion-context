@@ -1011,11 +1011,19 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       execStmt(stmts[i]!, frame, st, depth);
       const bc = st.breakCond;
       const cc = st.continueCond;
+      const th = st.thrown;
       const bcT = bc !== null && constBool(bc) !== false;
       const ccT = cc !== null && constBool(cc) !== false;
-      if (bcT || ccT) {
-        const stopCond = (bc && cc ? orFold(bc as Bool<"main">, cc as Bool<"main">) : ((bc ?? cc) as Bool<"main">)) as Bool<"main">;
-        if (process.env.VERIF_SEQ_DEBUG) console.log(`[seq-stop] after line=${sf.getLineAndCharacterOfPosition(stmts[i]!.getStart(sf)).line + 1} stopConst=${constBool(stopCond)} rest=${stmts.length - i - 1} hard=${st.hardRet} thrownTrue=${constBool(st.thrown) === true} bcTerm=${(stopCond as unknown as { c?: unknown }).c ?? (stopCond as unknown as { op?: unknown }).op} ccT=${ccT}`);
+      const thT = th !== null && constBool(th) !== false;
+      if (bcT || ccT || thT) {
+        // #10109: a CONDITIONAL throw stops the block too — the remaining
+        // statements belong to the not-thrown path only.
+        let stopCond: Bool<"main"> | null = null;
+        if (bcT) stopCond = orFold(stopCond, bc) ?? null;
+        if (ccT) stopCond = orFold(stopCond, cc) ?? null;
+        if (thT) stopCond = orFold(stopCond, th) ?? null;
+        if (stopCond === null) break;
+        if (process.env.VERIF_SEQ_DEBUG) console.log(`[seq-stop] after line=${sf.getLineAndCharacterOfPosition(stmts[i]!.getStart(sf)).line + 1} stopConst=${constBool(stopCond)} rest=${stmts.length - i - 1} hard=${st.hardRet} thrownTrue=${constBool(st.thrown) === true} ccT=${ccT}`);
         if (i + 1 < stmts.length && constBool(stopCond) !== true) {
           const f2: Frame = { vars: new Map(frame.vars) };
           const s2: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations, pathCond: andFold(st.pathCond, notFold(stopCond)) };
@@ -1025,7 +1033,6 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         break;
       }
       if (st.hardRet) break;
-      if (constBool(st.thrown) === true) break;
     }
   };
 
@@ -1371,7 +1378,10 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       const tf: Frame = { vars: new Map(frame.vars) };
       const ts_: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
       execStmt(stmt.tryBlock, tf, ts_, depth);
-      if (ts_.thrown && stmt.catchClause) {
+      if (ts_.thrown !== null && constBool(ts_.thrown) === false) ts_.thrown = null;
+      if (ts_.thrown !== null && constBool(ts_.thrown) === null && stmt.catchClause) {
+        execConditionalCatch(tf, ts_, stmt.catchClause, depth);
+      } else if (ts_.thrown && stmt.catchClause) {
         ts_.thrown = null; // caught
         if (stmt.catchClause.variableDeclaration?.name && ts.isIdentifier(stmt.catchClause.variableDeclaration.name)) {
           tf.vars.set(stmt.catchClause.variableDeclaration.name.text, { kind: "any" });
@@ -1506,6 +1516,27 @@ const mergeBranch = (
     const pushAll = <T,>(dst: T[], src: T[]): void => { if (src !== dst) for (const x of src) dst.push(x); };
     pushAll(st.assumptions, thenState.assumptions); if (elseState) pushAll(st.assumptions, elseState.assumptions);
     // degradations shared (single array across copies)
+  };
+
+  const execConditionalCatch = (tf: Frame, ts_: RunState, catchClause: ts.CatchClause, depth: number): void => {
+    // #10109 conditional throw: the catch arm runs ONLY under the thrown
+    // condition. execSeq already narrowed the try's post-throw statements to
+    // ¬thrown, so tf's bindings hold the thrown-path values when the condition
+    // holds; overlay the catch arm under it and keep the try-completion state
+    // on the other arm.
+    const thrownCond = ts_.thrown!;
+    ts_.thrown = null; // caught on the thrown arm
+    const cf: Frame = { vars: new Map(tf.vars) };
+    const cs: RunState = {
+      ...ts_, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null,
+      assumptions: ts_.assumptions, degradations: ts_.degradations,
+      pathCond: andFold(ts_.pathCond, thrownCond),
+    };
+    if (catchClause.variableDeclaration?.name && ts.isIdentifier(catchClause.variableDeclaration.name)) {
+      cf.vars.set(catchClause.variableDeclaration.name.text, { kind: "any" });
+    }
+    execStmt(catchClause.block, cf, cs, depth);
+    mergeBranch(tf, ts_, thrownCond, cf, cs, null, null);
   };
 
   const valEq = (a: SymVal, b: SymVal): Bool<"main"> | null => {
