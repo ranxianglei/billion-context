@@ -105,11 +105,20 @@ interface BringUpCase {
     refuseShutdown?: boolean;
     userZone?: boolean;
     stalePort?: number;
+    /** Rebuilt-twin arm: the resident's registered watcher-pid set (#1753). */
+    watchers?: number[];
+    /** Resident's recorded code fingerprint (defaults to "old-build"). */
+    staleFingerprint?: string;
+    /** Resident's declared lane (defaults to "dsh"). */
+    staleLane?: string;
 }
 
 async function runBringUp(t: BringUpCase) {
     const clock = fakeClock();
     const shutdownCalls: string[] = [];
+    const errs: string[] = [];
+    const origErr = console.error;
+    console.error = (...a: unknown[]): void => { errs.push(a.map(String).join(" ")); };
     let spawnCalls = 0;
     let staleDead = false;
     const stalePort = t.stalePort ?? 18787;
@@ -122,16 +131,21 @@ async function runBringUp(t: BringUpCase) {
         // parentPid ≠ process.pid ⇒ owner heartbeat stays inert in these units.
         { host: "127.0.0.1", port: 18787, passthrough: false, debug: false, lane: "dsh", parentPid: 999_999 },
         {
+            // Our own code bytes for the fingerprint comparisons below: the
+            // fixture script whose sha256 is FP_HASH (default would be the
+            // tsx loader on process.argv[1], i.e. never equal to a fixture).
+            scriptPath: FP_SCRIPT,
             fetchImpl: async (url) => ({ ok: url.startsWith(ORIGIN) }),
             fetchHealthInfo: async (origin) => {
                 if (origin !== staleOrigin || staleDead) return { ok: false };
-                const info: { ok: boolean; instanceId: string; pid: number; watchdog: { armed: boolean }; version?: string } = {
+                const info: { ok: boolean; instanceId: string; pid: number; watchdog: { armed: boolean; watchers?: number[] }; version?: string } = {
                     ok: true,
                     instanceId: "old-instance",
                     pid: process.pid,
                     watchdog: { armed: t.armed ?? true },
                 };
                 if (t.healthVersion !== undefined) info.version = t.healthVersion;
+                if (t.watchers !== undefined) info.watchdog.watchers = t.watchers;
                 return info;
             },
             spawnImpl,
@@ -140,8 +154,8 @@ async function runBringUp(t: BringUpCase) {
             // probeLiveInstances sources candidates from the instance FILE view
             // plus the real registry (not injectable), so the resident must be
             // visible through the file to reach the rotation decision.
-            readInstanceFile: (): ProxyInstanceFile => staleInstance(stalePort, t.userZone ?? false),
-            listRegistryInstances: (): ProxyInstanceFile[] => [staleInstance(stalePort, t.userZone ?? false), mineMarker()],
+            readInstanceFile: (): ProxyInstanceFile => resident(),
+            listRegistryInstances: (): ProxyInstanceFile[] => [resident(), mineMarker()],
             requestInstanceShutdown: async (origin) => {
                 shutdownCalls.push(origin);
                 if (t.refuseShutdown) return false;
@@ -154,9 +168,57 @@ async function runBringUp(t: BringUpCase) {
             isConnectable: async (origin) => origin === staleOrigin ? !staleDead : true,
             isPidAlive: (pid) => (pid === process.pid ? !staleDead : false),
         },
-    );
-    return { shutdownCalls, spawnCalls, handle, clock };
+    ).finally(() => { console.error = origErr; });
+    function resident(): ProxyInstanceFile {
+        const inst = staleInstance(stalePort, t.userZone ?? false);
+        if (t.staleFingerprint !== undefined) inst.codeFingerprint = t.staleFingerprint;
+        if (t.staleLane !== undefined) inst.lane = t.staleLane;
+        return inst;
+    }
+    return { shutdownCalls, spawnCalls, handle, clock, errs };
 }
+
+// Rebuilt twin (split-brain fix): a SAME-version resident with DIFFERENT code
+// bytes — an in-place rebuild of a host-managed copy (dev tree, patched
+// profile) — is not attachable (fingerprint), not strictly older (so #3544
+// never rotated it) and healthy (so the quiesce gate let it run): the new
+// spawn drifted to another port and BOTH wrote the same sessions dir (#394
+// split-brain). When the resident's every registered watcher is our own owner
+// pid, we are its only owner and rotate it like a strictly-older build.
+test("rebuilt twin: same version + different bytes + only our owner pid registered → rotated off our canonical port", async () => {
+    const r = await runBringUp({ healthVersion: VERSION, watchers: [999_999] });
+    assert.deepEqual(r.shutdownCalls, [ORIGIN], "asked the rebuilt twin for a graceful shutdown");
+    assert.equal(r.spawnCalls, 1);
+    assert.equal(r.handle.port, 18787, "took the canonical port instead of drifting");
+    assert.ok(r.errs.some((e) => e.includes("rotating rebuilt twin") && e.includes("same v" + VERSION) && e.includes("owned only by pid 999999")), `reason named: ${r.errs.join(" | ")}`);
+});
+
+test("rebuilt twin: a registered FOREIGN watcher (another live host) → never rotated", async () => {
+    const r = await runBringUp({ healthVersion: VERSION, watchers: [999_999, 4242] });
+    assert.equal(r.shutdownCalls.length, 0, "left alone — someone else still owns it");
+    assert.equal(r.spawnCalls, 1);
+});
+
+test("rebuilt twin: watcher set not reported (pre-#1753 build) or empty → never rotated", async () => {
+    const r = await runBringUp({ healthVersion: VERSION, watchers: [] });
+    assert.equal(r.shutdownCalls.length, 0);
+    assert.equal(r.spawnCalls, 1);
+});
+
+test("rebuilt twin: identical bytes are attachable, never a rotation target", async () => {
+    // Harness note: the fixture resident answers with OUR pid and a foreign
+    // instance id, so the attach gate declines it and bring-up spawns — the
+    // invariant under test is only that matching bytes are never a rotation
+    // target (no shutdown request).
+    const r = await runBringUp({ healthVersion: VERSION, watchers: [999_999], staleFingerprint: FP_HASH });
+    assert.equal(r.shutdownCalls.length, 0);
+    assert.ok(!r.errs.some((e) => e.includes("rotating")), `no rotation log: ${r.errs.join(" | ")}`);
+});
+
+test("rebuilt twin: a resident on ANOTHER lane is never rotated even with our owner pid", async () => {
+    const r = await runBringUp({ healthVersion: VERSION, watchers: [999_999], staleLane: "pi" });
+    assert.equal(r.shutdownCalls.length, 0);
+});
 
 test("#3544 discovery bring-up rotates a strictly-older same-lane resident off our canonical port", async () => {
     const r = await runBringUp({ healthVersion: "0.0.1" });
