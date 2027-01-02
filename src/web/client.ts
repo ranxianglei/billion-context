@@ -4842,11 +4842,13 @@ function changelogCatOf(rawLine) {
             const clearPt = $("clear-passthrough");
             const pt = cfg.passthrough;
             // #1426: passthrough shows where it came from; env-driven cannot be cleared from here
+            // #9811: env wins over the file on reload (PUT refuses with 409), so hide the
+            // clear button when the source is env — a file-sourced toggle stays clearable.
             if (pt && pt.enabled) {
                 ptState.className = "badge ok";
                 ptState.textContent = t("cfg.pt_on");
                 ptSource.textContent = pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file");
-                clearPt.hidden = pt.source !== "env";
+                clearPt.hidden = pt.source === "env";
             } else {
                 ptState.className = "badge disk";
                 ptState.textContent = t("cfg.pt_off");
