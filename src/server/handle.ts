@@ -72,6 +72,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
+import { discardAllowed } from "./stream-discard-guard.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
@@ -550,7 +551,27 @@ async function handleRequest(
         // wire protocol (streamProtocol===null) is NOT streamed: the incremental arm
         // could not run anyway, so the legacy full-buffer path handles it.
         if (streamCandidate && streamProtocol !== null) {
-            streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission });
+            // #10119 N1: the prefix discard is gated on the REQUEST'S OWN ledger
+            // being booked. Mid-stream the only provable key is the header-derived
+            // one (see stream-discard-guard.ts), so an unprovable request keeps its
+            // bytes resident instead of discarding a prefix the empty-ledger
+            // bootstrap path (#9633) still needs → the anchored-body 400 is gone
+            // for fork children / post-reset replays while EVERY fail-closed ruling
+            // stays byte-identical.
+            const hasLedgerRows = (sessionId: string): boolean =>
+                (getStore().egressOpLogStore()?.egressStateMaxSeq(sessionId) ?? 0) > 0;
+            streamed = await streamReadBody(streamProtocol, req, {
+                decodingSignal,
+                admission,
+                discardGuard: (snapshot) => discardAllowed({
+                    protocol: streamProtocol,
+                    headers: req.headers,
+                    sessionHeader: opts.sessionHeader,
+                    subagentSplit: opts.subagentSplit,
+                    snapshot,
+                    hasLedgerRows,
+                }),
+            });
             bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
             inboundBytes = streamed.rawBytes;
             // Mirror the legacy decode block's header hygiene: once the body is
