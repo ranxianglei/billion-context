@@ -221,6 +221,23 @@ export const LIVE_FILES = [
     // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
     // no ports); zone band is belt-and-braces — the entry is for the tripwire
     "tests/egress-dupwrite-guard.test.ts",
+    // #10002: Codex plugin-management TOML surgery — spawnSync("python3",
+    // tomllib) validates the rewritten config.toml in a mkdtemp fixture;
+    // synchronous short-lived children, no ports, no network, no credentials,
+    // safe under --test-concurrency. Registered for the SPAWN_RE tripwire
+    // alone, like #3890/#5114.
+    "tests/codex-bili-header-comment.test.ts",
+    // #9987: prepareCodexHome overlay strips the user [mcp_servers.bili.env]
+    // subtable — spawnSync python3 tomllib parses the emitted config.toml in
+    // mkdtemp fixtures; the ORIGIN constant is never bound (manageRouting:
+    // false, no listener), no ports, no network. Registered for the SPAWN_RE
+    // tripwire alone, like #3890/#5114.
+    "tests/codex-config-bili-subtable.test.ts",
+    // #9968: Hermes JSONC config reads — drives hermes-plugin/__init__.py via
+    // spawnSync python3 (30s timeout) against a per-case mkdtemp base with
+    // XDG-sandboxed env; no ports, no listeners, no shared state. Registered
+    // for the SPAWN_RE tripwire alone, like #3890/#5114.
+    "tests/hermes-jsonc-config.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
