@@ -1207,7 +1207,9 @@ export function apply(ctx: ClientContext): void {
                         height: "100%",
                         minHeight: 0,
                         border: "none",
-                        background: "transparent",
+                        // #8845: opaque ground matching the pinned palette, so a
+                        // translucent/wallpaper host never shows through the frame.
+                        background: theme === "dark" ? "#0d1117" : theme === "light" ? "#ffffff" : "transparent",
                     },
                 },
             );
@@ -1374,7 +1376,8 @@ export function apply(ctx: ClientContext): void {
                         height: EMBED_HEIGHT,
                         border: "1px solid rgba(127,127,127,0.4)",
                         borderRadius: 8,
-                        background: "transparent",
+                        // #8845: opaque ground, same as the Context tab frame.
+                        background: theme === "dark" ? "#0d1117" : theme === "light" ? "#ffffff" : "transparent",
                     },
                 }),
             );
