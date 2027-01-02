@@ -292,15 +292,23 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         }
         // whole-content removal only under carrier strictness: every part is
         // a single-key {text} and the joined text matches a panel / nudge.
+        // #9942: role-aware, matching the anthropic/openai messages walk —
+        // only a USER panel / nudge echo is spliced (counted); a model echo
+        // degrades to a space so the turn survives (splicing a model turn
+        // between two user turns would leave consecutive user contents).
         const allPlain = parts.every(
             (p) => isPlainRecord(p) && Object.keys(p).length === 1 && typeof p.text === "string",
         );
         if (allPlain) {
             const joined = parts.map((p) => (p as Record<string, unknown>).text as string).join("");
-            if (isAcpPanelText(joined) || isNudgeEchoText(joined)) {
+            const panel = isAcpPanelText(joined);
+            const nudge = isNudgeEchoText(joined);
+            if (role === "user" && (panel || nudge)) {
                 contents.splice(i, 1);
-                counts.panels += isAcpPanelText(joined) ? 1 : 0;
-                counts.nudges += isNudgeEchoText(joined) && !isAcpPanelText(joined) ? 1 : 0;
+                if (panel) counts.panels++;
+                else counts.nudges++;
+            } else if (role === "model" && nudge && !panel) {
+                c.parts = [{ text: " " }];
             }
         }
     }
@@ -335,9 +343,16 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         const latestUserTurn = i === lastUserIdx;
         if (typeof rec.content === "string") {
             rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });
-            if (role === "user" && isNudgeEchoText(rec.content as string)) {
-                input.splice(i, 1);
-                counts.nudges++;
+            // #9942: role-aware nudge echo, matching the anthropic/openai
+            // walk — a user echo is spliced and counted, an assistant echo
+            // degrades to a space (not counted).
+            if (isNudgeEchoText(rec.content as string)) {
+                if (role === "user") {
+                    input.splice(i, 1);
+                    counts.nudges++;
+                } else {
+                    rec.content = " ";
+                }
             }
         } else if (Array.isArray(rec.content)) {
             for (const part of rec.content) {
