@@ -27,3 +27,15 @@ export function joinControl(): string {
 export function joinNumberElement(): string {
   return (["a", 2] as (string | number)[]).join(",");
 }
+export function joinCondNull(c: boolean): string {
+  return ([c ? "a" : null] as (string | null)[]).join(",");
+}
+export function joinCondNullPair(c: boolean): string {
+  return ([c ? "a" : null, "b"] as (string | null)[]).join(",");
+}
+export function joinCondUndef(c: boolean): string {
+  return ([c ? "a" : undefined] as (string | undefined)[]).join(",");
+}
+export function joinCondNullArray(c: boolean): string {
+  return ([c ? ["a"] : null] as (string[] | null)[]).join(",");
+}

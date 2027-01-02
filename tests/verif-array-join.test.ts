@@ -38,6 +38,31 @@ function arrConstLen(ctx: Ctx, elems: string[], len: number): SymVal {
   };
 }
 
+function evalCondTerm(t: Node, cVal: boolean): string | number | boolean {
+  if (t.kids.length === 0) {
+    if (t.c !== undefined) return t.c;
+    if (t.op === "c") return cVal;
+    throw new Error(`unexpected leaf term: ${t.op}`);
+  }
+  if (t.op === "ite") {
+    const c = evalCondTerm(t.kids[0]!, cVal);
+    assert.equal(typeof c, "boolean");
+    return evalCondTerm(c === true ? t.kids[1]! : t.kids[2]!, cVal);
+  }
+  if (t.op === "app1") {
+    const fn = t.kids[0]!.op;
+    const a = evalCondTerm(t.kids[1]!, cVal);
+    if (fn === "not") return !a;
+  }
+  if (t.op === "app2") {
+    const fn = t.kids[0]!.op;
+    const a = evalCondTerm(t.kids[1]!, cVal);
+    const b = evalCondTerm(t.kids[2]!, cVal);
+    if (fn === "str.++") return `${a}${b}`;
+  }
+  throw new Error(`unexpected application: ${t.op}/${t.kids[0]?.op}`);
+}
+
 function evalJoinTerm(t: Node, nVal: number): string | number | boolean {
   if (t.kids.length === 0) {
     if (t.c !== undefined) return t.c;
@@ -127,6 +152,48 @@ test("verif #10048: symbolic len guards each slot with If(k < len, ...)", () => 
     const expected = ["a", "b", "c"].slice(0, len).join("-");
     assert.equal(evalJoinTerm(t, len), expected, `symbolic term evaluates to JS result at len=${len}`);
   }
+});
+
+test("verif #10048: conditional null element keeps its tag and renders empty under null", () => {
+  const t = probe("joinCondNull", (ctx) => ({ c: { kind: "bool", t: ctx.Bool.const("c") } }));
+  assert.equal(t.c, undefined, "conditional null must not fold to the concrete arm");
+  assert.equal(evalCondTerm(t, true), (["a"] as (string | null)[]).join(","));
+  assert.equal(evalCondTerm(t, false), ([null] as (string | null)[]).join(","));
+  assert.equal(evalCondTerm(t, true), "a");
+  assert.equal(evalCondTerm(t, false), "");
+});
+
+test("verif #10048: conditional null element keeps the separator and its neighbors", () => {
+  const t = probe("joinCondNullPair", (ctx) => ({ c: { kind: "bool", t: ctx.Bool.const("c") } }));
+  assert.equal(t.c, undefined, "conditional null must not fold to a constant string");
+  assert.equal(evalCondTerm(t, true), (["a", "b"] as (string | null)[]).join(","));
+  assert.equal(evalCondTerm(t, false), ([null, "b"] as (string | null)[]).join(","));
+  assert.equal(evalCondTerm(t, true), "a,b");
+  assert.equal(evalCondTerm(t, false), ",b");
+});
+
+test("verif #10048: conditional undefined element keeps its tag and renders empty under undefined", () => {
+  const t = probe("joinCondUndef", (ctx) => ({ c: { kind: "bool", t: ctx.Bool.const("c") } }));
+  assert.equal(t.c, undefined, "conditional undefined must not fold to the concrete arm");
+  assert.equal(evalCondTerm(t, true), (["a"] as (string | undefined)[]).join(","));
+  assert.equal(evalCondTerm(t, false), ([undefined] as (string | undefined)[]).join(","));
+  assert.equal(evalCondTerm(t, true), "a");
+  assert.equal(evalCondTerm(t, false), "");
+});
+
+test("verif #10048: conditional null non-scalar element still degrades loudly", () => {
+  const ctx = newCtx();
+  const r = translateFunction({
+    file,
+    function: "joinCondNullArray",
+    params: { c: { kind: "bool", t: ctx.Bool.const("c") } },
+    ctx,
+  }).exec();
+  assert.ok(
+    r.degradations.some((d) => d.includes("join")),
+    `expected a join degradation (got: ${r.degradations.join("; ") || "none"})`,
+  );
+  assert.equal(r.ret?.kind, "any", "degraded join yields an opaque value");
 });
 
 test("verif #10048: non-string, non-nullish element degrades loudly", () => {

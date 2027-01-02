@@ -696,6 +696,20 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     }
     if (a.kind === "undef" && b.kind !== "undef") return mergeVal(cond.not(), b, { kind: "undef" }) === null ? { kind: "any" } : b;
     if (b.kind === "undef" && a.kind !== "undef") return a;
+    // Except scalar returns (the sibling rule to the undef arm above):
+    // `cond ? "a" : null` is a real JS null on one path — dropping the null
+    // arm folds the value to "a" and downstream consumers (join, truthiness)
+    // never see it. Track it as nullUnder on the scalar instead.
+    if (a.kind === "null" && (b.kind === "num" || b.kind === "str" || b.kind === "bool")) {
+      const bn = (b as { nullUnder?: Bool<"main"> }).nullUnder;
+      const nn = bn ? orFold(cond, bn) : cond;
+      return { ...(b as object), nullUnder: nn } as SymVal;
+    }
+    if (b.kind === "null" && (a.kind === "num" || a.kind === "str" || a.kind === "bool")) {
+      const an = (a as { nullUnder?: Bool<"main"> }).nullUnder;
+      const nn = an ? orFold(notFold(cond), an) : notFold(cond);
+      return { ...(a as object), nullUnder: nn } as SymVal;
+    }
     if (a.kind === "null" && b.kind !== "null") return b;
     if (b.kind === "null" && a.kind !== "null") return a;
     if (a.kind !== b.kind) {
@@ -3056,7 +3070,15 @@ const mergeBranch = (
             const ek = recv.elems[k]!;
             let piece: Str;
             if (ek.kind === "str") {
-              piece = ek.undefUnder ? ctx.If(ek.undefUnder, ctx.String.val(""), ek.t) : ek.t;
+              // JS join renders both null and undefined elements as "" — a
+              // scalar carrying a conditional nullish tag (ternary/branch
+              // merge with a null/undefined arm) must keep the guard instead
+              // of folding to its concrete arm.
+              const absent = orFold(
+                (ek as { undefUnder?: Bool<"main"> }).undefUnder,
+                (ek as { nullUnder?: Bool<"main"> }).nullUnder,
+              );
+              piece = absent ? ctx.If(absent, ctx.String.val(""), ek.t) : ek.t;
             } else if (ek.kind === "null" || ek.kind === "undef") {
               piece = ctx.String.val("");
             } else {
