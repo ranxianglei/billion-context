@@ -552,7 +552,19 @@ so the plugin can never route codex's own traffic. Three postures:
 |---|---|
 | `bili codex` (launcher) | Full zero-config: a self-managed lane proxy (#1660 zone, sticky port) + cert-MITM env injected into codex — tools *and* compression |
 | `bili plugin install codex` + a running bili + self-exported `HTTPS_PROXY` | Tools + compression for power users who manage their own env |
-| `bili plugin install codex` alone | The four tools appear in codex but no conversation is proxied, so there is nothing for them to act on; `tools/list` fails with -32003 (`bili proxy unreachable … — start bili or set BILI_MCP_PROXY`) when nothing is reachable |
+| `bili plugin install codex` alone, with no resident proxy | The four tools appear in codex but no conversation is proxied; `tools/list` fails with -32003 (`bili proxy unreachable … — start bili or set BILI_MCP_PROXY`) when nothing is reachable. The native route/hook faces are deliberately NOT written in this state — a route pointing at a dead port would break plain `codex` — so this is the pre-#3178 posture; run `bili start` or `bili service install`, then re-run install to gain them |
+
+**Native routing (#3178).** `bili plugin install codex` also writes a reversible
+`openai_base_url` model route (`http://127.0.0.1:<codex-lane-port>/bili/<upstream>`),
+a `[[hooks.SessionStart]]` attach-only hook (codex ≥ 0.160) and a `bili` skill into the
+same `~/.codex/config.toml`, and registers a per-user service — Linux systemd user unit,
+Windows Task Scheduler task — that keeps the lane proxy resident, so plain `codex` is
+proxied end to end. Ownership is content-based: a user- or CC-Switch-owned
+`openai_base_url` is reported as a conflict and never overwritten. The route and hook
+faces are written only when a proxy is resident (the service just registered, or one
+already listening); with neither (macOS today), the install keeps the MCP-only posture
+above and says so. `bili service install|status|restart|enable|disable|remove` manages
+the service directly.
 
 **Concurrent sessions (#3203).** Several `bili codex` launches may run at once in the same project directory with the same `CODEX_HOME`: each launch takes its own per-session overlay slot (`<CODEX_HOME>-bili-s<N>`, pool of 16) and its own lane proxy, so routing, MCP conversation binding, and compression state never cross between sessions. With the shared-state default (codex ≥ 0.147.0) both sessions' history lands in the ONE live state db in the real home and survives any exit order — see `BILI_CODEX_STATE_MODE` in configuration.md. Older binaries, or `BILI_CODEX_STATE_MODE=legacy`, keep one exclusive overlay per home: the second concurrent launch is refused with `BILI_OVERLAY_BUSY`.
 

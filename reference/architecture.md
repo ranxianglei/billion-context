@@ -156,6 +156,19 @@ billion-context/
 │   ├── responses-system-sections.ts # Responses head developer message section joining — one separator source for the steady turn and the compress-loop round 2 (#6922/#9389)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
+│   ├── codex/                    # Codex native lane support
+│   │   └── bootstrap-hook.ts     #   SessionStart attach-only bootstrap (#3178)
+│   ├── codex-integration/        # One-command codex integration: route/hook/skill TOML surgery
+│   │   ├── cc-switch.ts          #   cc-switch manager detection (route-ownership hints)
+│   │   ├── hooks.ts              #   [[hooks.SessionStart]] planner — additive, fail-open
+│   │   ├── route.ts              #   openai_base_url surgery: install/restore, conflicts only reported
+│   │   ├── skill.ts              #   bili skill bundle under <CODEX_HOME>/skills
+│   │   ├── status.ts             #   read-only integration state probe (route + proxy + evidence)
+│   │   └── toml-field.ts         #   scalar surgery above the first table header (no parser)
+│   ├── proxy-service/            # Resident proxy registration: systemd user / Windows schtasks
+│   │   ├── service.ts            #   install/remove/restart/enable/disable + status
+│   │   ├── systemd.ts            #   Linux unit planner (pure argv)
+│   │   └── task-scheduler.ts     #   Windows schtasks planner (hidden vbs runner)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)
 │   ├── registry-snapshot.json    # Bundled full models.dev snapshot (offline floor)
 │   ├── session.ts                # Session model + in-memory store (bounded, MAX_SESSIONS)

@@ -421,6 +421,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `BILI_WORKBUDDY_PROXY` | string | unset | — | Origin pin for the workbuddy lane (default: the resident http://127.0.0.1:8787). |
 | `BILI_WORKBUDDY_UPSTREAM` | string | unset | — | Upstream pin for the workbuddy lane (default: https://www.workbuddy.ai). |
 | `BILI_CODEX_STATE_MODE` | string | auto | — | codex state handling: auto (shared db via CODEX_SQLITE_HOME on modern codex, legacy overlay copies otherwise), shared, or legacy. Shared mode runs up to 16 concurrent sessions, one per-session overlay slot each; legacy keeps one exclusive overlay at a time. |
+| `BILI_CODEX_HOOK_ORIGIN` | string | (built-in) | — | Override the origin the codex SessionStart bootstrap hook probes before reporting runtime info (default: the codex lane origin). Test and special-environment setups only. |
 | `BILI_ATTACH_HEALTH_DEADLINE_MS` | number | (built-in) | — | Deadline for attach health checks when joining an external daemon. |
 | `BILI_SPAWN_WAIT_MS` | number | (built-in) | — | Initial health-wait window (ms) for a freshly spawned proxy child before the launcher extends the wait. |
 | `BILI_SLOW_START_GRACE_MS` | number | (built-in) | — | Extra grace (ms) for a still-alive child that is slow to bind (slow store, AV scan, shared-store lock contention); the total spawn budget is the sum of the two. |

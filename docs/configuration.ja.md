@@ -418,6 +418,7 @@
 | `BILI_WORKBUDDY_PROXY` | string | unset | — | workbuddy レーン用の origin 固定（既定：レジデント http://127.0.0.1:8787）。 |
 | `BILI_WORKBUDDY_UPSTREAM` | string | unset | — | workbuddy レーン用のアップストリーム固定（既定：https://www.workbuddy.ai）。 |
 | `BILI_CODEX_STATE_MODE` | string | auto | — | codex 状態の処理: auto（モダン codex では CODEX_SQLITE_HOME 経由の共有 DB、それ以外はレガシーオーバーレイコピー）、shared、または legacy。shared モードでは最大 16 個の並行セッションを処理し、それぞれに 1 つのセッション別オーバーレイスロットを使用する。legacy は同時に 1 つの排他オーバーレイを保持する。 |
+| `BILI_CODEX_HOOK_ORIGIN` | string | (built-in) | — | codex の SessionStart ブートストラップフックが報告前にプローブする origin の上書き(既定:codex レーン origin)。テスト/特殊環境専用。 |
 | `BILI_ATTACH_HEALTH_DEADLINE_MS` | number | (built-in) | — | 外部デーモンに参加する際のヘルスチェック接続の期限。 |
 | `BILI_SPAWN_WAIT_MS` | number | (built-in) | — | 新規に生成されたプロキシ子プロセスについて、ランチャーが待機を延長するまでの初期ヘルスウェイトウィンドウ（ms）。 |
 | `BILI_SLOW_START_GRACE_MS` | number | (built-in) | — | まだ生存しているがバインドが遅い子プロセス（低速ストレージ、AVスキャン、共有ストレージのロック競合など）に対する追加の猶予時間（ms）。生成の総予算はこれら2つの合計である。 |
