@@ -32,22 +32,25 @@ export function finalizeSseLineEndings(buf: string): string {
 }
 
 /** Frame newly decoded chunks without repeatedly scanning an unfinished
- *  event. Normalize only the new chunk plus a possible split CR, and join
+ *  event. Normalize only the new chunk, skip a possible split LF, and join
  *  incomplete line fragments once when that line ends. Frames preserve the
  *  existing LF-normalized `split("\n\n")` semantics, including EOF residuals. */
 export function createSseFramer(): {
     push(chunk: string): Generator<string>;
     finish(): Generator<string>;
 } {
-    let pendingCr = "";
+    let skipLf = false;
     let lineParts: string[] = [];
     let frameParts: string[] = [];
 
     function* push(chunk: string): Generator<string> {
-        let text = normalizeSseLineEndings(pendingCr + chunk);
-        pendingCr = text.endsWith("\r") ? "\r" : "";
-        if (pendingCr) text = text.slice(0, -1);
-        let start = 0;
+        if (!chunk) return;
+        // A CR already ends the line. Waiting for another packet here can
+        // strand a CR-only terminal. Skip only its optional LF, before
+        // normalizing (the next packet may itself begin with a lone CR).
+        let start = skipLf && chunk[0] === "\n" ? 1 : 0;
+        skipLf = chunk.endsWith("\r");
+        const text = finalizeSseLineEndings(chunk);
         let end: number;
         while ((end = text.indexOf("\n", start)) !== -1) {
             if (end > start) lineParts.push(text.slice(start, end));
@@ -69,9 +72,7 @@ export function createSseFramer(): {
     }
 
     function* finish(): Generator<string> {
-        // A final lone CR is one terminator. Resolving it with an LF uses
-        // the same split-CRLF path and contributes exactly one normalized LF.
-        if (pendingCr) yield* push("\n");
+        skipLf = false;
         const tail = [...frameParts, ...lineParts].join("");
         frameParts = [];
         lineParts = [];
@@ -79,6 +80,16 @@ export function createSseFramer(): {
     }
 
     return { push, finish };
+}
+
+/** The last event field wins. An empty field resets the event name. */
+export function sseEventName(frame: string): string | null {
+    let name = "";
+    for (const line of frame.split("\n")) {
+        if (line.startsWith("event:")) name = line.slice(6).trim();
+        else if (line === "event") name = "";
+    }
+    return name || null;
 }
 
 /** Data fields of one already-framed, LF-normalized SSE event form ONE

@@ -179,6 +179,14 @@ rewrite until dsh gains a settings-path env or an upstream loopback opt-out.
 Overlay dirs created by older versions are left in place and never merged back
 into the real home.
 
+## Responses tool continuation and stream completion
+
+An output slot can arrive before its item ID, call ID or arguments. The adapter reconciles added items, deltas, done items and the final snapshot. A local function needs one unambiguous call/result pair per invocation. Reuse its call ID when available and distinct, otherwise allocate a fresh ID for the private replay. Preserve client calls and their arguments on the wire. Pending reasoning belongs to its matching continuation and retains its original position relative to commentary.
+
+If a round hides a private call or the upstream changes a published call ID, the client cannot answer the upstream call list. Discard the saved response pointer and rebuild the next request from the ledger. A subsequent internal round with a fresh response ID can establish a new pointer. Buffer at most 64 KiB of out-of-order item envelopes. Argument deltas keep streaming. A late reasoning item can precede an already streamed tool in the completed snapshot without changing published indices.
+
+A closed item alone cannot authorize tool execution. A valid completion ends the parsed round. Failed, incomplete, contradictory or truncated responses keep visible output and suppress private execution. Raw forwarding allows 250 ms for trailing frames after a verified terminal, including a split CRLF. After 64 KiB of read-ahead it continues on demand within that deadline. The client disconnect signal cancels pending reads. See `tests/responses-private-continuation.test.ts` and `tests/stream-terminal.test.ts`.
+
 ## Two compression modes — who executes `compress`
 
 The proxy runs in one of two modes, and **the mode decides who executes

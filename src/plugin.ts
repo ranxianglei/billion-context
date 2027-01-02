@@ -26,7 +26,8 @@ import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
-import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventName } from "./sse-util.js";
+import { boundResponsesBody, isResponsesTerminal } from "./stream-terminal.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, tagEchoStripArmed, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
@@ -5164,9 +5165,21 @@ export async function pipePluginResponsesWithStrip(
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
     degenerateRetryMaxAttempts?: number,
 ): Promise<void> {
-    let reader = stream.getReader();
+    let reader = boundResponsesBody(stream).getReader();
     let decoder = new TextDecoder("utf-8");
     let buf = "";
+    const releaseReader = () => {
+        // A tee sibling can still own the source. Never await its EOF.
+        void reader.cancel().catch(() => {});
+        reader.releaseLock();
+    };
+    const switchReader = (next: ReadableStream<Uint8Array>) => {
+        releaseReader();
+        reader = boundResponsesBody(next).getReader();
+        decoder = new TextDecoder("utf-8");
+        buf = "";
+        return !res.destroyed && !res.writableEnded;
+    };
     const acc: UsageSample = {};
     const replyItems = new Map<number, Record<string, unknown>>();
     const replyItemBytes = new Map<number, number>();
@@ -5374,15 +5387,7 @@ export async function pipePluginResponsesWithStrip(
         heldOutputIndex = undefined;
         heldResponseId = undefined;
         tagFilter.flush();
-        try {
-            await reader.cancel();
-        } catch {
-            /* already closed */
-        }
-        reader = next.getReader();
-        decoder = new TextDecoder("utf-8");
-        buf = "";
-        return true;
+        return switchReader(next);
     };
     // #8936 (review LOW-1): one save per stream, same gate as the chat pipe's
     // saveReply. A rule-violating upstream that repeats response.completed
@@ -5773,17 +5778,7 @@ export async function pipePluginResponsesWithStrip(
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
         tagFilter.flush();
-        // The first attempt is terminal and its body is drained; close the
-        // reader we are abandoning rather than leaving the socket held.
-        try {
-            await reader.cancel();
-        } catch {
-            /* already closed */
-        }
-        reader = next.getReader();
-        decoder = new TextDecoder("utf-8");
-        buf = "";
-        return true;
+        return switchReader(next);
     };
     interface RespArgStream {
         filter: TagEchoFilter;
@@ -5872,7 +5867,7 @@ export async function pipePluginResponsesWithStrip(
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
                     // #9320: event-line wins, data JSON type is the fallback (#549).
-                    const type = sseEventLine(rawEvent) ?? ev["type"];
+                    const type = sseEventName(rawEvent) ?? ev["type"];
                     // #9054: track the highest output_index seen so the synthesized
                     // anchor message item lands AFTER every upstream item (next slot).
                     const outputIndexMeta = ev["output_index"];
@@ -5977,7 +5972,10 @@ export async function pipePluginResponsesWithStrip(
                         await write(out + rawEvent + "\n\n");
                         continue;
                     }
-                    if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
+                    // #2323: passthrough also accepts a type-only completion.
+                    // It cannot authorize proxy execution in the parsed loop.
+                    const typeOnly = type === "response.completed" && ev.type === type && ev.response === undefined && ev.error == null;
+                    if (typeOnly || isResponsesTerminal(type, ev)) {
                         sawTerminal = true;
                         // #9484: see the done-family twin above — disarmed machine ⇒
                         // no echo-SHAPE rebuild, no "stripped" claim; the exact-
@@ -6239,28 +6237,10 @@ export async function pipePluginResponsesWithStrip(
         emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        releaseReader();
         reply?.foldEarly();
-        reader.releaseLock();
         res.end();
     }
-}
-
-// #9320: the Responses SSE frame parser must read the `event:` line. The
-// OpenAI Responses wire signals every frame (including the terminal) via the
-// SSE `event:` field, and the data JSON on those frames carries NO `type`
-// field. Reading only `data:` (the old behavior) made every event-line-only
-// upstream invisible: response.completed was never recognized, reply.save()
-// never fired, the deferred req batch was discarded by finalizeStream(false),
-// and the egress flow stayed empty — so the next turn's compress window fell
-// back to the raw pre-record (id="") rows and every range "cannot be anchored".
-// Mirrors the kernel loop's precedence (adapter-responses.ts extractEventType):
-// the explicit `event:` line wins; the data JSON `type` is the fallback for
-// pure-data frames (#549).
-function sseEventLine(rawEvent: string): string | null {
-    for (const l of rawEvent.split("\n")) {
-        if (l.startsWith("event:")) return l.slice(6).trim();
-    }
-    return null;
 }
 
 // The pipes can release a batch of synthetic tails, held snapshots and raw

@@ -963,14 +963,23 @@ test("F8 (#549): responses adapter accepts data-only SSE frames (no event: lines
     }
 });
 
-test("F8 (#549): explicit event: line wins over data payload type", async () => {
+test("F8 (#549): explicit event: line wins over data payload type for ordinary events", async () => {
     const stream = mockStream(
-        `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "m1", output_index: 0, delta: "X" })}\n\n`,
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.in_progress", item_id: "m1", output_index: 0, delta: "X" })}\n\n`,
+        `event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n`,
     );
     const events = await collectParseEvents(createResponsesAdapter(), stream, 1);
-    const done = events.find((e) => e.kind === "done");
-    assert.ok(done, "done yielded");
-    if (done && done.kind === "done") assert.equal(done.finishReason, "completed", "explicit event: takes precedence over data type");
+    assert.ok(events.some(e => e.kind === "text" && e.delta === "X"));
+    assert.ok(events.some(e => e.kind === "done" && e.finishReason === "completed"));
+});
+
+test("a conflicting data type cannot authorize a Responses completion", async () => {
+    const stream = mockStream(
+        `event: response.completed\ndata: {"type":"response.output_text.delta","response":{"status":"completed"}}\n\n`,
+    );
+    const events = await collectParseEvents(createResponsesAdapter(), stream, 1);
+    assert.ok(events.some(e => e.kind === "done" && e.finishReason === "failed" && e.truncated));
+    assert.ok(!events.some(e => e.kind === "done" && e.finishReason === "completed"));
 });
 
 test("F8 (#549): data-only responses stream completes cleanly end-to-end (no synthetic failure)", async () => {
