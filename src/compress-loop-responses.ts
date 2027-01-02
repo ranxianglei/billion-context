@@ -6,7 +6,7 @@ import {
 import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
-import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
+import { executeProxyToolAsync, buildVisibilityMarker, stripModelVisibleAnchors } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
 import { type ResponseInputItem } from "acp-kernel/wire";
@@ -191,7 +191,7 @@ export async function compressLoopResponsesJson(
             }
                 const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
-            if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
+            if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: stripModelVisibleAnchors(buildVisibilityMarker(call.name, toolResult.text)) });
         }
         // #4166: no blanket re-voicing on this path. Everything bili pushes
         // above is born user; the resent client items keep their own voices —

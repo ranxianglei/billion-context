@@ -48,11 +48,19 @@ import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
 import { promptInputTotal, type WireProtocol } from "../util.js";
+import { ANCHOR_OPEN, ANCHOR_TAG_STRIP_RE } from "../server/egress-anchor.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 
 export const MAX_LOOP_ROUNDS = 10;
+
+/** #10250: the #9036 wire anchor is a client/persistence artifact — model-visible
+ *  loop copies (proxy tool results, re-fed recovery receipts) drop the exact
+ *  rendered form, while client frames keep it verbatim (#9963/#10014). */
+export function stripModelVisibleAnchors(text: string): string {
+    return text.includes(ANCHOR_OPEN) ? text.replace(ANCHOR_TAG_STRIP_RE, "") : text;
+}
 
 /** Keep the shared view's identity without expanding long histories into function arguments. */
 function replaceMessages(target: CoreMessage[], source: readonly CoreMessage[]): void {
@@ -1700,7 +1708,7 @@ export async function* runCompressLoop(
                             contentType: "tool-result",
                             toolName: pr.name,
                             toolCallId: pr.callId,
-                            text: pr.result,
+                            text: stripModelVisibleAnchors(pr.result),
                         };
                         coreMessages.push(toolResultMsg);
                         // #2701: on a threads turn this tool_result is the ONLY
@@ -1735,7 +1743,7 @@ export async function* runCompressLoop(
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",
                             contentType: "text",
-                            text: buildVisibilityMarker(pr.name, pr.result),
+                            text: stripModelVisibleAnchors(buildVisibilityMarker(pr.name, pr.result)),
                         });
                         // #2701: visibility markers are CLIENT-side noise; they
                         // are streamed to the client (emitMarker) and deliberately
@@ -1867,11 +1875,13 @@ export async function* runCompressLoop(
             // bad compress call killed a running task mid-work (#5220 report;
             // #5179 Anthropic field case). #5220 flips the default: feed the
             // failure to the MODEL and let IT decide. The retry body carries ONE
-            // plain assistant receipt whose bytes are exactly the visibility
-            // markers already streamed to the client, so the client's transcript
-            // carries the same bytes into its next request and the provider's
-            // frozen prefix never diverges — no ephemeral frames, no seam, fuzz
-            // stays green. Bounded twice over: the narrow #156 breaker (every
+            // plain assistant receipt with the same marker order/dedup as the
+            // visibility markers already streamed to the client, so the client's
+            // transcript carries the same receipt shape into its next request and
+            // the provider's prefix stays aligned — no ephemeral frames, no seam.
+            // The server-generated receipt anchor is stripped on the wire
+            // (#10250), so the receipt is NOT byte-identical to the client frames
+            // (the model never sees the anchor, #9036). Bounded twice over: the narrow #156 breaker (every
             // signature in the round already failed before → ping-pong → break)
             // and MAX_LOOP_ROUNDS above. Threads-continue turns and
             // visibilityMarkers=false requests keep the old contract: their client/
@@ -1909,11 +1919,12 @@ export async function* runCompressLoop(
                 sigs.forEach((s) => failedSigs.add(s));
                 // Splice the retry body: strip THIS round's ephemeral failure
                 // frames (they must never reach upstream — #1548/#4186) and
-                // append the recovery receipt as a plain assistant message —
-                // bytes identical to what emitMarker already streamed to the
-                // client this round (same order, same dedup: seenMarkers holds
-                // exactly what went out). Falls through to the normal
-                // re-request path below.
+                // append the recovery receipt as a plain assistant message.
+                // Same order and dedup as what emitMarker streamed to the
+                // client this round (seenMarkers holds what went out), but the
+                // server-generated receipt anchor is stripped on the wire
+                // (#10250), so the receipt is NOT byte-identical to the client
+                // frames. Falls through to the normal re-request path below.
                 const dropIds = new Set<string>();
                 for (const pr of failedMutating) {
                     dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
@@ -1926,7 +1937,7 @@ export async function* runCompressLoop(
                 coreMessages.length = kept;
                 if (streamedMarkers.length > 0) {
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
-                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
+                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: stripModelVisibleAnchors(streamedMarkers.join("")) });
                 } else {
                     // Every failure marker of this round was deduped against an
                     // earlier round — the client saw nothing new, so a receipt
