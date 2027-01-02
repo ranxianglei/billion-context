@@ -179,6 +179,56 @@ function stripFinishReasonChunk(buf: Buffer): Buffer {
     }
 }
 
+interface FinishProseFields {
+    rcIn: string | null;
+    rcOut: string | null;
+    rcField: string;
+    rcAliased: boolean;
+    ctIn: string | null;
+    ctOut: string | null;
+}
+
+// #9943: the finish frame rides through the same prose filtering / alias
+// normalization as every other delta, and any proxy tool_call fragment it
+// carries is stripped (real fragments stay byte-exact, #1039). finish_reason
+// and usage are preserved; returns the original when nothing changed.
+function cleanFinishFrame(
+    parsed: Record<string, unknown>,
+    fields: FinishProseFields,
+    realIndexes: Set<number>,
+): { parsed: Record<string, unknown>; changed: boolean } {
+    const choices = parsed.choices as Array<Record<string, unknown>> | undefined;
+    const choice = choices?.[0];
+    const delta = choice?.delta as Record<string, unknown> | undefined;
+    if (!choice || !delta) return { parsed, changed: false };
+    const cleanDelta: Record<string, unknown> = { ...delta };
+    let changed = false;
+    const tcs = cleanDelta.tool_calls as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(tcs) && tcs.length > 0) {
+        const kept = tcs.filter((tc) => realIndexes.has(typeof tc.index === "number" ? tc.index : 0));
+        if (kept.length !== tcs.length) changed = true;
+        if (kept.length === 0) delete cleanDelta.tool_calls;
+        else cleanDelta.tool_calls = kept;
+    }
+    if (fields.ctIn !== null) {
+        if (fields.ctOut === null || fields.ctOut.length === 0) delete cleanDelta.content;
+        else cleanDelta.content = fields.ctOut;
+        if (fields.ctOut !== fields.ctIn) changed = true;
+    }
+    if (fields.rcIn !== null) {
+        if (fields.rcAliased) {
+            delete cleanDelta[fields.rcField];
+            changed = true;
+        }
+        if (fields.rcOut === null || fields.rcOut.length === 0) delete cleanDelta.reasoning_content;
+        else cleanDelta.reasoning_content = fields.rcOut;
+        if (fields.rcOut !== fields.rcIn) changed = true;
+    }
+    if (!changed) return { parsed, changed: false };
+    const cleanChoices = [{ ...choice, delta: cleanDelta }, ...(choices as Array<Record<string, unknown>>).slice(1)];
+    return { parsed: { ...parsed, choices: cleanChoices }, changed: true };
+}
+
 // OpenAI-wire upstreams disagree on where the cached-prompt count lives: the
 // standard field is prompt_tokens_details.cached_tokens, while DeepSeek reports
 // KV-cache hits as top-level prompt_cache_hit_tokens (#779). Both mean "input
@@ -381,6 +431,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
             // So: buffer EVERYTHING, decide once at finish.
             const rawToolChunks: { json: string; parsed: Record<string, unknown> }[] = [];
             let sawRealToolCall = false;
+            let settledRealIndexes = new Set<number>();
             // #1306: pure accumulation of one frame's tool_call fragments. Runs
             // BEFORE the finish_reason settle so arguments sharing a chunk with
             // finish_reason reach the settle (a settle-first order flushed the
@@ -428,7 +479,10 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
             // passthrough-flagged structured events so the loop counts them;
             // proxy calls → structured events (server-side execution).
             const settleToolCalls = function* (): Generator<ParsedStreamEvent> {
-                if (pending.size === 0) return;
+                if (pending.size === 0) {
+                    settledRealIndexes = new Set();
+                    return;
+                }
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
                     // absorb joins PROXY_TOOL_SET dynamically: its name is configurable per session,
@@ -436,6 +490,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                     if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
+                settledRealIndexes = realIndexes;
                 // #1484: per-call frame summary at the transform boundary so an
                 // upstream-vs-proxy bisection is possible when a client reports a
                 // malformed tool frame. Warn when any settled call has no accumulated
@@ -620,6 +675,24 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                 if (finishReason) {
                     yield* flushFilter();
                     const hadToolCalls = [...pending.values()].some((tc) => tc.name.length > 0 || tc.id.length > 0);
+                    // #9943: the finish frame's prose goes through the same
+                    // filtering/alias normalization as every other delta; the
+                    // frame is rebuilt below so its client bytes match.
+                    const fDelta = delta ?? {};
+                    const fRc = reasoningDeltaIn(fDelta);
+                    const rcIn = fRc !== null ? fRc.value : null;
+                    const rcAliased = fRc !== null && fRc.field !== "reasoning_content";
+                    const rcField = fRc !== null ? fRc.field : "reasoning_content";
+                    const ctIn = typeof fDelta.content === "string" && fDelta.content.length > 0 ? fDelta.content : null;
+                    let rcOut = rcIn;
+                    let ctOut = ctIn;
+                    if (rcIn !== null) {
+                        sawReasoning = true;
+                        rcOut = reasoningFilter.push(rcIn) + reasoningFilter.flush();
+                    }
+                    if (ctIn !== null) {
+                        ctOut = contentFilter.push(ctIn) + contentFilter.flush();
+                    }
                     yield* settleToolCalls();
                     const u = parsed.usage as Record<string, unknown> | undefined;
                     if (u) lastUsageRaw = u;
@@ -629,14 +702,14 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                         outputTokens: typeof u?.completion_tokens === "number" ? u.completion_tokens : undefined,
                         cachedTokens: u ? openaiCachedTokens(u) : undefined,
                     } as ParsedStreamEvent;
+                    const cleaned = cleanFinishFrame(parsed, { rcIn, rcOut, rcField, rcAliased, ctIn, ctOut }, settledRealIndexes);
+                    const cleanRaw = cleaned.changed ? Buffer.from(`data: ${JSON.stringify(cleaned.parsed)}\n\n`, "utf8") : rawBuf;
                     if (sawRealToolCall) {
-                        // The raw finish chunk (provider-measured usage) reaches
-                        // the host verbatim — no rewriting.
-                        const chunk = rawBuf;
-                        // This verbatim chunk IS the round's authoritative completion
-                        // (suppressCompletion); write it once and never fall through
-                        // to the text/reasoning branches (which would re-emit the same
-                        // bytes after the finish reason).
+                        // The sanitized finish chunk (provider-measured usage, proxy
+                        // tool_call fragments stripped, prose cleaned) IS the round's
+                        // authoritative completion (suppressCompletion); write it once
+                        // and never fall through to the text/reasoning branches (which
+                        // would re-emit the same bytes after the finish reason).
                         // #9036: done BEFORE the finish chunk — the core holds
                         // post-done meta frames until save() has run and the anchor
                         // frame is minted, so the anchor lands between the reply body
@@ -646,18 +719,39 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                         maybeSummarizeStrips();
                         yield { kind: "done", finishReason, suppressCompletion: true, thinking: sawReasoning } as ParsedStreamEvent;
                         doneEmitted = true;
-                        yield { kind: "meta", chunk } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: cleanRaw } as ParsedStreamEvent;
                         continue;
-                    } else {
-                        maybeWarnDegenerate(finishReason);
-                        maybeSummarizeStrips();
-                        yield {
-                            kind: "done",
-                            finishReason: hadToolCalls && finishReason === "stop" ? "tool_calls" : finishReason,
-                            thinking: sawReasoning,
-                        } as ParsedStreamEvent;
-                        doneEmitted = true;
                     }
+                    maybeWarnDegenerate(finishReason);
+                    maybeSummarizeStrips();
+                    yield {
+                        kind: "done",
+                        finishReason: hadToolCalls && finishReason === "stop" ? "tool_calls" : finishReason,
+                        thinking: sawReasoning,
+                    } as ParsedStreamEvent;
+                    doneEmitted = true;
+                    // #9943: proxy-only round — forward the sanitized finish frame's
+                    // prose (finish_reason stripped, completion comes from the done
+                    // event / emitCompletion) instead of losing it to the never-replayed
+                    // raw tool-chunk path.
+                    const fwd = stripFinishReasonChunk(cleanRaw);
+                    const hasText = ctOut !== null && ctOut.length > 0;
+                    const hasReason = rcOut !== null && rcOut.length > 0;
+                    if (hasReason && hasText) {
+                        yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
+                        yield { kind: "text", delta: ctOut! } as ParsedStreamEvent;
+                    } else if (hasReason) {
+                        yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
+                    } else if (hasText) {
+                        yield { kind: "text", delta: ctOut!, raw: fwd } as ParsedStreamEvent;
+                    } else if (rcIn !== null) {
+                        yield { kind: "reasoning", delta: rcOut ?? "", raw: fwd } as ParsedStreamEvent;
+                    } else if (ctIn !== null) {
+                        yield { kind: "text", delta: ctOut ?? "", raw: fwd } as ParsedStreamEvent;
+                    } else if (fDelta.role) {
+                        yield { kind: "meta", chunk: fwd, firstRoundOnly: true } as ParsedStreamEvent;
+                    }
+                    continue;
                 }
 
                 if (!delta) continue;
