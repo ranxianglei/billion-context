@@ -41,6 +41,7 @@ import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { bookEgressCompressFold } from "../src/egress-fold-booking.ts";
 import { probeIncrResend, assembleIncrementalView } from "../src/server/egress-incremental.ts";
 import type { Session } from "../src/session.ts";
+import { buildVisibilityMarker } from "../src/loop/core.ts";
 
 setRegistryForTest({});
 const stores: SessionStore[] = [];
@@ -70,7 +71,7 @@ function makeConfig() {
     return config;
 }
 
-function buildMsgs(): Array<Record<string, unknown>> {
+function buildMsgs(count = 10): Array<Record<string, unknown>> {
     const msgs: Array<Record<string, unknown>> = [];
     const push = (role: string, contentType: string, text: string) => msgs.push({ id: "", role, contentType, text });
     push("user", "text", "u1 " + "A".repeat(400));
@@ -83,17 +84,24 @@ function buildMsgs(): Array<Record<string, unknown>> {
     push("assistant", "text", "a4 " + "I".repeat(400));
     push("user", "text", "u5 " + "J".repeat(400));
     push("assistant", "text", "a5 " + "K".repeat(400));
+    // Extra messages for the multi-fold (A#1 mixed-session) test — keep the
+    // alternating user/assistant cadence and the 400-char body.
+    const extraLetters = "LMNOPQRSTUVWXYZ";
+    for (let i = 0; i < Math.max(0, count - 10); i++) {
+        const role = (10 + i) % 2 === 0 ? "user" : "assistant";
+        push(role, "text", `x${11 + i} ` + extraLetters[i % extraLetters.length].repeat(400));
+    }
     return msgs;
 }
 
 /** The real fold-booking input chain (issue9373 pluginSetup shape): record the
  *  conversation, extract foldSrc through egressOpLogSource, fold through
  *  applyCompression, return everything the booking needs. */
-function setup(sid: string) {
+function setup(sid: string, count = 10) {
     const st = openStore();
     const SYSTEM = "SYS-9963";
     const config = makeConfig();
-    const msgs0 = buildMsgs();
+    const msgs0 = buildMsgs(count);
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
     const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
@@ -128,9 +136,10 @@ function setup(sid: string) {
     return { st, sid, config, session, foldSrc, fold: res.fold };
 }
 
-const STAMP_RE = /^<bili-anchor rid="(\d{1,15})"><\/bili-anchor>\n<acp dir="res" tokens="\d+" type="acp_summary">(m\d{5})<\/acp>\n/;
+// B#1: the stamp is APPENDED after the heading, so it sits at the END of the receipt.
+const STAMP_RE = /\n<bili-anchor rid="(\d{1,15})"><\/bili-anchor>\n<acp dir="res" tokens="\d+" type="acp_summary">(m\d{5})<\/acp>$/;
 
-test("#9963: the default-path fold receipt is stamped with a <bili-anchor> + acp tag sharing the booked carrier's LIVE ledger rid", { timeout: 60_000 }, () => {
+test("#9963: the default-path fold receipt is stamped (APPENDED after the heading) with a <bili-anchor> + acp tag sharing the booked carrier's LIVE ledger rid", { timeout: 60_000 }, () => {
     const s = setup("s-9963-default");
     const receipt = bookEgressCompressFold({
         session: s.session,
@@ -138,9 +147,10 @@ test("#9963: the default-path fold receipt is stamped with a <bili-anchor> + acp
         fold: s.fold,
         receiptText: "folded receipt 9963",
     });
+    // B#1: the stamp is APPENDED — the heading stays the receipt's first line.
+    assert.ok(receipt.startsWith("folded receipt 9963"), "the receipt's heading stays its first line (stamp appended, not prepended — B#1)");
     const m = STAMP_RE.exec(receipt);
-    assert.ok(m, `the receipt must START with <bili-anchor> + acp tag (got: ${JSON.stringify(receipt.slice(0, 160))})`);
-    assert.ok(receipt.endsWith("folded receipt 9963"), "the original receipt text follows the stamp unchanged");
+    assert.ok(m, `the receipt must END with <bili-anchor> + acp tag (got: ${JSON.stringify(receipt.slice(-160))})`);
     const anchorRid = Number(m[1]);
     const tagRid = refToIndex(m[2]!);
     assert.ok(tagRid !== null, `the acp tag ref ${m[2]} must parse to a ledger rid`);
@@ -174,6 +184,54 @@ test("#9963: the plugin channel (skipCarrierBooking) books no carrier and return
     assert.equal(carriers.length, 0, "the plugin channel lands no carrier row");
 });
 
+test("#9963 (B#1): the appended stamp PRESERVES the user-visible marker — buildVisibilityMarker still renders the 'Compressed …' heading, never the raw anchor", { timeout: 60_000 }, () => {
+    const s = setup("s-9963-marker");
+    const heading = "[Compressed m00001–m00005 → 1 block(s), ~69575 tokens saved.] folded at 2027-01-01 20:54:05";
+    const receipt = bookEgressCompressFold({
+        session: s.session,
+        foldSrc: s.foldSrc,
+        fold: s.fold,
+        receiptText: heading,
+    });
+    // B#1: the heading stays the receipt's first line, so the 📦 [ACP] shell keeps it.
+    assert.ok(receipt.startsWith(heading), "the heading stays the receipt's first line");
+    const marker = buildVisibilityMarker("compress", receipt);
+    assert.ok(marker.startsWith("\n📦 [ACP] "), "the marker keeps the 📦 [ACP] shell");
+    assert.ok(marker.includes("Compressed m00001–m00005"), "the marker shows the 'Compressed …' heading (B#1)");
+    assert.ok(!marker.includes("<bili-anchor"), "the marker never leaks the raw anchor (B#1)");
+});
+
+test("#9963 (A#1): a later PLUGIN fold on a session that already holds a carrier is NOT stamped with that stale carrier — only THIS fold's booked carriers count", { timeout: 60_000 }, () => {
+    const s = setup("s-9963-mixed", 20);
+    // Fold 1 — default channel: books its carrier and stamps its receipt.
+    const receipt1 = bookEgressCompressFold({
+        session: s.session,
+        foldSrc: s.foldSrc,
+        fold: s.fold,
+        receiptText: "receipt fold 1",
+    });
+    assert.ok(receipt1.includes("<bili-anchor"), "fold 1 (default channel) is stamped with its own carrier");
+    const viewAfterFold1 = s.st.egressStateView(s.sid);
+    const staleCarrier = viewAfterFold1.find((r) => (r.msgid ?? "").startsWith("acp_summary_"));
+    assert.ok(staleCarrier, "fold 1 left a carrier row in the ledger");
+    // Fold 2 — PLUGIN channel on the SAME session (the stale carrier is still live).
+    const foldSrc2 = egressOpLogSource(s.session)!;
+    const res2 = kernel.applyCompression({
+        messages: foldSrc2 as never,
+        state: s.session.state,
+        config: s.config,
+        ranges: [{ startRef: "m00006", endRef: "m00010", summary: "Second fold (plugin channel): " + "T".repeat(120) }],
+        fold: { view: foldSrc2 as never, config: s.config },
+    });
+    const receipt2 = bookEgressCompressFold({
+        session: s.session,
+        foldSrc: foldSrc2,
+        fold: res2.fold,
+        receiptText: "receipt fold 2",
+        skipCarrierBooking: true,
+    });
+    assert.equal(receipt2, "receipt fold 2", "the plugin fold returns UNCHANGED even though a stale carrier is live in the ledger (A#1)");
+});
 test("#9963 e2e: the stamped receipt anchor, carried by an INTERRUPTED-turn client, is SERVED at the gate (warn) — the pre-fix dead/500 anchor path is gone", { timeout: 60_000 }, () => {
     const s = setup("s-9963-e2e");
     // 1. Real fold through the real booking chain → the receipt stamped with the

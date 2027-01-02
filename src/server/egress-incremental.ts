@@ -1175,11 +1175,12 @@ export interface IncrAssembledView {
  * / rule 0); the caller never gets a null to fall back on:
  *   - the anchor rid is a live ledger row, and
  *   - it is the last anchor the server ISSUED (egress:lastAnchorRid; pre-fix
- *     sessions fall back to the ledger's last res row) — a forged (ahead) anchor
- *     is rejected, and (#9301) a BEHIND-but-live anchor with a known issued anchor
- *     is RECONCILED (served from the client's anchor, the orphan rows booked after
- *     it are retired) rather than rejected; a behind anchor on a pre-fix session
- *     (no issued anchor) is still rejected, and
+ *     sessions fall back to the ledger's last res row) — (#9301) a BEHIND-but-live
+ *     anchor with a known issued anchor is RECONCILED (served from the client's
+ *     anchor, the orphan rows booked after it are retired) rather than rejected;
+ *     an AHEAD anchor with a known issued anchor is served with a loud warn
+ *     (#9963 owner decision — demoted from a hard fail); a behind anchor on a
+ *     pre-fix session (no issued anchor) is still rejected, and
  *   - the ledger prefix rebuilds to a non-empty core, and
  *   - the tail decodes, is non-empty, and carries no system content.
  *
@@ -1397,8 +1398,9 @@ export function assembleIncrementalView(opts: {
     // (the ledger prefix up to it) and retire the orphan rows booked after it — the
     // reply the client never received is regenerated. Reconcile fires ONLY when the
     // issued anchor is known (lastAnchorRid set): a pre-fix session (no persisted
-    // anchor) keeps the #9076 migration shim's hard fail, and an AHEAD anchor (the
-    // client carries one the server never issued — forged / forked) still hard-fails.
+    // anchor) keeps the #9076 migration shim's hard fail. An AHEAD anchor (the
+    // client carries one PAST the last issued) is no longer hard-failed — #9963
+    // (owner decision) demoted it to a loud warn + serve (the arm below).
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
     if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
