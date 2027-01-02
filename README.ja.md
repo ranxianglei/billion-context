@@ -706,7 +706,7 @@ WAL の SQLite を持つローカルディスクは多くの書き手を許容�
 パネルが HTTP で公開しているのと同じストアのメンテナンス（`POST /__bili/storage/gc`、`POST /__bili/storage/restore`）には、薄い CLI の層があります — プロキシは不要で、セッションのディレクトリを持つどのマシンでも実行できます：
 
 ```bash
-bili sessions ls                 # id, label, decoded size, last-updated, storage status (active/archived)
+bili sessions ls                 # id, label, size (index.db footprint), last-updated, storage status (active/archived)
 bili sessions rm <id>            # full delete (content refcount release incl. media); shrinks index.db afterwards (--no-vacuum skips)
 bili sessions archive <id>       # export to archive/archive.jsonl + sweep rows; tombstone keeps label & identity
 bili sessions restore <id>       # bring an archived session back from the log line
