@@ -8,10 +8,13 @@ import { once } from "node:events";
 import { expandExternalSummaryChain, expandExternalSummaryChainTolerant, parseExternalSummaryChain, parseExternalSummarySettings } from "../src/external-summary-settings.ts";
 import { SummaryCredentialStore } from "../src/external-summary-credentials.ts";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
-import { collectNamedProviders, parseCompressSettings, parseNamedProviderRecipe, parseRouteEntry, type NamedProviderRecipe } from "../src/config.ts";
+import { collectNamedProviders, parseCompressSettings, parseNamedProviderRecipe, parseRouteEntry, type NamedProviderRecipe, type ProxyOptions } from "../src/config.ts";
 import { defaultConfig } from "acp-kernel";
 import { handleConfigGet, handleConfigPut, handleSummaryCredentialPut } from "../src/web/api.ts";
 import { setLogCapture } from "../src/logger.ts";
+import { startServer } from "../src/server.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 const recipes: Record<string, NamedProviderRecipe> = {
@@ -399,5 +402,62 @@ test("autoFold set on a disabled chain warns instead of silently no-oping", () =
         assert.equal(warns.length, before);
     } finally {
         setLogCapture(null);
+    }
+});
+
+test("external-summary credential route is reachable through the real admin server (#9865)", async () => {
+    _setStoreForTest(new SessionStore({ enabled: true }));
+    setRegistryForTest({});
+    const path = join(root(), "config.json");
+    writeFileSync(path, '{"providers":{}}\n');
+    const previous = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = path;
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1:1",
+        routes: {},
+        proxy: "",
+        proxyMode: "direct",
+        proxySource: "direct",
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: { injectTool: true, injectNudge: true },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        passthroughSource: null,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    if (!proxy.listening) await once(proxy, "listening");
+    const endpoint = `http://127.0.0.1:${(proxy.address() as { port: number }).port}/__bili/external-summary/credential`;
+    const store = new SummaryCredentialStore(`${path}.summary-credentials.json`);
+    try {
+        const saved = await fetch(endpoint, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "primary", key: "test-route-key" }) });
+        assert.equal(saved.status, 200);
+        assert.deepEqual(await saved.json(), { ok: true, configured: true });
+        assert.equal(store.resolve("secret:primary"), "test-route-key");
+        const deleted = await fetch(endpoint, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "primary", key: null }) });
+        assert.equal(deleted.status, 200);
+        assert.deepEqual(await deleted.json(), { ok: true, configured: false });
+        assert.equal(store.resolve("secret:primary"), undefined);
+        const malformed = await fetch(endpoint, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "primary" }) });
+        assert.equal(malformed.status, 400);
+        assert.equal(store.configured("secret:primary"), false);
+    } finally {
+        proxy.closeAllConnections?.();
+        await new Promise<void>((resolve, reject) => proxy.close((error) => error ? reject(error) : resolve()));
+        if (previous === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = previous;
     }
 });
