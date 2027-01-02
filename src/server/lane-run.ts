@@ -683,10 +683,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     if (nudgeOutcome === "injected") {
         recordNudgeInject(session, nudge);
         // #10288: the injection happened in the gap AFTER this turn's flow
-        // batch was booked — the injection has no flow row of its own. Queue
-        // the record; the next flow-row write (appendEgressTurnBatch) stamps
-        // it onto that batch's FIRST row (the next-row rule). Plane off → no
-        // flow rows exist to ride, so nothing is queued.
+        // batch was booked (deferred arm: buffered, not yet flushed — the
+        // flush lands after this seam, so the record rides THAT flush; the
+        // passive arm pre-flushes, so its record rides the next turn) — the
+        // injection has no flow row of its own. Queue the record; the next
+        // flow-row write (appendEgressTurnBatch) stamps it onto that batch's
+        // FIRST message row (the next-row rule). Plane off → no flow rows
+        // exist to ride, so nothing is queued.
         if (egressPlaneGateOn()) {
             pushNudgeInject(sessionId, {
                 ranges: nudge?.compressibleRanges ?? [],

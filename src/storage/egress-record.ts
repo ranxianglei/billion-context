@@ -1231,8 +1231,10 @@ export interface NudgeInjectRecord {
      *  decision carried none. */
     tier: number | null;
     /** The injection arm: "fallback" / "directive" / "advisory" / "passive"
-     *  (the passive-compress arm leaves no nudgeKind — it records "passive"). */
-    kind: string;
+     *  (the passive-compress arm leaves no nudgeKind — it records "passive").
+     *  A closed union so a future arm cannot silently drift into the web
+     *  renderer (review round 2, issue #10288). */
+    kind: "fallback" | "directive" | "advisory" | "passive";
     /** Injection timestamp (ms epoch). */
     at: number;
     /** The outbound wire protocol the nudge was injected into. */
@@ -1333,12 +1335,15 @@ export function appendEgressTurnBatch(args: {
     // a CAS refusal or a corrupt-batch throw leaves the record for the next
     // append. Since #8312 the appendFold call below IS the single write path
     // (a block-plane store always has the fold methods), so the record rides
-    // it too — but ONLY when `foldPlan === null`: a plain turn's first row is
-    // a message row, so row 0 can carry the record and the queue is consumed.
-    // A real fold's first row is a D (deletion), not a message — the record
-    // rides the next turn's batch instead (no stamp, no consume there).
+    // it too — but ONLY when row 0 is a MESSAGE row: `foldPlan === null` AND
+    // the first op is an insert. A reconcile/re-anchor batch is D-first
+    // (buildReconcileOps puts the orphan-band deletion ahead of the upserts)
+    // and a real fold's first row is a deletion turn — neither stamps nor
+    // consumes (the record rides the next message batch). Review round 2
+    // (issue #10288): the op-type gate closes that D-row hole.
     const pendingInject = ops.length > 0 ? peekNudgeInject(sessionId) : undefined;
-    const row0NudgeJson = pendingInject !== undefined ? mergeNudgeInject(args.nudgeJson, pendingInject) : undefined;
+    const stampable = ops.length > 0 && ops[0]!.type === "I";
+    const row0NudgeJson = pendingInject !== undefined && stampable ? mergeNudgeInject(args.nudgeJson, pendingInject) : undefined;
     // discussions/8312 (the table-as-input-domain flip): with a block ledger
     // present AND a store that supports the fold write, the message batch and
     // the block batch land in ONE transaction — a fold is all-or-nothing (no
@@ -1358,7 +1363,7 @@ export function appendEgressTurnBatch(args: {
             stamped = prev;
         } else {
             stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson, row0NudgeJson);
-            if (pendingInject !== undefined) takeNudgeInject(sessionId);
+            if (row0NudgeJson !== undefined) takeNudgeInject(sessionId);
         }
         if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
         return stamped;
@@ -1375,7 +1380,7 @@ export function appendEgressTurnBatch(args: {
         // is GONE; computeFoldBlockPlan now propagates a read/diff failure loudly.)
         if (ops.length === 0) return prev;
         const stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson, row0NudgeJson);
-        if (pendingInject !== undefined) takeNudgeInject(sessionId);
+        if (row0NudgeJson !== undefined) takeNudgeInject(sessionId);
         return stamped;
     }
     // 2026-12-22 (rule 0 — 兜底移除): NO message-plane-only degrade on a corrupt
@@ -1383,7 +1388,7 @@ export function appendEgressTurnBatch(args: {
     // (duplicate I / U·D on a missing target) is a bug; rethrow loudly instead of
     // silently retrying the message batch alone and "self-healing" next turn.
     const stamped = appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan, args.nudgeJson, foldPlan === null ? row0NudgeJson : undefined);
-    if (pendingInject !== undefined && foldPlan === null) takeNudgeInject(sessionId);
+    if (row0NudgeJson !== undefined && foldPlan === null) takeNudgeInject(sessionId);
     return stamped;
 }
 

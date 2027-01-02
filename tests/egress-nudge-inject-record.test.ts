@@ -28,7 +28,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, type EgressOp } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, type EgressOp, type InsertOp } from "../src/storage/egress-state.ts";
 import { appendEgressTurnBatch, peekNudgeInject, pushNudgeInject, takeNudgeInject, type EgressOpLogStore, type NudgeInjectRecord } from "../src/storage/egress-record.ts";
 import { type EgressBlockLedgerInput, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 
@@ -272,5 +272,84 @@ test("#10288: production shape (#8312 block-plane store) — the appendFold leg 
         assert.deepEqual(peekNudgeInject(S2), r2, "a real fold does not consume — the record rides the next turn's batch");
     } finally {
         close(H);
+    }
+});
+
+test("#10288: D-first batch (reconcile/re-anchor shape) — row 0 is a deletion, so neither stamp nor consume (review round 2)", () => {
+    const H = open();
+    try {
+        const S = "sess-dfirst";
+        const ops1 = insOps(2, null);
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: ops1, baseSeq: undefined, nowMs: 1000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        const r1 = rec({ at: 444 });
+        pushNudgeInject(S, r1);
+        // buildReconcileOps puts the orphan-band DELETION first; the block
+        // plan is null (no block change) but row 0 is a deletion, not a
+        // message row — the op-type gate refuses to stamp it.
+        const firstRid = (ops1[0] as InsertOp).rid;
+        const ops2: EgressOp[] = [{ type: "D", start: firstRid, end: firstRid }, ...insOps(1, (ops1[1] as InsertOp).rid)];
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: ops2, baseSeq: undefined, nowMs: 2000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        const rows = flowRows(H, S);
+        assert.equal(rows.length, 4, "turn 1 (2 message rows) + turn 2 (D + I)");
+        for (const r of rows) {
+            assert.equal((JSON.parse(r.nudge!) as Record<string, unknown>).injectRecord, undefined, "no row carries the record — the D-first batch refused to stamp");
+        }
+        assert.deepEqual(peekNudgeInject(S), r1, "the D-first batch does NOT consume — the record rides the next message batch");
+    } finally {
+        close(H);
+    }
+});
+
+test("#10288: REAL UnifiedStore — the nudgeRow0Json threading survives the production write chain (review round 2)", async () => {
+    // The stub prod-shape test pins the appendFold LEG's branch logic, but
+    // the real store forwards nudgeRow0Json through several hops — exactly
+    // the chain commit b09369d24 had to fix (v1 shipped inert in production
+    // because a hop dropped it). This test builds the REAL store so a future
+    // refactor that drops a forwarding hop fails HERE, not in production.
+    process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-nudge-inject-realstore-"));
+    const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+    const { egressBlockLedgerFor } = await import("../src/server/egress-lane-io.ts");
+    const { createInitialState } = await import("acp-kernel");
+    const store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    assert.ok(await store.waitForReplicas(5000), "store replicas ready");
+    try {
+        const ustore = store.egressOpLogStore();
+        assert.ok(ustore !== null, "egressOpLogStore present (block plane)");
+        const sid = "sess-realstore";
+        const session = {
+            id: sid,
+            meta: { protocol: "openai" },
+            stats: {},
+            metadata: { egressAuthority: true } as Record<string, unknown>,
+            state: createInitialState(),
+            createdAt: Date.now(),
+            lastSeen: Date.now(),
+            blockContents: new Map(),
+            inFlight: 0,
+            persisted: false,
+        } as never;
+        const ledger = egressBlockLedgerFor(session);
+        assert.ok(ledger !== undefined, "ledger defined — the appendFold leg");
+        const ops1 = insOps(2, null);
+        appendEgressTurnBatch({ store: ustore as never, sessionId: sid, ops: ops1, baseSeq: undefined, nowMs: 1000, prev: [], ledger, nudgeJson: JSON.stringify(STATE) });
+        const r1 = rec({ at: 555 });
+        pushNudgeInject(sid, r1);
+        appendEgressTurnBatch({ store: ustore as never, sessionId: sid, ops: insOps(2, (ops1[1] as InsertOp).rid), baseSeq: undefined, nowMs: 2000, prev: [], ledger, nudgeJson: JSON.stringify(STATE) });
+        const db = (ustore as unknown as { db: { prepare(q: string): { all(...a: unknown[]): unknown[] } } }).db;
+        const rows = db.prepare("SELECT op_seq, nudge FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { op_seq: number; nudge: string | null }[];
+        assert.equal(rows.length, 4, "two turns × two message rows");
+        assert.equal((JSON.parse(rows[0].nudge!) as Record<string, unknown>).injectRecord, undefined, "turn 1 rows stay plain");
+        assert.equal((JSON.parse(rows[1].nudge!) as Record<string, unknown>).injectRecord, undefined, "turn 1 rows stay plain");
+        assert.deepEqual((JSON.parse(rows[2].nudge!) as Record<string, unknown>).injectRecord, r1, "the REAL write chain stamps turn 2 row 0");
+        assert.equal((JSON.parse(rows[3].nudge!) as Record<string, unknown>).injectRecord, undefined, "turn 2 row 1 stays plain");
+        assert.equal(peekNudgeInject(sid), undefined, "queue drained through the real chain");
+        const kv = db.prepare("SELECT value_json FROM session_ext WHERE session_id = ? AND key = 'kstate:nudge'").all(sid) as { value_json: string }[];
+        assert.ok(kv.length > 0, "kstate:nudge written");
+        assert.equal((JSON.parse(kv[0].value_json) as Record<string, unknown>).injectRecord, undefined, "kstate:nudge stays the raw snapshot through the real chain");
+    } finally {
+        await store.closeQuietlyAsync();
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
