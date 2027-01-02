@@ -416,12 +416,13 @@ function bindMethods(ctx: Context): void {
       return (this.ctx ?? ctx).app1("str.to_code", this, "Int");
     },
     toInt() {
+      const c = this.ctx ?? ctx;
       const av = typeof this.c === "string" ? this.c : undefined;
-      if (av !== undefined) {
+      if (av !== undefined && /^(?:0|[1-9][0-9]*)$/.test(av)) {
         const n = Number(av);
-        return lit(this.ctx ?? ctx, String(n), "Int", n);
+        if (Number.isSafeInteger(n)) return lit(c, String(n), "Int", n);
       }
-      return (this.ctx ?? ctx).app1("str.to_int", this, "Int");
+      return c.app1("str.to_int", this, "Int");
     },
   };
   for (const [name, fn] of Object.entries(proto)) {
