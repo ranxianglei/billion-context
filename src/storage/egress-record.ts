@@ -54,7 +54,7 @@ import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, seri
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
-import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
+import { CANONICAL_REDACTED_THINKING_TEXT, FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { indexToRef, refToIndex } from "../../kernel/src/refs.js";
 import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokenize.js";
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
@@ -628,6 +628,24 @@ export function isReasoningBlankU(op: EgressOp, reasoningBlankRids: ReadonlySet<
 // The system row (sentinel rid 0, raw text bytes, not an addressable message —
 // the kernel never mints a citation for it) is exempt, as are D ops (no bytes).
 
+/** #10272: signed-family rows are verified byte-for-byte on replay (KDD #10).
+ *  Prepending a citation tag to their text breaks the signature/text pair on
+ *  the next upstream request, so they are exempt from the leading-tag contract
+ *  exactly like tool-call arguments (their identity still rides bytes.id r<rid>). */
+function isEgressCitationExemptRecord(rec: Record<string, unknown>): boolean {
+    if (rec.contentType === "tool-call") return true;
+    if (typeof rec.thinkingSignature === "string" && rec.thinkingSignature.length > 0) return true;
+    if (typeof rec.googleThoughtSignature === "string" && rec.googleThoughtSignature.length > 0) return true;
+    const raw = rec.rawAnthropicBlock;
+    if (typeof raw === "object" && raw !== null && (raw as { type?: unknown }).type === "redacted_thinking") return true;
+    return (
+        rec.role === "assistant" &&
+        rec.contentType === "text" &&
+        typeof rec.text === "string" &&
+        egressStripLeadingTagText(rec.text) === CANONICAL_REDACTED_THINKING_TEXT
+    );
+}
+
 /** Parse an op's bytes as the recorded message object. Anything that is not a
  *  JSON object throws EgressInvariantFaultError — a record path whose bytes
  *  cannot carry the tag contract must fail loudly, never write an untagged
@@ -691,7 +709,10 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") {
+        // #10272: signed thinking/thought rows are the same class — their text
+        // is signature-verified byte-for-byte on replay (KDD #10), so a leading
+        // tag would break the session. Identity still rides bytes.id / op.rid.
+        if (isEgressCitationExemptRecord(rec)) {
             // #9276: the exemption is about TAGGING only — the res id rewrite
             // to r<rid> (owner directive 2026-12-19: "a res row's identity is
             // the server rid, never a content hash") must still PERSIST here.
@@ -735,7 +756,7 @@ export function assertEgressCitationInvariant(sessionId: string, ops: readonly E
         if (op.type === "D") continue;
         if (op.rid <= 0) continue; // #9013/#9801: head rows (system rid 0 / tools rid -1) carry no citation
         const rec = egressParseOpRecord(sessionId, op);
-        if (rec.contentType === "tool-call") continue; // arguments payload, not citable text (see stampEgressOpCitations)
+        if (isEgressCitationExemptRecord(rec)) continue; // tool-call args / signed thinking text (see stampEgressOpCitations)
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         const declared = leading === null ? undefined : refToIndex(leading[1]!);
@@ -1436,6 +1457,7 @@ export function mintEgressResTag(message: EgressSourceMsg, rid: number): string 
     // server-side bug; propagate it loudly instead of returning null (which
     // silently drops the res tag and masks the corruption).
     rec = JSON.parse(row.bytes) as Record<string, unknown>;
+    if (isEgressCitationExemptRecord(rec)) return null;
     const text = typeof rec.text === "string" ? rec.text : "";
     const tokens = defaultCountTokens(text) + thinkingTokenValue(typeof rec.thinkingTokens === "number" ? rec.thinkingTokens : undefined);
     return acpTag(indexToRef(rid), tokens, classifyType(rec as unknown as CoreMessage), undefined, "res");
@@ -1483,7 +1505,8 @@ export function updateEgressOrphanRowBytes(args: {
             // Keep the early row's rid + msgid (the identity the wire tag already
             // points at); replace only the recorded bytes with the full reply.
             const old = JSON.parse(r.bytes) as { text?: string };
-            const tag = args.message.contentType === "tool-call" ? undefined : LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
+            const fullRec = JSON.parse(fullRow.bytes) as Record<string, unknown>;
+            const tag = isEgressCitationExemptRecord(fullRec) || isEgressCitationExemptRecord(old as Record<string, unknown>) ? undefined : LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
             // The first SSE frame already published this exact tag. In
             // particular its token count describes the record at mint time.
             const bytes = tag === undefined ? fullRow.bytes : JSON.stringify({
