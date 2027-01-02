@@ -215,6 +215,15 @@ function cleanEnv(): NodeJS.ProcessEnv {
   // index.db are the authority), which this legacy-persistence e2e asserts.
   // Scope the plane off; the armed behavior is pinned by the egress suites.
   env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+  // #9882 channel-mode parity with the egress-plane pin above: this suite
+  // asserts PLUGIN-mode semantics (the client owns tool execution — the
+  // compress acceptance below demands the plugin-channel execution log and
+  // the re-sent tool result). With the proxy channel armed (default-on
+  // since #9887) compress is served server-side and neither rides the
+  // client history. Scope the channel off; the armed behavior is pinned by
+  // the #9882 unit suites (tests/plugin-compression-proxy-egress-arm.test.ts
+  // + knobs precedence).
+  env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
   // NODE_TEST_CONTEXT: set by the node:test runner and inherited by the spawned
   // pi — pi-native.ts deliberately stands down inside node:test (unit-test
   // guard), which would silently disable the very bootstrap this suite

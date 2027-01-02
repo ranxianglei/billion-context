@@ -269,6 +269,14 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     // #9103 preflight skip also fires). Pin it OFF so the suite tests what it
     // asserts. Egress has its own coverage: tests/egress-*.test.ts.
     env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    // #9882 channel-mode parity (same scoping doctrine as the egress pin):
+    // this suite asserts the plugin-channel compress evidence ("tool
+    // compress executed via plugin", the "Compressed" tool result riding the
+    // re-sent history). With the proxy channel armed (default-on since
+    // #9887) compress is served server-side and neither appears client-side.
+    // Scope the channel off; the armed behavior is pinned by the #9882 unit
+    // suites (tests/plugin-compression-proxy-egress-arm.test.ts + knobs).
+    env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
     // NODE_TEST_CONTEXT stands down pi-native inside node:test; the spawned pi
     // is a real client, not a test context (same rationale as e2e-native-pi).
     for (const key of ["NODE_EXTRA_CA_CERTS", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "NODE_OPTIONS", "NODE_TEST_CONTEXT"]) delete env[key];

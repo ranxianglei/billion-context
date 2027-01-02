@@ -228,6 +228,14 @@ function cleanEnv(): NodeJS.ProcessEnv {
   // index.db are the authority), which this legacy-persistence e2e asserts.
   // Scope the plane off; the armed behavior is pinned by the egress suites.
   env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+  // #9882 channel-mode parity with the egress-plane pin above: the suite
+  // asserts PLUGIN-mode semantics (client owns tool execution, no wire-mode
+  // visibility marker in the response stream — acceptance #3 of #1239).
+  // With the proxy channel armed (default-on since #9887) the wire injector
+  // serves the whole ACP toolset and those markers ride the stream by design.
+  // Scope the channel off; the armed behavior is pinned by the #9882 unit
+  // suites (tests/dsh-native.test.ts channel verdicts + knobs precedence).
+  env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
   // NODE_TEST_CONTEXT: set by the node:test runner and inherited by the
   // spawned dsh — dsh-native.ts deliberately stands down inside node:test
   // (unit-test guard), which would silently disable the very bootstrap this
