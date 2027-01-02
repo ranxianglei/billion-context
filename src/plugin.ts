@@ -3391,14 +3391,14 @@ export async function pipePluginChatWithStrip(
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
-    const appendReply = (field: string, index: number, text: string): void => {
-        if (!reply || !text || (protocol !== "anthropic" && index !== 0)) return;
+    const appendReply = (field: string, index: number, text: string, signature?: { thinkingSignature?: string; googleThoughtSignature?: string }): void => {
+        if (!reply || (!text && !signature) || (protocol !== "anthropic" && index !== 0)) return;
         const base = `${index}:${field}`;
         if (lastReplyEntry !== base) {
             replyPart++;
         }
         lastReplyEntry = base;
-        reply.append(`text_${replyPart}`, field === "content" || field === "text" ? "text" : "reasoning", text);
+        reply.append(`text_${replyPart}`, field === "content" || field === "text" ? "text" : "reasoning", text, signature);
     };
     const setReplyTool = (key: string, name: string, id: string, args: string, start = false) => {
         if (start) {
@@ -4387,6 +4387,11 @@ export async function pipePluginChatWithStrip(
                 return "";
             }
         }
+        if (d?.["type"] === "signature_delta" && typeof d["signature"] === "string") {
+            appendReply("thinking", index, "", { thinkingSignature: d["signature"] });
+            auditRawForward(rawEvent);
+            return rawEvent + "\n\n";
+        }
         const field = d?.["type"] === "thinking_delta" ? "thinking" : d?.["type"] === "text_delta" ? "text" : null;
         if (field === null || typeof d?.[field] !== "string") {
             // #2248: raw exit — unmanaged delta types never enter the filter.
@@ -4533,13 +4538,14 @@ export async function pipePluginChatWithStrip(
                 // shares held-back state.
                 const field = p["thought"] === true ? "thinking" : "text";
                 const signed = typeof p["thoughtSignature"] === "string" && p["thoughtSignature"].length > 0;
+                const googleSignature = signed ? { googleThoughtSignature: p["thoughtSignature"] as string } : undefined;
                 // Whole-field tool-call emission on an absorb-instructed
                 // request (m00885) — see processOpenai. Degenerate-close
                 // residue (#2190) rides the same routing.
                 if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
-                        appendReply(field, index, raw);
+                        appendReply(field, index, raw, googleSignature);
                         proseAcc += raw;
                         // #2190: residue audit — see the twin above.
                         if (containsEchoResidue(raw)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${raw.slice(0, 80).replace(/\n/g, " ")}`);
@@ -4565,7 +4571,7 @@ export async function pipePluginChatWithStrip(
                         proseAcc += tail;
                     }
                 }
-                appendReply(field, index, clean);
+                appendReply(field, index, clean, googleSignature);
                 if (clean.length === 0) droppedText = true;
                 else {
                     keptText = true;

@@ -73,9 +73,9 @@ export function baseIdOfCore(m: BiliMessage): string | null {
  *    stores safeStringify(input) — both reduce to the same normalization
  *    of the verbatim streamed args.
  * Lanes whose codecs attach payload sidecars the text capture cannot
- * reproduce (google rawGoogleParts / responses rawResponsesItem /
- * anthropic thinkingSignature) keep the write-back row byte-distinct —
- * accepted residual, same class as client round-trip drift.
+ * reproduce (google rawGoogleParts / responses rawResponsesItem) keep the
+ * write-back row byte-distinct — accepted residual, same class as client
+ * round-trip drift.
  */
 function restampForJoin(protocol: string | undefined, m: CoreMessage): CoreMessage {
     const b = m as BiliMessage;
@@ -259,8 +259,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discarded = true;
         messages.clear();
     };
-    const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number =>
-        textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
+    const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number => {
+        const b = message as BiliMessage;
+        return textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + Buffer.byteLength(b.thinkingSignature ?? "") + Buffer.byteLength(b.googleThoughtSignature ?? "") + 128;
+    };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
         const previous = messages.get(key);
@@ -274,17 +276,25 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     };
     return {
         get discarded() { return discarded; },
-        append(key: string, contentType: "text" | "reasoning", text: string) {
-            if (!text || discarded) return;
+        append(key: string, contentType: "text" | "reasoning", text: string, signature?: { thinkingSignature?: string; googleThoughtSignature?: string }) {
+            const incomingThinking = signature?.thinkingSignature;
+            const incomingGoogle = signature?.googleThoughtSignature;
+            if ((!text && !incomingThinking && !incomingGoogle) || discarded) return;
             const previous = messages.get(key);
+            const previousMessage = previous?.message as BiliMessage | undefined;
+            const thinkingSignature = incomingThinking ? (previousMessage?.thinkingSignature ?? "") + incomingThinking : previousMessage?.thinkingSignature;
+            const googleThoughtSignature = incomingGoogle ? incomingGoogle : previousMessage?.googleThoughtSignature;
             const last = previous?.lastCodeUnit ?? 0;
-            const first = text.charCodeAt(0);
+            const first = text.length > 0 ? text.charCodeAt(0) : NaN;
             // Two separately encoded lone surrogates use six bytes; joined
             // across deltas they form one four-byte code point. Keep only the
             // trailing code unit so metering never rescans the growing prefix.
             const joinsPair = last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff;
             const textBytes = (previous?.textBytes ?? 0) + Buffer.byteLength(text) - (joinsPair ? 2 : 0);
-            put(key, { id: `reply_${key}`, role: "assistant", contentType, text: (previous?.message.text ?? "") + text }, textBytes, text.charCodeAt(text.length - 1));
+            const message: BiliMessage = { id: `reply_${key}`, role: "assistant", contentType, text: (previous?.message.text ?? "") + text };
+            if (thinkingSignature !== undefined) message.thinkingSignature = thinkingSignature;
+            if (googleThoughtSignature !== undefined) message.googleThoughtSignature = googleThoughtSignature;
+            put(key, message, textBytes, text.length > 0 ? text.charCodeAt(text.length - 1) : previous?.lastCodeUnit);
         },
         tool(key: string, toolName: string, toolCallId: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "tool-call", toolName, toolCallId, text });
@@ -321,7 +331,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         while (reserved.has(key) || key === earlyKey || recordedParts.has(key)) key += "_";
                     }
                 }
-                put(key, { id: `reply_${key}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
+                const bm = m as BiliMessage;
+                const message: BiliMessage = { id: `reply_${key}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId };
+                if (bm.thinkingSignature !== undefined) message.thinkingSignature = bm.thinkingSignature;
+                if (bm.googleThoughtSignature !== undefined) message.googleThoughtSignature = bm.googleThoughtSignature;
+                put(key, message);
             }
         },
         discard,

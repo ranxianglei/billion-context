@@ -608,10 +608,10 @@ export async function* runCompressLoop(
 ): AsyncGenerator<Buffer> {
     let replyPart = 0;
     let replyKind: "text" | "reasoning" | undefined;
-    const recordReplyText = (kind: "text" | "reasoning", text: string) => {
+    const recordReplyText = (kind: "text" | "reasoning", text: string, signature?: { thinkingSignature?: string; googleThoughtSignature?: string }) => {
         if (replyKind !== kind) replyPart++;
         replyKind = kind;
-        ctx.reply?.append(`part_${replyPart}`, kind, text);
+        ctx.reply?.append(`part_${replyPart}`, kind, text, signature);
     };
     let activeClearTimer: (() => void) | null = null;
     let currentUpstream = upstream;
@@ -1042,15 +1042,17 @@ export async function* runCompressLoop(
                             roundParts.push(tp);
                         }
                         tp.text += ev.delta;
+                        const googleSignature = ev.rawGooglePart?.thoughtSignature;
+                        const textSignature = googleSignature ? { googleThoughtSignature: googleSignature } : undefined;
                         if (!ctx.textProtocol && (ev.raw || ev.rawHandled)) {
-                            recordReplyText("text", ev.delta);
+                            recordReplyText("text", ev.delta, textSignature);
                             if (ev.raw) {
                                 yield* emitTextFrameLive(fwd(ev.raw, true));
                             }
                         } else if (!ctx.textProtocol && round > 1 && ev.delta.length > 0) {
                             // raw-less round-2+ text — rebuild the wire frame from
                             // the delta (the adapter had no frame of its own).
-                            recordReplyText("text", ev.delta);
+                            recordReplyText("text", ev.delta, textSignature);
                             yield* emitTextFrameLive(fwd(adapter.emitText(ev.delta), true));
                         }
                     } else if (ev.kind === "reasoning") {
@@ -1078,11 +1080,14 @@ export async function* runCompressLoop(
                         // re-create one block per delta and, worse, hand the client an
                         // unsigned block a truncation can poison (#2501).
                         if (!ctx.textProtocol && !ev.withheld) {
+                            const reasoningSignature = ev.signature
+                                ? (ctx.protocol === "google" ? { googleThoughtSignature: ev.signature } : { thinkingSignature: ev.signature })
+                                : undefined;
                             if (ev.raw || ev.rawHandled) {
-                                recordReplyText("reasoning", ev.delta);
+                                recordReplyText("reasoning", ev.delta, reasoningSignature);
                                 if (ev.raw) yield fwd(ev.raw);
                             } else if (round > 1 && ev.delta.length > 0) {
-                                recordReplyText("reasoning", ev.delta);
+                                recordReplyText("reasoning", ev.delta, reasoningSignature);
                                 yield fwd(adapter.emitReasoning(ev.delta));
                             }
                         }
@@ -1614,7 +1619,7 @@ export async function* runCompressLoop(
                 let sigIdx = 0;
                 for (const part of roundParts) {
                     if (part.kind === "reasoning") {
-                        if (part.text.length === 0 || (requiresThinkingSignature && part.signature.length === 0)) continue;
+                        if ((part.text.length === 0 && part.signature.length === 0) || (requiresThinkingSignature && part.signature.length === 0)) continue;
                         reasoningIdx += 1;
                         const reasoningMsg: BiliMessage = {
                             id: reasoningIdx === 1 ? `acp_loop_r${round}_reasoning` : `acp_loop_r${round}_reasoning_${reasoningIdx}`,
