@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // #1339 track: claude-bridge (Claude Code behind the bili proxy) end-to-end
 // health on the anthropic wire. Three confirmations, per the tracking issue:
@@ -170,6 +171,11 @@ interface WireMessage {
     content: string;
 }
 
+// #9732 anchored incremental resend: the echoed turn-1 reply is the proxy's
+// stamped client-visible assistant message (content blocks carry the
+// <bili-anchor> fork point), not a plain string message.
+type EchoedReply = { role: "assistant"; content: unknown[] };
+
 // 12 large user turns — the fold range m00001–m00006 sits mid-conversation so
 // the folded payloads actually leave the wire (payload 1 stays via the kernel
 // first-user exemption) and the default protected zone keeps the tail intact.
@@ -189,7 +195,7 @@ interface CallResult {
     raw: string;
 }
 
-async function callBridge(rig: Rig, sessionId: string, messages: WireMessage[], beta: boolean): Promise<CallResult> {
+async function callBridge(rig: Rig, sessionId: string, messages: Array<WireMessage | EchoedReply>, beta: boolean): Promise<CallResult> {
     const headers: Record<string, string> = {
         "content-type": "application/json",
         "x-acp-session": sessionId,
@@ -232,7 +238,12 @@ test("#1339 bridge e2e: compress round-trip removes the folded content from the 
         const initial = rig.forwards[0]!;
         assert.ok(initial.includes("bridge load payload 2"), "sanity: round-1 forward carried the full conversation");
 
-        const second = await callBridge(rig, "bridge-wire", [...conv.messages, { role: "user", content: "second turn after compress" }], false);
+        // #9732: echo turn-1's stamped reply — the anchored fork point the
+        // incremental resend needs (a fresh resend without it is a bootstrap
+        // hit against the non-empty ledger, #9633).
+        const reply1 = clientReplyFromProxy("anthropic", first.raw, true) as EchoedReply | null;
+        assert.ok(reply1 !== null, "turn-1 carries a client-visible stamped reply");
+        const second = await callBridge(rig, "bridge-wire", [...conv.messages, reply1, { role: "user", content: "second turn after compress" }], false);
         assert.equal(second.status, 200, `turn-2 status: ${second.raw.slice(0, 300)}`);
         assert.equal(rig.forwards.length, 3, `expected 3 upstream forwards, got ${rig.forwards.length}`);
         const after = rig.forwards[2]!;
@@ -267,7 +278,10 @@ test("#1339 bridge e2e: anthropic-beta context-1m keeps a 261K-usage compression
         // Turn 2 through prepare — where an EMERGENCY nudge / local over-window
         // refusal would fire at 131% of a 200K window. Under the beta-resolved
         // 1M window the same usage is 26%: healthy.
-        const second = await callBridge(rig, "bridge-beta-1m", [...conv.messages, { role: "user", content: "second turn after compress" }], true);
+        // #9732: echo turn-1's stamped reply (anchored fork point).
+        const reply1 = clientReplyFromProxy("anthropic", first.raw, true) as EchoedReply | null;
+        assert.ok(reply1 !== null, "turn-1 carries a client-visible stamped reply");
+        const second = await callBridge(rig, "bridge-beta-1m", [...conv.messages, reply1, { role: "user", content: "second turn after compress" }], true);
         assert.equal(second.status, 200, `turn-2 status: ${second.raw.slice(0, 300)}`);
         assert.match(second.raw, /ok/);
 
@@ -298,7 +312,10 @@ test("#1339 bridge e2e: without the beta header the same 261K post-compress traf
         // fold already ran; the kernel's nudge pressure gate is silent by
         // design). The proxy must forward and let the upstream arbitrate —
         // never reject locally ("Prompt is too long" family).
-        const second = await callBridge(rig, "bridge-beta-200k", [...conv.messages, { role: "user", content: "second turn no beta" }], false);
+        // #9732: echo turn-1's stamped reply (anchored fork point).
+        const reply1 = clientReplyFromProxy("anthropic", first.raw, true) as EchoedReply | null;
+        assert.ok(reply1 !== null, "turn-1 carries a client-visible stamped reply");
+        const second = await callBridge(rig, "bridge-beta-200k", [...conv.messages, reply1, { role: "user", content: "second turn no beta" }], false);
         assert.equal(second.status, 200, `turn-2 status: ${second.raw.slice(0, 300)}`);
         assert.ok(!first.raw.includes("Prompt is too long") && !second.raw.includes("Prompt is too long"), "false local over-window refusal on post-compress traffic");
         assert.ok(rig.forwards.length >= 3, "turn-2 was not forwarded upstream");
