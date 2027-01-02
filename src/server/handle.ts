@@ -72,7 +72,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { classifyPluginSource, demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -80,7 +80,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, isInternalFallbackLane, incrHitConversationElements, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -356,23 +356,6 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
     if (typeof v === "string") return v.length > 0;
     if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
     return false;
-}
-/** #9929: the #1197 history-artifact veto over a DEFERRED body. Under the
- *  eg-plane incremental probe `parsed` is the synth marker (conversation
- *  array = null), so the history-scoped detectAcpArtifacts reads NOTHING and
- *  the veto silently fails — a live plugin session that re-sends its
- *  compression artifacts in HISTORY gets demoted as a side request and never
- *  compressed. Reassemble the re-sent conversation from the probe's located
- *  element spans (incrHitConversationElements — no full-body parse) and run
- *  the SAME detector over it. Undecodable spans fall back to the whole-buffer
- *  tag scan (`parsed` = null) — the degraded read the full-parse path had for
- *  an unparseable body. */
-function detectAcpArtifactsDeferred(incrHit: IncrProbeHit, bodyBuffer: Buffer): "tags" | "tool-history" | null {
-    const elements = incrHitConversationElements(incrHit);
-    if (elements === null) return detectAcpArtifacts(bodyBuffer, null);
-    // The synth-shaped object keeps detectAcpArtifacts on its parsed branch —
-    // the whole-buffer fallback fires only for a non-object `parsed`.
-    return detectAcpArtifacts(bodyBuffer, { [incrHit.arrayKey]: elements });
 }
 async function handleRequest(
     req: http.IncomingMessage,
@@ -2649,6 +2632,16 @@ async function handleRequest(
         }
         if (pluginAgent) {
             if (session.metadata.pluginAgent !== pluginAgent) session.metadata.pluginAgent = pluginAgent;
+            // #9929 owner ruling: record the session's SOURCE CATEGORY — which
+            // client, and what the FIRST request classified itself as (agent/
+            // purpose headers, utility shapes, client-specific title markers;
+            // never the conversation content). First-hit-wins: a title-only
+            // session keeps its "title" tag so the store shows which
+            // conversations carried side traffic; a request that runs as a main
+            // turn promotes it to "conversation" (see the demote site).
+            if (session.metadata.pluginSource === undefined) {
+                session.metadata.pluginSource = classifyPluginSource({ requestAgent: sideAgent, purpose: declaredPurpose, pluginAgent, parsed });
+            }
             // #970: for a split subagent session, record it under its split
             // conversation id — recording under the raw conversation value
             // would flip the single-valued conversations map between the main
@@ -3082,26 +3075,32 @@ async function handleRequest(
         storeEffectiveSearchPlanAware(session, resolvedSearchPlanAware);
         // #1897: omp-style hosts register bili's ACP tools as first-class extension
         // tools and include them in EVERY model request — including side requests
-        // (title-gen), which carry no host action tools of their own. omp titles with
-        // max_tokens=1024 (> the 200 budget gate) and stamps no persona header, so
-        // neither existing signal sees the request and the title payload rides
-        // processTurn under the main session id (refs/usage pollution + ~4K of billed
-        // tool tokens per session start). A request whose ENTIRE tools array is bili's
-        // own context-management set has no action surface: it is a side request with
-        // leaked bili tools, not an agent turn — except when its output budget is
-        // starved (<=200), which per #546 must stay a main turn so
-        // restoreOutputBudget can rescue it. The signal is plugin-lane-only: the
-        // leak mechanism (host registers bili's tools as extension tools) cannot
-        // exist in proxy mode, where an all-bili array means the client itself
-        // declared those tools — such manually-configured clients keep their
-        // #546/#1665 rescue semantics untouched. Strip the leak BEFORE
+        // (title-gen), which carry no host action tools of their own. The original
+        // demotion judged by CONTENT (an all-bili tools array = leaked side
+        // request); the #9929 owner ruling retired that method — see the #9929
+        // block below. The omp title population is now caught by its OWN reliable
+        // marker: the fixed-1024 output budget (#1897: verified in oh-my-pi
+        // source; omp main turns carry the model's max output instead). The
+        // signal stays plugin-lane-only: the leak mechanism (host registers
+        // bili's tools as extension tools) cannot exist in proxy mode, where an
+        // all-bili array means the client itself declared those tools — such
+        // manually-configured clients keep their #546/#1665 rescue semantics
+        // untouched (starved budgets <=200 stay main turns per #546, so the
+        // strip cannot fire on them either). Strip the leak BEFORE
         // restoreOutputBudget and route demoted requests through the side
         // passthrough below.
-        // #1197/#1086: all-bili tools alone cannot mean "side request" — a live
-        // plugin session also re-sends its compression artifacts in HISTORY and must
-        // run through the kernel. Veto on real history artifacts (detectAcpArtifacts
-        // is history-scoped, never the top-level tools declarations), so a fresh
-        // title-gen still demotes. Read-only; ordered BEFORE the mutating strip.
+        // #9929 owner ruling (2027-01-02): demotion is driven ONLY by the
+        // request's OWN reliable signals — declared agent/purpose headers,
+        // top-level utility shapes, and client-specific title markers (for omp,
+        // its fixed-1024 budget) — collected by classifyPluginSource. Judging
+        // by conversation CONTENT (the #1197 acp-artifact scan, anchor/rid
+        // presence) is retired: a title-gen and a live plugin session are the
+        // SAME shape under the SAME client, and the scan reads the synth
+        // marker's null conversation array under the eg-plane deferred parse.
+        // No conversation-array read happens in this decision. The session's
+        // recorded category (metadata.pluginSource) is read back for
+        // attribution; the strip stays lazy and last, ordered BEFORE
+        // restoreOutputBudget.
         // #1467 WS lanes: envelopes rebuilt from a WebSocket upgrade carry the
         // bridge's x-bili-ws-lane marker. The #1897 leak mechanism (an omp-style
         // HTTP host registering bili's tools as extension tools) cannot produce
@@ -3112,20 +3111,18 @@ async function handleRequest(
         const wsLaneEnvelope = req.headers["x-bili-ws-lane"] !== undefined;
         const requestAgent = pluginRequestAgentHeader(req.headers);
         // #2170 measure 1: the gate conjuncts live in side-request.ts as the
-        // pure, truth-table-tested demoteGate(); the two request-body effects
-        // stay here and stay lazy — the artifact scan only runs when the cheap
-        // gate holds, the strip only when the artifact scan came back clean.
-        // Explicit main intent and a verified public-fork prefix each veto heuristic demotion.
-        // #9929: under the eg-plane deferred parse `parsed` is the synth marker
-        // (conversation array = null) — the history-scoped artifact scan would
-        // read NOTHING and the #1197 veto would silently fail, demoting the very
-        // live session it protects. Scan the probe's located element spans
-        // instead: detectAcpArtifactsDeferred reassembles the re-sent
-        // conversation from the spans without a full-body parse.
+        // pure, truth-table-tested demoteGate(); the strip stays here and last
+        // (it mutates, so it runs only when the cheap gate AND the source
+        // classification both say side). Explicit main intent and a verified
+        // public-fork prefix each veto heuristic demotion.
+        // #9929: the demote trigger is the request's OWN source classification
+        // (classifyPluginSource — headers + top-level body fields; never the
+        // conversation array, so the synth marker is not a blind spot), and
+        // the session's recorded category rides along for attribution.
+        const pluginSource = classifyPluginSource({ requestAgent, purpose: declaredPurpose, pluginAgent, parsed });
+        const recordedSource = typeof session.metadata.pluginSource === "string" ? session.metadata.pluginSource : undefined;
         const demotedSide = demoteGate({ countTokens, responsesCompact, protocol, pluginMode, requestAgent, wsLaneEnvelope, publicForkPrefix })
-            && (bodyParseDeferred && incrHit !== undefined
-                ? detectAcpArtifactsDeferred(incrHit, bodyBuffer) === null
-                : detectAcpArtifacts(bodyBuffer, parsed) === null)
+            && pluginSource !== "conversation"
             && stripLeakedBiliTools(parsed);
         // #2500: Claude Code's WebSearch sub-request is a host-internal utility
         // call under the MAIN session id (single message, every tool a
@@ -3402,6 +3399,14 @@ async function handleRequest(
         // #2170 measure 1: the decision itself is resolveSideLane() (pure,
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
         const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : codebuddyAuxSidecar ? "codebuddy aux sidecar (#8982)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : zcodeAuxSidecar ? "zcode aux sidecar (#8974)" : undefined });
+        // #9929 owner ruling: a request that RAN as a main turn promotes the
+        // session's recorded category to "conversation" — the store now proves
+        // this is a live conversation and later requests read that fact first.
+        // Title-only sessions are never promoted (they keep their tag, so the
+        // store shows which conversations carried side traffic).
+        if (pluginAgent !== undefined && sideLane.lane !== "side" && protocol !== null && !countTokens && !responsesCompact && session.metadata.pluginSource !== "conversation") {
+            session.metadata.pluginSource = "conversation";
+        }
         if (sideLane.lane === "side") {
             // #554: the passthrough below skips EVERY input-side guard by design
             // (#388) — a full-history side request over the window is a
@@ -3433,7 +3438,14 @@ async function handleRequest(
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
                 return;
             }
-            const sideReason = sideLane.reason;
+            // #9929 owner ruling: attribute the side verdict to its SOURCE —
+            // which marker fired, which client, what the store had recorded —
+            // so a misjudged request is diagnosable from the log alone. (A
+            // demotedSide verdict is by construction source-classified: the
+            // demote gate conjuncts include pluginSource !== "conversation".)
+            const sideReason = demotedSide
+                ? `${sideLane.reason}; plugin-source=${pluginSource} client=${pluginAgent ?? "?"} recorded=${recordedSource ?? "none"}`
+                : sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.

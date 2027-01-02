@@ -1216,3 +1216,61 @@ export function sideRequestGuard(
     const estimate = estimateRawBodyTokens(parsed) + imageMass;
     return { blocked: limit > 0 && estimate >= limit * SIDE_REQUEST_GUARD_TOLERANCE, estimate, limit };
 }
+
+// ── #9929 owner ruling (2027-01-02): session-source classification ─────────
+// The owner retired judging a request by its conversation CONTENT (the #1197
+// acp-tag/artifact scan, anchor/rid presence): a title-gen and a live plugin
+// session are the SAME shape under the SAME client, and the scan reads the
+// synth marker's null conversation array under the eg-plane deferred parse.
+// Classify from the request's OWN reliable signals instead — declared
+// agent/purpose headers, top-level body fields (all present on the synth
+// marker, so classification never reads the conversation array), and
+// client-specific markers. The verdict is recorded on the session
+// (metadata.pluginSource) so later requests can read the category from the
+// store first.
+export type PluginSource = "conversation" | "title" | "utility";
+
+/** omp's title-gen stamps a FIXED 1024 output budget (#1897: verified in
+ *  oh-my-pi source; its main turns carry the model's max output instead).
+ *  Client-scoped because the value is omp's own contract, not a general
+ *  side-request budget (that stays SIDE_REQUEST_MAX_TOKENS). */
+export const OMP_TITLE_MAX_TOKENS = 1024;
+
+export interface PluginSourceSignals {
+    /** x-bili-plugin-agent header value (pluginRequestAgentHeader). */
+    requestAgent?: string;
+    /** #6880 declared purpose header (pre-gated behind x-bili-plugin). */
+    purpose?: string;
+    /** Resolved plugin agent ("omp", "dsh", ...) — header or identity register. */
+    pluginAgent?: string;
+    /** Request body as parsed. The eg-plane synth marker is fine: every field
+     *  read here is a top-level field, never the conversation array. */
+    parsed: unknown;
+}
+
+/** Classify a plugin request's source. Priority mirrors isSideRequest:
+ *  declared side agent > explicit main > declared purpose > utility shapes >
+ *  client-specific title markers; everything else is a conversation. */
+export function classifyPluginSource(s: PluginSourceSignals): PluginSource {
+    if (s.requestAgent !== undefined && SIDE_REQUEST_AGENTS.has(s.requestAgent)) return "title";
+    if (s.requestAgent === "main") return "conversation";
+    if (s.purpose !== undefined && s.purpose.length > 0) return "utility";
+    const p = s.parsed !== null && typeof s.parsed === "object" && !Array.isArray(s.parsed)
+        ? (s.parsed as Record<string, unknown>)
+        : null;
+    if (p !== null) {
+        // #2500/#5073/#6636: top-level utility shapes — the same predicates the
+        // side lane uses; they read tools/audio/response_format only.
+        if (isServerToolUtilityCall(p) || isStructuredOutputCall(p) || isAudioOutputCall(p)) return "utility";
+        // #1897/omp: a fixed-1024 title-gen under the leaked all-bili-tools
+        // list. hasLeakedBiliToolsOnly already requires the ENTIRE tools array
+        // to be bili's own and vetoes starved (<=200) budgets (#546), so this
+        // adds only the client-specific 1024 cap on top of a verified shape.
+        if (s.pluginAgent === "omp" && hasLeakedBiliToolsOnly(p)) {
+            const field = outputBudgetField(p);
+            const raw = field ? readOutputBudget(p, field) : undefined;
+            if (typeof raw === "number" && raw > 0 && raw <= OMP_TITLE_MAX_TOKENS) return "title";
+        }
+    }
+    return "conversation";
+}

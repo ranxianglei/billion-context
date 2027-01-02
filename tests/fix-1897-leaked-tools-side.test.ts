@@ -281,7 +281,7 @@ test("e2e: mixed host+bili tools stay a MAIN turn through the pipeline (#546 dir
     }
 });
 
-test("e2e: all-bili tools WITH history artifacts stay a MAIN turn (#1197 boundary)", async () => {
+test("e2e: all-bili tools WITH history artifacts stay a MAIN turn (#9929: markers, not content)", async () => {
     const rig = await startRig();
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
@@ -291,13 +291,16 @@ test("e2e: all-bili tools WITH history artifacts stay a MAIN turn (#1197 boundar
             "x-bili-plugin": "omp",
             "x-bili-plugin-conversation": SESSION,
         };
-        // The #1197/#1086 boundary: the ENTIRE tools array is bili's set BUT the
-        // history re-sends real invocations of both ACP tools — a live plugin
-        // session replaying its own compression state, NOT a utility side request.
-        // All-bili tools alone cannot mean "side request"; history artifacts must
-        // veto the demotion so this runs through the kernel.
+        // #9929 boundary: the ENTIRE tools array is bili's set BUT the request
+        // carries NO side marker — no agent/purpose header, and a main-turn
+        // output budget (omp main turns carry the model's max output, #1897;
+        // only its title-gen stamps a fixed 1024). The history re-sends real
+        // invocations of both ACP tools (a live plugin session replaying its
+        // compression state) — under the #9929 owner ruling content is never
+        // read: the request's own markers say "conversation", so it runs
+        // through the kernel.
         const body = {
-            model: MODEL, max_tokens: 1024, stream: true,
+            model: MODEL, max_tokens: 2048, stream: true,
             tools: [openAiTool("acp_status"), openAiTool("search_context")],
             messages: [
                 { role: "system", content: "You are a test assistant." },
@@ -316,11 +319,11 @@ test("e2e: all-bili tools WITH history artifacts stay a MAIN turn (#1197 boundar
 
         const fwd = rig.lastBody as Record<string, unknown> | null;
         assert.ok(fwd, "upstream received the request");
-        assert.ok(Array.isArray(fwd?.tools), "tools SURVIVE — history artifacts veto the demotion");
+        assert.ok(Array.isArray(fwd?.tools), "tools SURVIVE — no side marker, so no demotion (#9929)");
         assert.ok(JSON.stringify(fwd?.tools).includes('"acp_status"'), "leak NOT stripped when the request is a live session");
 
         const s = getSession(SESSION);
-        assert.equal(s.stats.requests, 1, "all-bili tools + history artifacts = live session → processed, not demoted (#1197)");
+        assert.equal(s.stats.requests, 1, "all-bili tools + main budget = live session → processed, not demoted (#9929)");
         assert.notEqual(JSON.stringify(s.state), JSON.stringify(createInitialState()), "kernel state advanced by the main turn");
     } finally {
         await closeRig(rig);
