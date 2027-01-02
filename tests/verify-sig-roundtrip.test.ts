@@ -237,3 +237,41 @@ test("sig-roundtrip: interleaved thinking blocks each keep their own signature",
         probe.restore();
     }
 });
+
+test("sig-roundtrip: pure-signature thinking block (Opus 5.5 shape) survives round-2 re-request", async () => {
+    const ctx = bigCtx();
+    const sig = "SIG-PURE-OPUS55==";
+    const compressArgs = JSON.stringify({ content: [{ startId: "m00001", endId: "m00002", summary: "PAIR-SUMMARY-PAYLOAD-THAT-IS-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
+    const round1 = [
+        sse("message_start", { type: "message_start", message: { id: "msg_r1", role: "assistant", content: [], usage: { input_tokens: 100, output_tokens: 5 } } }),
+        sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+        sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: sig } }),
+        sse("content_block_stop", { type: "content_block_stop", index: 0 }),
+        sse("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_01", name: "compress", input: {} } }),
+        sse("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: compressArgs } }),
+        sse("content_block_stop", { type: "content_block_stop", index: 1 }),
+        sse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }),
+        sse("message_stop", { type: "message_stop" }),
+    ].join("");
+
+    const probe = reFetchProbe();
+    try {
+        const adapter = createAnthropicAdapter({ model: "claude-opus-5-5", max_tokens: 512, stream: true });
+        for await (const _chunk of runCompressLoop(
+            new Response(round1, { status: 200 }).body!,
+            ctx,
+            { model: "claude-opus-5-5", max_tokens: 512, stream: true },
+            { url: "http://mock", headers: {} },
+            adapter,
+        )) {
+            // drain
+        }
+        assert.equal(probe.bodies().length, 1, "exactly one re-request body");
+        const blocks = thinkingBlocksOf(probe.bodies()[0]!);
+        assert.equal(blocks.length, 1, "pure-signature thinking block rebuilt as one block");
+        assert.equal(blocks[0]!.thinking, "", "pure-signature block keeps empty text");
+        assert.equal(blocks[0]!.signature, sig, "pure-signature block keeps its signature");
+    } finally {
+        probe.restore();
+    }
+});
