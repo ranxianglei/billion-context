@@ -56,9 +56,12 @@ test("TurnStrategy: a booked summary carrier is never a range endpoint; the regi
   const folded = Array.from({ length: 6 }, (_, i) =>
     msg(`f${i}`, "x".repeat(2000), i % 2 ? "assistant" : "user"),
   );
+  // Live booked carriers are USER-role post-#9963 (turn-anchors.ts excludes
+  // isSummaryMessageId ids from anchor classification, so this is not a turn
+  // boundary); isRenderedSummaryMessage accepts user|system alike.
   const carrier: CoreMessage = {
     id: "acp_summary_b1",
-    role: "system",
+    role: "user",
     contentType: "text",
     text: `<acp tokens="40" type="text">m00002</acp>\n[Compressed conversation section] folded head distillation`,
   };
@@ -99,6 +102,7 @@ test("TurnStrategy: a booked summary carrier is never a range endpoint; the regi
     messages,
     config: config(),
     state,
+    candidateProtectedRefs: new Set(),
   });
   assert.equal(
     plan.rejected.length,
@@ -119,4 +123,17 @@ test("TurnStrategy: a booked summary carrier is never a range endpoint; the regi
     coversHead,
     `the region head (${r0Ref}) must be offered, not stranded behind the carrier; ranges=${JSON.stringify(plan.ranges.map((r) => `${r.startRef}..${r.endRef}`))}`,
   );
+
+  // (4) No-bridging: the carrier is a hard gap — no proposed range may span it
+  //     as an interior ref either. A missing noMergeBefore / wrong flush() would
+  //     let a downstream merge bridge across it; this locks the property in.
+  const carrierNum = refNumber(carrierRef)!;
+  for (const r of proposal.ranges) {
+    const s = refNumber(r.startRef);
+    const e = refNumber(r.endRef);
+    assert.ok(
+      !(s !== null && e !== null && s <= carrierNum && carrierNum <= e),
+      `no range may span the carrier ${carrierRef} (hard gap): ${r.startRef}..${r.endRef}`,
+    );
+  }
 });
