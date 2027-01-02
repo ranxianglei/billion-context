@@ -2296,16 +2296,61 @@ const mergeBranch = (
       if (ns === "Object") {
         const a0 = argVals[0];
         if ((meth === "keys" || meth === "entries" || meth === "values") && isObj(a0)) {
-          // concrete fields first, then symbolic-key bindings (a key may be
-          // bound on either side of a branch merge — read via the fan)
-          const ckeys: Str[] = [];
-          for (const k of a0.fields.keys()) if (!k.startsWith("__")) ckeys.push(ctx.String.val(k));
+          // concrete fields first (presence-guarded), then symbolic-key
+          // bindings (a key may be bound on either side of a branch merge).
+          // Enumeration honors the presence map: `delete` marks a key
+          // const-absent, branch merges make membership conditional. A key
+          // with a symbolic guard yields an ite-combined key list (the
+          // position shifts with membership), never a constant wrong count.
+          const keyList: { key: Str; guard?: Bool<"main"> }[] = [];
+          for (const k of a0.fields.keys()) {
+            if (k.startsWith("__")) continue;
+            keyList.push({ key: ctx.String.val(k), guard: a0.presence?.get(k) });
+          }
           const sf = a0.symFields;
-          if (sf && sf.size > 0) for (const kt of sf.keys()) ckeys.push(kt);
-          if (meth === "keys") return arrOf(ckeys.map((t) => ({ kind: "str", t }) as SymVal));
-          if (meth === "values") return arrOf(ckeys.map((t) => elementAccess(a0, { kind: "str", t }, call, st) as SymVal));
-          // entries: [key, value] pairs (positional destructure reads them)
-          return arrOf(ckeys.map((t) => arrOf([{ kind: "str", t } as SymVal, elementAccess(a0, { kind: "str", t }, call, st) as SymVal])));
+          if (sf && sf.size > 0) {
+            const concreteKeys = [...a0.fields.keys()].filter((k) => !k.startsWith("__"));
+            for (const [kt, e] of sf) {
+              // a symbolic write landing on an existing concrete key updates
+              // it in place — it must not enumerate a duplicate key
+              let g: Bool<"main"> | undefined = e.g;
+              for (const k of concreteKeys) g = andFold(g, notFold(kt.eq(ctx.String.val(k))));
+              keyList.push({ key: kt, guard: g });
+            }
+          }
+          const slots: { key: Str; ci?: number }[] = [];
+          const conds: Bool<"main">[] = [];
+          for (const item of keyList) {
+            const gc = item.guard ? constBool(item.guard) : true;
+            if (gc === false) continue;
+            if (item.guard === undefined || gc === true) { slots.push({ key: item.key }); continue; }
+            slots.push({ key: item.key, ci: conds.length });
+            conds.push(item.guard);
+          }
+          const valueOf = (key: Str): SymVal => elementAccess(a0, { kind: "str", t: key }, call, st) as SymVal;
+          const build = (sel: boolean[]): SymVal => {
+            const keys = slots.filter((s) => s.ci === undefined || sel[s.ci]).map((s) => s.key);
+            if (meth === "keys") return arrOf(keys.map((t) => ({ kind: "str", t }) as SymVal));
+            if (meth === "values") return arrOf(keys.map(valueOf));
+            // entries: [key, value] pairs (positional destructure reads them)
+            return arrOf(keys.map((t) => arrOf([{ kind: "str", t } as SymVal, valueOf(t)])));
+          };
+          if (conds.length === 0) return build([]);
+          if (conds.length > 4) {
+            degrade(st, call, `Object.${meth} with symbolic field presence`);
+            return { kind: "any" };
+          }
+          const sel: boolean[] = new Array(conds.length).fill(false);
+          const combine = (i: number): SymVal => {
+            if (i === conds.length) return build(sel);
+            sel[i] = false;
+            const off = combine(i + 1);
+            sel[i] = true;
+            const on = combine(i + 1);
+            sel[i] = false;
+            return iteVal(conds[i]!, on, off);
+          };
+          return combine(0);
         }
         degrade(st, call, `Object.${meth}`); return { kind: "any" };
       }
