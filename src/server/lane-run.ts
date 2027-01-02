@@ -190,8 +190,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // error may be the #9214 M2 policy reject — see the catch). The ledger
         // state is never guessed.
         let incrView: IncrAssembledView | undefined;
+        const historyReanchor = a.historyReanchor === true;
         if (incrHit !== undefined) {
-            try {
+            if (!historyReanchor) try {
                 incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             } catch (err) {
                 // #9667: the ledger itself is unreadable — the assembler re-read
@@ -323,7 +324,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // (the guard above throws when the gate is ON and it is null), so the old
             // `if (st)` re-check was dead — and a silent-skip shape rule 0 forbids.
             const st = getStore().egressOpLogStore()!;
-            egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+            egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, historyReanchor });
             if (egressArmed && egressAuth.swappedCore !== null) {
                 const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                 if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
@@ -359,7 +360,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         } else {
             stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, egressPlaneActive, log });
         }
-        let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined });
+        let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined, reanchor: historyReanchor });
         // #9493: the stamp is a positional 1:1 map over its input. When its
         // input IS `msgs` (the normal path — maybeSnapshotView only hands
         // back a different array when a live snapshot render fired), flow
@@ -476,7 +477,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // so st is guaranteed here — the old `if (st)` skip was dead (a silent-skip
             // shape rule 0 forbids). Record unconditionally.
             const st = getStore().egressOpLogStore()!;
-            recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", toolsInput: clientToolsInput(parsed, inbound, convField, incrHit?.preambleToolItems) ?? establishedToolsFor(sessionId), deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+            recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true || historyReanchor, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", toolsInput: clientToolsInput(parsed, inbound, convField, incrHit?.preambleToolItems) ?? establishedToolsFor(sessionId), deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
             egressRecordOk = recorded !== null;
         }
         // #9214/#9382: a fold re-anchor forces CREATE; the adapter's
