@@ -1534,6 +1534,24 @@ export async function* runCompressLoop(
                             seenMarkers.add(markerKey);
                             yield adapter.emitMarker(call.name, result.text);
                             streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
+                            // #9963 (Bug C): a fold receipt stamps a <bili-anchor>
+                            // at the booked carrier's LIVE ledger rid
+                            // (bookEgressCompressFold). The user-visible marker
+                            // keeps only the heading (B#1 — never leak the raw
+                            // anchor into the 📦 shell), so the anchor must ride
+                            // the REASONING channel — the SAME proven path as the
+                            // per-turn wire anchor (#9036/#9470 emitReasoning
+                            // below). The client persists it on reasoning (an
+                            // accepted findLastAnchorIndex cut element) and cuts
+                            // its next incremental resend at a live post-fold row
+                            // instead of the retired pre-fold anchor. Without this
+                            // the proxy/loop client never receives a post-fold cut
+                            // point and wedges on every resend. Client-only: not
+                            // added to coreMessages, never forwarded upstream.
+                            if (call.name === COMPRESS_TOOL_NAME) {
+                                const receiptAnchor = result.text.match(/<bili-anchor rid=\\?"\d{1,15}\\?"><\/bili-anchor>/);
+                                if (receiptAnchor) yield adapter.emitReasoning(receiptAnchor[0]);
+                            }
                         }
                     }
                 } else {
