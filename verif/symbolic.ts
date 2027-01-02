@@ -1148,21 +1148,26 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
           st.continueCond = null;
           break;
         }
-        // A conditional return/throw fired under this iteration's guard: a
-        // real execution would have left the whole function — treat it as a
-        // loop exit (post-loop statements run under ¬exit via rest-on-copy).
+        // A conditional return/throw fired under this iteration's guard: the
+        // exited path leaves the whole function, while the not-exited path
+        // CONTINUES into the remaining iterations — the exit condition joins
+        // breakCond so the next iteration's guard conjoins its negation.
         // The exit condition is the RETURN'S OWN condition (guard ∧ inner),
         // NOT the bare guard: conflating them made guard-folded-true loops
         // (len const > 0) drop every post-loop statement unconditionally —
         // the fall-through path (return not taken) became unreachable and
         // the function's final return vanished (snapshot-render buildView
         // lost its success arm entirely, zero degradations).
-        if (st.pendingRets.length > prBefore || (st.thrown !== null && constBool(st.thrown) === undefined)) {
+        if (st.pendingRets.length > prBefore || elemState.thrown !== null) {
           let exitCond: Bool<"main"> | null = null;
           for (let pi = prBefore; pi < st.pendingRets.length; pi++) exitCond = orFold(exitCond, st.pendingRets[pi]!.cond) ?? null;
-          if (st.thrown !== null && constBool(st.thrown) === undefined) exitCond = orFold(exitCond, guard) ?? null;
+          if (elemState.thrown !== null) exitCond = orFold(exitCond, andFold(guard, elemState.thrown) ?? bool(ctx, false)) ?? null;
           st.breakCond = orFold(st.breakCond, exitCond) ?? null;
-          break;
+          if (constBool(st.breakCond) === true) {
+            st.breakCond = null;
+            st.continueCond = null;
+            break;
+          }
         }
       }
       // Elements beyond the declared length never execute. The loop is the
@@ -1223,7 +1228,8 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         // on iterFrame after body (continue skips rest of body only).
         if (stmt.incrementor) evalExpr(stmt.incrementor, iterFrame, iterState, depth);
         // post-break iterations never run: gate the merge by ¬break-so-far
-        mergeBranch(frame, st, andFold(tb, st.breakCond ? notFold(st.breakCond) : bool(ctx, true)) as Bool<"main">, iterFrame, iterState, null, null);
+        const iterGuard = andFold(tb, st.breakCond ? notFold(st.breakCond) : bool(ctx, true)) as Bool<"main">;
+        mergeBranch(frame, st, iterGuard, iterFrame, iterState, null, null);
         st.continueCond = null; // continue ends only this iteration
         if (st.hardRet || constBool(st.thrown) === true || constBool(st.breakCond) === true) {
           // break/continue terminate only THIS loop — the loop construct
@@ -1235,13 +1241,18 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
           st.continueCond = null;
           return;
         }
-        if (st.pendingRets.length > prBefore || (st.thrown !== null && constBool(st.thrown) === undefined)) {
+        if (st.pendingRets.length > prBefore || iterState.thrown !== null) {
           // exit condition = the return's own condition (tb ∧ inner), not bare tb — see the for-of note.
+          // The not-exited path continues into the remaining iterations.
           let exitCond: Bool<"main"> | null = null;
           for (let pi = prBefore; pi < st.pendingRets.length; pi++) exitCond = orFold(exitCond, st.pendingRets[pi]!.cond) ?? null;
-          if (st.thrown !== null && constBool(st.thrown) === undefined) exitCond = orFold(exitCond, tb as Bool<"main">) ?? null;
+          if (iterState.thrown !== null) exitCond = orFold(exitCond, andFold(iterGuard, iterState.thrown) ?? bool(ctx, false)) ?? null;
           st.breakCond = orFold(st.breakCond, exitCond) ?? null;
-          return;
+          if (constBool(st.breakCond) === true) {
+            st.breakCond = null;
+            st.continueCond = null;
+            return;
+          }
         }
       }
       // Loop may need more than K iterations: assume it finished. The
@@ -1267,7 +1278,8 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const iterFrame: Frame = { vars: new Map(frame.vars) };
         const iterState: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
         execStmt(stmt.statement, iterFrame, iterState, depth);
-        mergeBranch(frame, st, andFold(tb, st.breakCond ? notFold(st.breakCond) : bool(ctx, true)) as Bool<"main">, iterFrame, iterState, null, null);
+        const iterGuard = andFold(tb, st.breakCond ? notFold(st.breakCond) : bool(ctx, true)) as Bool<"main">;
+        mergeBranch(frame, st, iterGuard, iterFrame, iterState, null, null);
         st.continueCond = null; // continue ends only this iteration
         if (st.hardRet || constBool(st.thrown) === true || constBool(st.breakCond) === true) {
           // break/continue terminate only THIS loop — the loop construct
@@ -1279,13 +1291,18 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
           st.continueCond = null;
           return;
         }
-        if (st.pendingRets.length > prBefore || (st.thrown !== null && constBool(st.thrown) === undefined)) {
+        if (st.pendingRets.length > prBefore || iterState.thrown !== null) {
           // exit condition = the return's own condition (tb ∧ inner), not bare tb — see the for-of note.
+          // The not-exited path continues into the remaining iterations.
           let exitCond: Bool<"main"> | null = null;
           for (let pi = prBefore; pi < st.pendingRets.length; pi++) exitCond = orFold(exitCond, st.pendingRets[pi]!.cond) ?? null;
-          if (st.thrown !== null && constBool(st.thrown) === undefined) exitCond = orFold(exitCond, tb as Bool<"main">) ?? null;
+          if (iterState.thrown !== null) exitCond = orFold(exitCond, andFold(iterGuard, iterState.thrown) ?? bool(ctx, false)) ?? null;
           st.breakCond = orFold(st.breakCond, exitCond) ?? null;
-          return;
+          if (constBool(st.breakCond) === true) {
+            st.breakCond = null;
+            st.continueCond = null;
+            return;
+          }
         }
       }
       const c = evalExpr(stmt.expression, frame, st, depth);
