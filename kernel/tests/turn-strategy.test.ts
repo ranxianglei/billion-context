@@ -94,7 +94,7 @@ test("TurnStrategy: proposes a turn-aligned range starting at the first anchor",
   );
 });
 
-test("TurnStrategy + applyCompression: turn anchors are COVERED by the fold (Rule 4 removed), content becomes one summary", () => {
+test("TurnStrategy + applyCompression: COMPLETED turn anchors fold (#9753); the ACTIVE last anchor survives (#9963 Bug B)", () => {
   const messages = fiveTurns();
   const state = assignAll(messages);
   const strategy = new TurnStrategy();
@@ -126,21 +126,26 @@ test("TurnStrategy + applyCompression: turn anchors are COVERED by the fold (Rul
   const pruned = prune(messages, result.state);
   const ids = pruned.map((m) => m.id);
   // #9753 (owner directive 2026-12-31): Rule 4 (turn-anchor soft-zone
-  // protection) was REMOVED. Turn anchors are no longer carved out by #3953 —
-  // they are COVERED by the fold like any other message. The old assertion
-  // ("all five anchors survive on the wire") encoded the removed behavior that
-  // made user messages accumulate on the wire forever. The fold must now COVER
-  // all five anchors (the prune wire may still pin the very first user message
-  // as a prefix-cache anchor — that is a prune placement detail, not protection).
+  // protection) was REMOVED — COMPLETED turn anchors fold like any other
+  // message so user messages do not accumulate on the wire forever.
+  // #9963 Bug B (owner directive 2027-01-02) carves out ONE exception: the
+  // ACTIVE (last) user turn anchor is the live request boundary and must NOT
+  // be folded away ("把最新的 user turn 分界线消息压缩没了"). So u1..u4 fold,
+  // u5 survives. Only the first proposed range (the completed turns) is
+  // applied here; the active turn's own range is left untouched.
   const block = result.state.blocks.find((b) => b.active);
   const anchorsCovered = ["u1", "u2", "u3", "u4", "u5"].filter((id) =>
     block?.effectiveMessageIds.includes(id),
   );
   assert.equal(
     anchorsCovered.length,
-    5,
-    "all five turn anchors must be COVERED by the fold (Rule 4 removed), got: " +
+    4,
+    "the four COMPLETED turn anchors fold (#9753); the active u5 survives (Bug B), got: " +
       JSON.stringify(block?.effectiveMessageIds),
+  );
+  assert.ok(
+    !block?.effectiveMessageIds.includes("u5"),
+    "the ACTIVE last user turn anchor u5 must NOT be covered (Bug B)",
   );
   // Grouping: the five turns fold into EXACTLY ONE summary block (not one per
   // turn). The arrangement (where the carrier lands relative to the anchors)
@@ -155,8 +160,8 @@ test("TurnStrategy + applyCompression: turn anchors are COVERED by the fold (Rul
   const contentSurvivors = ids.filter((id) => /^a\d$/.test(id));
   assert.equal(
     contentSurvivors.length,
-    0,
-    "turn content (assistant messages) must be folded away, got: " +
+    1,
+    "completed-turn content (a1..a4) folds; the active turn's a5 survives with u5 (Bug B), got: " +
       JSON.stringify(ids),
   );
 });
@@ -175,10 +180,12 @@ test("TurnStrategy: pressure value groups small turns (target 15 tokens, five 6-
     pressureTarget: 15,
   });
   const groups = proposal.contextRanges.compressible;
+  // #9963 Bug B: the active last anchor u5 (m00009) is a hard barrier, so the
+  // active turn's content a5 (m00010) splits into its own group after it.
   assert.equal(
     groups.length,
-    2,
-    "5 turns @6 tokens, target 15 => 2 groups (3 turns then 2 turns), got " +
+    3,
+    "5 turns @6 tokens, target 15 => 3 groups (u1..a3 | u4,a4 | a5 after the protected u5), got " +
       groups.length,
   );
   assert.equal(groups[0]!.startRef, "m00001", "group 1 starts at the first anchor");
@@ -186,6 +193,11 @@ test("TurnStrategy: pressure value groups small turns (target 15 tokens, five 6-
     groups[1]!.startRef,
     "m00007",
     "group 2 starts at the 4th turn's anchor (u4)",
+  );
+  assert.equal(
+    groups[2]!.startRef,
+    "m00010",
+    "group 3 is the active turn's content (a5), after the protected u5 boundary (Bug B)",
   );
 });
 
@@ -211,10 +223,12 @@ test("TurnStrategy: an oversized turn splits into multiple blocks (same code pat
     2,
     "25-token turn @ target 12 => 2 pieces, got " + groups.length,
   );
+  // #9963 Bug B: u1 is the ACTIVE (only/last) turn anchor → protected, so the
+  // first piece starts at the first CONTENT message (a1), not the anchor.
   assert.equal(
     groups[0]!.startRef,
-    "m00001",
-    "first piece starts at the turn anchor",
+    "m00002",
+    "first piece starts at the first content after the protected active anchor (Bug B)",
   );
   assert.equal(
     groups[1]!.startRef,

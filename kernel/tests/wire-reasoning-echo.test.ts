@@ -9,7 +9,7 @@ import {
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
-import { prune } from "../src/prune.js";
+import { prune, isRenderedSummaryMessage } from "../src/prune.js";
 
 // A thinking-mode host replays assistant turns whose `reasoning_content` is
 // present but BLANK (the model emitted no chain of thought for that turn).
@@ -213,9 +213,13 @@ test("a blank echo survives the full pipeline and a history fold", () => {
   });
   assert.equal(applied.result.errors.length, 0);
 
-  const rebuilt = coreToOpenai(prune(turn.messages, applied.state));
+  const pruned = prune(turn.messages, applied.state);
+  const rebuilt = coreToOpenai(pruned);
+  // The injected summary is detected by its reserved carrier identity, not by
+  // role: the carrier is a user-role message (#9963 Bug A), re-voiced to user on
+  // every wire, so role === "system" no longer identifies it.
   assert.ok(
-    rebuilt.some((m) => m.role === "system"),
+    pruned.some((m) => isRenderedSummaryMessage(m)),
     "fold injected a summary message",
   );
   const tailWire = rebuilt.find(

@@ -36,7 +36,7 @@
  */
 
 import type { Config, CoreMessage } from "./types.js";
-import { SUMMARY_HEADER } from "./prune.js";
+import { SUMMARY_HEADER, isSummaryMessageId } from "./prune.js";
 import { virtualToolPathOf } from "./protected.js";
 import { defaultCountTokens } from "./tokenize.js";
 
@@ -66,6 +66,10 @@ function isInvisibleToTurns(
   config: Pick<Config, "messagePathOf">,
 ): boolean {
   if (msg.text?.startsWith(SUMMARY_HEADER)) return true;
+  // #9963 (Bug A/B): a booked carrier is a USER-role message now; its id is the
+  // reliable signal (the booked text may lead with the <acp> tag, not the
+  // SUMMARY_HEADER). It is never a turn anchor / steer.
+  if (isSummaryMessageId(msg.id)) return true;
   if (msg.summaryOfBlockId !== undefined) return true;
   if (covered.has(msg.id)) return true;
   if (virtualToolPathOf(msg, config) !== undefined) return true;
