@@ -2561,12 +2561,15 @@ const mergeBranch = (
     // value (recorded as a degradation only when the guard can hold —
     // replay validates any witness from that side on the real regex).
     /** Compile a CONCRETE JS regex source to an SMT Re term. Faithful for
-     * the subset our guarded files use: literals, \\xNN/\\u{..} escapes, .,
-     * \\s/\\S/\\d/\\w/\\D/\\W, [...] classes (negated via re.diff re.allchar),
-     * groups (?:…)/(…), top-level and nested alternation, * + ? (lazy
-     * quantifiers treated as greedy — strip-to-"" decisions are unaffected
-     * in our shapes; documented approximation). Returns null when the
-     * pattern leaves the subset (caller falls back to the anchor approx). */
+     * the subset our guarded files use: literals, \xNN/\u{..} escapes,
+     * \n/\t/\r/\f/\v/\0 control escapes (real chars), .,
+     * \s/\S/\d/\w/\D/\W, [...] classes (negated via re.diff re.allchar),
+     * groups (?:…)/(…), top-level and nested alternation, * + ? {m,n}
+     * after any atom INCLUDING a literal char (lazy quantifiers treated as
+     * greedy — strip-to-"" decisions are unaffected in our shapes;
+     * documented approximation). Returns null when the pattern leaves the
+     * subset — ^ / $ anchors, backrefs, unknown escapes — so the callers
+     * record a degradation instead of compiling a wrong regex. */
     const wsCharClass = (): Term => {
       // JS \s core (space \t \n \r \f \v — the \u00a0-class extras are a
       // documented approximation; our ws-only texts come from the domain).
@@ -2579,6 +2582,15 @@ const mergeBranch = (
       let i = 0;
       const peek = (): string => pat[i] ?? "";
       const eat = (): string => pat[i++] ?? "";
+      const ctrlEscape = (e: string, next: string): string | null => {
+        if (e === "n") return "\n";
+        if (e === "t") return "\t";
+        if (e === "r") return "\r";
+        if (e === "f") return "\f";
+        if (e === "v") return "\v";
+        if (e === "0" && !/[0-9]/.test(next)) return "\0";
+        return null;
+      };
       const unionOf = (ts: Term[]): Term => ts.reduce((a, b) => ctx.app2("re.union", a, b, "RegLan") as Term);
       const concatOf = (ts: Term[]): Term => ts.length === 0
         ? ctx.app1("str.to_re", ctx.String.val(""), "RegLan") as Term
@@ -2597,7 +2609,11 @@ const mergeBranch = (
             if (e === "w") { parts.push(unionOf([ctx.app2("re.range", ctx.String.val("a"), ctx.String.val("z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("A"), ctx.String.val("Z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan") as Term, ctx.app1("str.to_re", ctx.String.val("_"), "RegLan") as Term])); j += 2; continue; }
             if (e === "x") { const h = body.slice(j + 2, j + 4); if (/^[0-9a-fA-F]{2}$/.test(h)) { lit = String.fromCharCode(parseInt(h, 16)); j += 4; } else return null; continue; }
             if (e === "u") return null; // \uXXXX inside class: rare in our files
-            lit = e; j += 2;
+            if (e === "D" || e === "W" || e === "B" || e === "b") return null;
+            const ctl = ctrlEscape(e, body[j + 2] ?? "");
+            if (ctl !== null) { lit = ctl; j += 2; }
+            else if (/[A-Za-z0-9]/.test(e)) return null; // unknown letter/digit escape: outside subset
+            else { lit = e; j += 2; }
           } else { lit = ch; j += 1; }
           if (lit === null) continue;
           // range a-z?
@@ -2628,6 +2644,13 @@ const mergeBranch = (
         const atoms: Term[] = [];
         let run = ""; // consecutive literal chars → one to_re
         const flush = (): void => { if (run) { atoms.push(ctx.app1("str.to_re", ctx.String.val(run), "RegLan") as Term); run = ""; } };
+        const pushAtom = (base: Term): boolean => {
+          const t = postfix(base);
+          if (t === null) return false;
+          flush();
+          atoms.push(t);
+          return true;
+        };
         while (peek() !== "" && peek() !== "|" && peek() !== ")") {
           const c = peek();
           if (c === "(") {
@@ -2636,7 +2659,7 @@ const mergeBranch = (
             const inner = parseAlt();
             if (inner === null) return null;
             if (eat() !== ")") return null;
-            flush(); atoms.push(postfix(inner));
+            if (!pushAtom(inner)) return null;
           } else if (c === "[") {
             eat();
             const negate = peek() === "^" ? (eat(), true) : false;
@@ -2645,20 +2668,35 @@ const mergeBranch = (
             if (eat() !== "]") return null;
             const cre = classRe(body, negate);
             if (cre === null) return null;
-            flush(); atoms.push(postfix(cre));
+            if (!pushAtom(cre)) return null;
           } else if (c === ".") {
-            eat(); flush();
-            atoms.push(postfix(ctx.app2("re.diff", reAllChar, ctx.app1("str.to_re", ctx.String.val("\n"), "RegLan") as Term, "RegLan") as Term));
+            eat();
+            if (!pushAtom(ctx.app2("re.diff", reAllChar, ctx.app1("str.to_re", ctx.String.val("\n"), "RegLan") as Term, "RegLan") as Term)) return null;
           } else if (c === "\\") {
             eat();
             const e = eat();
-            if (e === "s" || e === "S") { flush(); atoms.push(postfix(wsCharClass())); }
-            else if (e === "d") { flush(); atoms.push(postfix(ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan") as Term)); }
+            if (e === "s" || e === "S") { if (!pushAtom(wsCharClass())) return null; }
+            else if (e === "d") { if (!pushAtom(ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan") as Term)) return null; }
             else if (e === "D" || e === "W" || e === "B" || e === "b") return null; // backrefs/boundaries: outside subset
-            else if (e === "w") { flush(); atoms.push(postfix(unionOf([ctx.app2("re.range", ctx.String.val("a"), ctx.String.val("z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("A"), ctx.String.val("Z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan") as Term, ctx.app1("str.to_re", ctx.String.val("_"), "RegLan") as Term]))); }
+            else if (e === "w") { if (!pushAtom(unionOf([ctx.app2("re.range", ctx.String.val("a"), ctx.String.val("z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("A"), ctx.String.val("Z"), "RegLan") as Term, ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan") as Term, ctx.app1("str.to_re", ctx.String.val("_"), "RegLan") as Term]))) return null; }
             else if (e === "x") { const h = pat.slice(i, i + 2); if (!/^[0-9a-fA-F]{2}$/.test(h)) return null; run += String.fromCharCode(parseInt(h, 16)); i += 2; }
             else if (e === "u") { const m = /^\{([0-9a-fA-F]{1,5})\}/.exec(pat.slice(i)); const m2 = /^([0-9a-fA-F]{4})/.exec(pat.slice(i)); if (m) { run += String.fromCodePoint(parseInt(m[1]!, 16)); i += m[0].length; } else if (m2) { run += String.fromCharCode(parseInt(m2[1]!, 16)); i += 4; } else return null; }
-            else { run += e; } // \\ \/ \. \+ … literal
+            else {
+              const ctl = ctrlEscape(e, peek());
+              if (ctl !== null) run += ctl;
+              else if (/[A-Za-z0-9]/.test(e)) return null; // backrefs, \p, \c …: outside subset
+              else run += e; // \\ \/ \. \+ … literal
+            }
+          } else if (c === "^" || c === "$") {
+            return null; // anchors are not expressible in the substring-matching Re theory
+          } else if (c === "*" || c === "+" || c === "?" || (c === "{" && /^\{\d+(,\d*)?\}/.test(pat.slice(i)))) {
+            if (run === "") return null; // quantifier with no preceding atom
+            const lastCode = run.charCodeAt(run.length - 1);
+            if (lastCode >= 0xdc00 && lastCode <= 0xdfff) return null; // astral literal: don't split the surrogate pair
+            const last = run.slice(-1);
+            run = run.slice(0, -1);
+            flush();
+            if (!pushAtom(ctx.app1("str.to_re", ctx.String.val(last), "RegLan") as Term)) return null;
           } else {
             run += eat();
           }
@@ -2666,7 +2704,7 @@ const mergeBranch = (
         flush();
         return concatOf(atoms);
       };
-      const postfix = (base: Term): Term => {
+      const postfix = (base: Term): Term | null => {
         let t = base;
         for (;;) {
           const q = peek();
@@ -2674,14 +2712,21 @@ const mergeBranch = (
           else if (q === "+") { eat(); t = ctx.app1("re.+", t, "RegLan") as Term; if (peek() === "?") eat(); }
           else if (q === "?") { eat(); t = ctx.app1("re.opt", t, "RegLan") as Term; if (peek() === "?") eat(); }
           else if (q === "{") {
-            // {m}, {m,}, {m,n}: bounded repetition via m-fold concat
-            const m = /^\{\d+(,\d*)?\}/.exec(pat.slice(i));
+            // {m}, {m,}, {m,n}: exact expansion (m copies + n-m optional copies)
+            const m = /^\{(\d+)(,(\d*))?\}/.exec(pat.slice(i));
             if (!m) return t; // literal '{' falls through to the seq scanner
             i += m[0].length;
-            const n0 = parseInt(/^\{\d+/.exec(m[0])![0].slice(1), 10);
-            const unbounded = /,\}?$/.test(m[0]) && !/,\d+\}/.test(m[0]);
+            const n0 = parseInt(m[1]!, 10);
             const rep = concatOf(Array.from({ length: n0 }, () => t));
-            t = unbounded ? ctx.app2("re.++", rep, ctx.app1("re.*", t, "RegLan") as Term, "RegLan") as Term : rep;
+            if (m[2] === undefined) t = rep;
+            else if (m[3] === undefined || m[3] === "") t = ctx.app2("re.++", rep, ctx.app1("re.*", t, "RegLan") as Term, "RegLan") as Term;
+            else {
+              const n1 = parseInt(m[3], 10);
+              if (n1 < n0) return null;
+              const opt = ctx.app1("re.opt", t, "RegLan") as Term;
+              t = concatOf([...Array.from({ length: n0 }, () => t), ...Array.from({ length: n1 - n0 }, () => opt)]);
+            }
+            if (peek() === "?") return null; // lazy {m,n}?: re.opt would admit the empty string
           } else return t;
         }
       };
@@ -2727,7 +2772,7 @@ const mergeBranch = (
     const dynRegexTest = (recv: SymVal, patVal: SymVal, at: ts.Node, st: RunState): SymVal | null => {
       if (!isStr(recv)) return null;
       const anchor = regexAnchor(patVal);
-      if (anchor === null || anchor === "") return null;
+      if (anchor === null || anchor === "") { degrade(st, at, "dynamic regex .test unsupported pattern"); return { kind: "any" }; }
       const g = recv.t.prefixOf(ctx.String.val(anchor));
       const gb = constBool(g);
       if (gb === false) return { kind: "bool", t: bool(ctx, false) };
@@ -3214,6 +3259,7 @@ const mergeBranch = (
               return iteVal(g, { kind: "str", t: fn }, recv);
             }
           }
+          degrade(st, at, "string .replace unsupported shape");
           return { kind: "any" };
         }
         case "padStart": {
