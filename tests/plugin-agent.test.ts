@@ -90,7 +90,7 @@ type FakeProxy = {
     close(): Promise<void>;
 };
 
-async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean; decompressFailure?: boolean } = {}): Promise<FakeProxy> {
+async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean; statusSessionId?: string | null; decompressFailure?: boolean } = {}): Promise<FakeProxy> {
     const toolCalls: FakeProxy["toolCalls"] = [];
     const registers: FakeProxy["registers"] = [];
     const runtimeInfos: FakeProxy["runtimeInfos"] = [];
@@ -155,7 +155,7 @@ async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean;
                 res.end(JSON.stringify({ ok: false, error: "unknown plugin conversation" }));
             } else {
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, contextTokens: 1234 }));
+                res.end(JSON.stringify({ ok: true, contextTokens: 1234, sessionId: opts.statusSessionId === undefined ? "sess-carried" : opts.statusSessionId }));
             }
             return;
         }
@@ -492,6 +492,21 @@ test("#1382: compaction cancel requires evidence the proxy carries this conversa
     } finally {
         await unknownProxy.close();
         await knownProxy.close();
+    }
+
+    // (D2) #8621: HTTP 200 with sessionId null (pre-first-request /
+    // chain-advisory) is registration without carriage — native proceeds.
+    const nullSessionProxy = await startFakeProxy({ statusOk: true, statusSessionId: null });
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: nullSessionProxy.origin }, async () => {
+            const pi = makeFakePi();
+            createBiliPlugin("pi")(pi as never);
+            const handler = pi.events.get("session_before_compact")!;
+            assert.equal(await handler({ reason: "threshold" }, httpCtx("sess-pre-first")), undefined, "200 + sessionId null → native compaction proceeds");
+            assert.equal(await handler({ reason: "overflow" }, httpCtx("sess-chain")), undefined, "same for overflow");
+        });
+    } finally {
+        await nullSessionProxy.close();
     }
 
     // (E) Local stamp fast path: x-bili-plugin-conversation stamped for this
