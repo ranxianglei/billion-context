@@ -127,6 +127,18 @@ export class TurnStrategy implements RecommendStrategy {
       .filter((i): i is number => i !== undefined)
       .sort((a, b) => a - b);
 
+    // #9963 Bug B: the LAST real turn anchor is the ACTIVE user request — the
+    // conversation's live boundary. Make it a hard barrier in the hole set so
+    // buildSpanRanges splits around it and no fold span ever covers it (the
+    // user's "把最新的 user turn 分界线消息压缩没了"). Completed turns' anchors
+    // stay foldable (#9753); a synthetic turn (no real anchor, #9825) adds none.
+    if (anchorIdx.length > 0) {
+      const lastAnchorId = messages[anchorIdx[anchorIdx.length - 1]!]!.id;
+      const lastAnchorRef = state.messageRefs.byRaw[lastAnchorId];
+      const lastAnchorNum = lastAnchorRef ? refNumber(lastAnchorRef) : null;
+      if (lastAnchorNum !== null) holeRefNums.add(lastAnchorNum);
+    }
+
     // Compute the turns from the anchors: turn k spans [anchorIdx[k],
     // anchorIdx[k+1]-1] (the last turn runs to the end of the array).
     const turns: { start: number; end: number; tokens: number }[] = [];
@@ -145,9 +157,16 @@ export class TurnStrategy implements RecommendStrategy {
         turns.push({ start: 0, end: messages.length - 1, tokens });
     } else {
       for (let k = 0; k < anchorIdx.length; k++) {
-        const start = anchorIdx[k]!;
+        // #9963 Bug B: the LAST real turn anchor is the ACTIVE request — the
+        // conversation's live boundary. Start its turn AFTER the anchor so the
+        // boundary message itself is never folded away (the user's "把最新的
+        // user turn 分界线消息压缩没了"). Completed turns' anchors still fold
+        // (#9753); a synthetic turn (no real anchor, #9825) is unaffected.
+        const isLastTurn = k === anchorIdx.length - 1;
+        const start = isLastTurn ? anchorIdx[k]! + 1 : anchorIdx[k]!;
         const end =
           k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
+        if (start > end) continue; // last turn is only its anchor → nothing to fold
         let tokens = 0;
         for (let i = start; i <= end; i++) {
           const m = messages[i];
@@ -359,6 +378,11 @@ function buildSpanRanges(
     const ref = state.messageRefs.byRaw[m.id];
     if (!ref) continue; // unrefed → unaddressable, skip
     const refNum = refNumber(ref);
+    // #9963 Bug B: a ref-map hole is skipped as the hole itself — not only
+    // covered/dead refs but also the ACTIVE turn boundary the caller added to
+    // holeRefNums. Skipping it (rather than accumulating it) is what lets the
+    // hasHoleRefBetween split below open a fresh sub-range on the far side.
+    if (refNum !== null && holeRefNums.has(refNum)) continue;
     // A hole strictly between the last accumulated ref and this one → close the
     // current sub-range; the next one opens after the hole (noMergeBefore).
     if (lastRefNum !== null && refNum !== null) {

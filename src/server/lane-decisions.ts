@@ -122,11 +122,13 @@ function messageTextOf(m: unknown): string | undefined {
     return typeof rec.text === "string" ? rec.text : undefined;
 }
 
-export function extractDeferredBiliToolNames(parsed: unknown): ReadonlySet<string> {
+export function extractDeferredBiliToolNames(parsed: unknown, extraMessages?: readonly unknown[]): ReadonlySet<string> {
     const out = new Set<string>();
+    const sources: unknown[] = [];
     const messages = parsed !== null && typeof parsed === "object" ? (parsed as { messages?: unknown }).messages : undefined;
-    if (!Array.isArray(messages)) return out;
-    for (const m of messages) {
+    if (Array.isArray(messages)) sources.push(...messages);
+    if (Array.isArray(extraMessages)) sources.push(...extraMessages);
+    for (const m of sources) {
         const t = messageTextOf(m);
         if (typeof t !== "string" || !t.includes(DEFERRED_TOOLS_MARKER)) continue;
         // The announcement block runs from the marker to the first blank line
@@ -269,6 +271,11 @@ interface LaneDecisionInput {
      * is null-marked, so `parsed` alone cannot carry them on the egress
      * plane. Empty on every other wire and on the full-parse path. */
     readonly deferredPreambleItems?: readonly unknown[];
+    /** #10010: deferred-tools announcements can live only in the egress ledger
+     * seed — on incremental turns the wire body is cut at the anchor (KDD #27),
+     * so `parsed.messages` carries only the tail. The assembled flow core rides
+     * along so the #6958 announcement scan sees the seed. */
+    readonly deferredAnnouncementMessages?: readonly unknown[];
 }
 // ④ nudgeOn — the ONE nudge-injection gate (#3482 Step 2.5). The four
 // prepares used to carry four hand-copied conjunctions that drifted (#3293:
@@ -437,7 +444,7 @@ export function resolveLaneDecisions(input: LaneDecisionInput): LaneDecisions {
     // ToolSearch block in the messages) instead of declaring it in tools[] —
     // "the host has this tool" means declared OR announced. Observed from
     // this request's parsed body (single site; no caller changes).
-    const deferredBiliTools = extractDeferredBiliToolNames(input.parsed);
+    const deferredBiliTools = extractDeferredBiliToolNames(input.parsed, input.deferredAnnouncementMessages);
     // Reachability truth: in PROXY mode bili itself injects the tool
     // definitions into the outbound body, so the surface is structurally on.
     // In PLUGIN mode the host owns the tool table: reach when this request

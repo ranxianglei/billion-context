@@ -3068,12 +3068,18 @@ export async function handlePluginTool(
                     // its pre-record hash-id rows stay unattested).
                     return src;
                 })(),
-                // #9740: plugin-channel fold — the native compress call+result
-                // pair normally rides the client's resent history and carries
-                // the summary (prune #4311); booking an acp_summary carrier row
-                // as well would record the same summary twice in the flow.
-                // Owner ruling 2026-12-30: only proxy-mode folds book carriers.
-                skipCarrierBooking: true,
+                // #9963 (owner 2027-01-02, reverses the #9740 plugin exclusion):
+                // plugin-channel folds (opencode / dsh / omp / pi — every host on
+                // this shared handler) book the acp_summary carrier row just like
+                // proxy-mode folds. The carrier is the summary's LIVE ledger row,
+                // and the fold receipt's re-anchor (#9963/#10014) points its
+                // <bili-anchor rid=N> at that carrier rid — without a booked
+                // carrier there is no live rid to anchor and a plugin fold can
+                // never re-anchor the client afterwards (the #9963 wedge class).
+                // The #9740 double-record concern (the native call+result pair
+                // also carries the summary, prune #4311) is accepted: the carrier
+                // is the anchor's landing point, not a redundant second summary.
+                skipCarrierBooking: false,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);

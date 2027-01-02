@@ -112,7 +112,20 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
     }
 
     const inner = (lines[0] ?? "").replace(/^\[/, "").replace(/\]$/, "").trim();
-    return `\n${icon} [ACP] ${inner}\n`;
+    // #9963 / #10014 (Bug C, visible receipt anchor): the compress fold receipt
+    // carries a <bili-anchor> at the booked carrier's LIVE ledger rid — the
+    // client's post-fold re-anchor cut point (#10014). It MUST ride the visible
+    // 📦 receipt so the client persists it and cuts its next incremental resend
+    // at a LIVE post-fold row. B#1's heading-only marker is intentionally
+    // reversed for COMPRESS receipts (owner directive 2027-01-02): without a
+    // visible anchor a fold + restart wedges the session at a retired anchor
+    // (permanent 500, #9963). Other tools' hidden wire tags stay out.
+    const anchorLine = toolName === COMPRESS_TOOL_NAME
+        ? lines.find((l) => /^<bili-anchor rid="\d{1,15}"><\/bili-anchor>$/.test(l))
+        : undefined;
+    return anchorLine
+        ? `\n${icon} [ACP] ${inner}\n${anchorLine}\n`
+        : `\n${icon} [ACP] ${inner}\n`;
 }
 
 // #3302 (Ask 6): accumulate endpoint values from failed compress receipts and
@@ -1534,6 +1547,24 @@ export async function* runCompressLoop(
                             seenMarkers.add(markerKey);
                             yield adapter.emitMarker(call.name, result.text);
                             streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
+                            // #9963 (Bug C): a fold receipt stamps a <bili-anchor>
+                            // at the booked carrier's LIVE ledger rid
+                            // (bookEgressCompressFold). The user-visible marker
+                            // keeps only the heading (B#1 — never leak the raw
+                            // anchor into the 📦 shell), so the anchor must ride
+                            // the REASONING channel — the SAME proven path as the
+                            // per-turn wire anchor (#9036/#9470 emitReasoning
+                            // below). The client persists it on reasoning (an
+                            // accepted findLastAnchorIndex cut element) and cuts
+                            // its next incremental resend at a live post-fold row
+                            // instead of the retired pre-fold anchor. Without this
+                            // the proxy/loop client never receives a post-fold cut
+                            // point and wedges on every resend. Client-only: not
+                            // added to coreMessages, never forwarded upstream.
+                            if (call.name === COMPRESS_TOOL_NAME) {
+                                const receiptAnchor = result.text.match(/<bili-anchor rid=\\?"\d{1,15}\\?"><\/bili-anchor>/);
+                                if (receiptAnchor) yield adapter.emitReasoning(receiptAnchor[0]);
+                            }
                         }
                     }
                 } else {

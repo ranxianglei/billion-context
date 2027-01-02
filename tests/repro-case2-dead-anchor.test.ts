@@ -146,17 +146,26 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
             protocol: "anthropic", bodySystemText: "",
         } as never;
         let caught: unknown = null;
+        let assembled: ReturnType<typeof assembleIncrementalView> | null = null;
         try {
-            assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
+            assembled = assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
         } catch (e) { caught = e; }
-        console.log("[assemble] caught:", caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught));
-        assert.ok(caught instanceof IncrementalResendError, "must throw IncrementalResendError (-> HTTP 500)");
-        assert.match((caught as Error).message, /is not a live ledger row in the egress ledger/);
+        // #9963: the fold-retired anchor was ISSUED in the append-only flow → this is
+        // a CONTINUATION, not a hard fail. The seed is the whole current live view
+        // (the fold summary carrier is kept), nothing is retired, and the client's
+        // post-anchor tail appends after it. The next turn's save() re-anchors live.
+        assert.equal(caught, null, "a flow-issued fold-retired anchor must continue, not hard-500: " + (caught instanceof Error ? caught.message : ""));
+        assert.ok(assembled, "assemble must return a view");
+        assert.notEqual(assembled!.reconcile, true, "continuation must NOT reconcile (retire nothing — #10147's bug)");
+        assert.equal(assembled!.reconcileAnchorRid, undefined, "no reconcile anchor on a continuation");
+        // The fold summary carrier must survive in the seed (content preserved).
+        const seedText = JSON.stringify(assembled!.seed);
+        assert.ok(seedText.includes("the thirty-one folded messages agree to refactor the cache layer"),
+            "the seed must carry the fold summary (carrier not retired)");
         console.log("");
-        console.log("=== REPRO SUCCESS ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); next incremental request hard-fails:");
-        console.log("  " + (caught as Error).message);
-        console.log("  -> server.ts maps IncrementalResendError to HTTP 500 (x-bili-egress: incremental)");
+        console.log("=== CONTINUATION SUCCESS (#9963) ===");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the flow-issued dead anchor continues:");
+        console.log("  seed rows =", assembled!.seed.length, "(summary carrier kept); reconcile =", assembled!.reconcile ?? false);
 
         // ---- CONTRAST: what save() would do — issue a FRESH anchor to a LIVE res row ----
         // In the real flow the compress fold happens mid-turn; the turn then completes and

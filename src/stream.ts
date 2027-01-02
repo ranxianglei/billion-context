@@ -20,7 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, retiredRidsOfSession, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 import type { EgressPendingTurn } from "./server/egress-pending.js";
@@ -111,12 +111,28 @@ function refNum(ref: string): number {
  *  retry loop without another round-trip. Boundary counts ACTIVE blocks
  *  only — after a decompress (blocks inactive) the restored span shows as
  *  compressible again, which is exactly the recoverable truth. */
-function compressionRecovery(ctx: RewriteCtx): { hint: string; canRetry: boolean } {
+function compressionRecovery(ctx: RewriteCtx, rejected: Array<{ startRef: string; endRef: string }> = []): { hint: string; canRetry: boolean } {
+    // #9963 (no-op loop): the recovery offer must NEVER re-advertise a span that
+    // overlaps the range the model just tried and the kernel refused. The hint
+    // text said "do not repeat the rejected call" but the OFFERED refs still
+    // listed the identical dead span (live: m00247–m00307 no-op storm — the
+    // receipt re-recommended exactly what it rejected), and the model obeys the
+    // refs ("use these refs exactly as listed") over the prose. Enforce the
+    // no-repeat structurally: drop any offered range overlapping a rejected one.
+    const refNumOf = (ref: string): number => Number(ref.replace(/\D/g, ""));
+    const overlapsRejected = (r: { startRef: string; endRef: string }): boolean => {
+        const lo = refNumOf(r.startRef), hi = refNumOf(r.endRef);
+        return rejected.some((x) => {
+            const a = refNumOf(x.startRef), b = refNumOf(x.endRef);
+            return Math.max(lo, Math.min(a, b)) <= Math.min(hi, Math.max(a, b));
+        });
+    };
     try {
         const live = liveCompressionRanges(ctx);
         if (live) {
-            if (live.ranges.length > 0) {
-                const ranges = formatRanges(live.ranges, []).replace(/\s*\n\s*/g, " ");
+            const eligible = live.ranges.filter((r) => !overlapsRejected(r));
+            if (eligible.length > 0) {
+                const ranges = formatRanges(eligible, []).replace(/\s*\n\s*/g, " ");
                 return { hint: ` Current compressible ranges (use these refs exactly as listed): ${ranges} Do not repeat the rejected call unchanged; use only the eligible ranges listed here.`, canRetry: true };
             }
             if (live.nudge.tier !== null && live.nudge.tier >= 2) {
@@ -136,7 +152,7 @@ function compressionRecovery(ctx: RewriteCtx): { hint: string; canRetry: boolean
             const minChars = ctx.config.compress.minCompressRange;
             const submitGate = (r: CompressibleRangeItem): boolean =>
                 minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
-            const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+            const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs).filter((r) => !overlapsRejected(r));
             if (ranges.length > 0) {
                 const formatted = formatRanges(ranges, []).replace(/\s*\n\s*/g, " ");
                 return { hint: ` Current compressible ranges from the last compression check (use these refs exactly as listed; recheck acp_status if one is rejected): ${formatted} Do not repeat the rejected call unchanged.`, canRetry: true };
@@ -1633,12 +1649,59 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // ledger space so every one resolves to a booked row; block creation
         // still runs on 'messages' (the protection domain is untouched).
         // Non-egress sessions get no fold view and thus no declaration.
+        // #10013: land this turn's deferred batch BEFORE the fold input view is
+        // captured — the block is built against foldView (which carries this
+        // turn's stamped rows) while the fold delta can only retire ids present
+        // in foldSrc (#9570: exclusion is NOT retirement). A stamped-but-
+        // buffered row would be claimed-by-the-block yet invisible-to-the-fold
+        // → claimed-but-never-retired → a permanent leak (the livelock guard
+        // refuses any re-fold of a covered id). The booking's own pre-flush
+        // (#9756) runs AFTER the declaration is computed — too late; flush here
+        // (handle from RewriteCtx; session-list fallback on reply-less paths —
+        // the same targets the booking's late flush uses).
+        if (ctx.session.metadata.egressAuthority === true) {
+            try {
+                preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
+            } catch (flushErr) {
+                // #10013 review: a non-CAS throw from the flush (corrupt log /
+                // block-plane fault — preFlush rethrows those by design) is an
+                // EGRESS RECORDING fault, not a model/request fault. Mark it so
+                // the outer catch rethrows it loudly (500) instead of arming the
+                // compress breaker — mirrors the booking's bookErr handling.
+                markEgressRecordingFault(flushErr);
+                throw flushErr;
+            }
+        }
         const foldSrc = ctx.session.metadata.egressAuthority === true
             ? egressOpLogSource(ctx.session)
             : null;
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
         const foldView = ctx.compressMessages ?? ctx.messages;
+        // #10013 backstop: the fold's input view must contain every stamped
+        // ledger row the block will be built against. Residual exposure is the
+        // CAS-refused flush (a concurrent writer moved the seq — designed
+        // benign, #9061): folding anyway would claim coverage the fold cannot
+        // retire, so fold NOTHING this pass and let the next turn retry (the
+        // rows land by then — #9414 precedent: no silent degradation).
+        // The `foldSrc.length > 0` guard MIRRORS the applyCompression fold-
+        // declaration gate below (empty foldSrc = no egress declaration = no
+        // coverage to diverge from retirement) — not a separate hole.
+        if (foldSrc !== null && foldSrc.length > 0) {
+            const missing = stampedIdsMissingFromFoldView({
+                messages: foldView,
+                foldSrc,
+                // Rows the flow already retired (past D ops) are absent from
+                // foldSrc BY DESIGN — a fold's delta can retire rows beyond
+                // its own block claim, and claiming an already-deleted row
+                // leaks nothing. Only never-landed rows are the #10013 class.
+                retiredIds: retiredRidsOfSession(ctx.session.id),
+            });
+            if (missing.length > 0) {
+                ctx.log(`[acp-proxy: compress REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the fold view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing was compressed and NO retry is needed — the rows land by the next turn and the fold re-runs automatically. Do NOT re-send this call.]`);
+                return compressResult(`[Compression FAILED — host-side fold view race, not your span: the ledger fold source is missing ${missing.length} stamped row(s) (${missing.slice(0, 5).join(", ")}). Nothing was compressed; do NOT re-send this call — the fold re-runs automatically once the ledger catches up.]`, "refused", 0, "fold-input-incomplete");
+            }
+        }
         // #9635 review (kernel agent, CRITICAL): the #2748 image-note footer and
         // the #2627 turn-sep coverage scrub are host-side mutations of the built
         // state. The fold booking commits the declaration's state snapshot
@@ -1889,7 +1952,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // resend" but never says what TO do, which is how the retry
                 // loops persisted (#4521). eligibilityFailure stays guarded by
                 // compressionRecovery itself (never a guessed span).
-                const recovery = compressionRecovery(ctx);
+                const recovery = compressionRecovery(ctx, ranges);
                 // #9570 review (BLOCKER): the no-op carries the kernel's counter
                 // (always 0 here — nothing was folded). Omitting it made the
                 // loud recordCompressAttempt validation throw on EVERY no-op on

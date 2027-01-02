@@ -39,7 +39,7 @@ import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, reco
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
-import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildEgressFlowPageBefore, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
+import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildEgressFlowPageBefore, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handleSummaryCredentialPut, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { handleChangelogGet } from "../web/changelog.js";
 import { kickBlogRefresh } from "../web/blog-refresh.js";
 import { handleBlogAssetGet, handleBlogGet } from "../web/blogfeed.js";
@@ -78,6 +78,15 @@ interface AdminCtx {
      *  completed — the bind precedes it, so health must not claim readiness
      *  before discovery can find this instance. */
     bootReady: () => boolean;
+}
+
+// #9866: a pack belongs to the user dir only when its `file:` provenance IS
+// exactly `<userDir>/<name>.json` (path-normalized, so Windows separators are
+// handled and a sibling dir sharing a prefix cannot match).
+export function isUserPackFile(name: string, source: string, userDir: string): boolean {
+    if (!source.startsWith("file:")) return false;
+    const expected = path.resolve(path.join(userDir, `${name}.json`));
+    return path.resolve(source.slice("file:".length)) === expected;
 }
 
 // #1537: reduce a Host-header value or a URL hostname to its bare lowercase
@@ -371,12 +380,21 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // the project > user > shipped > builtin chain, first-wins per name.
     // Read-only; every /__bili/ URL already passed the loopback/origin gates.
     if (req.method === "GET" && req.url === "/__bili/packs") {
+        const userDir = path.join(configDir(), "packs");
         const packs = listResolvedPacks()
-            .map((p) => ({ name: p.name, version: p.version ?? null, description: p.description ?? null, source: p.source }));
+            .map((p) => ({
+                name: p.name,
+                version: p.version ?? null,
+                description: p.description ?? null,
+                source: p.source,
+                user: isUserPackFile(p.name, p.source, userDir),
+            }));
         // #5328: the panel needs the user-pack dir to decide which listed
         // entries it may edit/delete; the server is the authority on it.
+        // #9866: `user` is the authoritative ownership flag, so the browser
+        // never has to parse source paths.
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ packs, userDir: path.join(configDir(), "packs") }));
+        res.end(JSON.stringify({ packs, userDir }));
         return;
     }
     // #5344: base texts for the guided pack-editor form (tri-state resolved
@@ -450,6 +468,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             Object.assign(opts.namedProviders, loadNamedProviders());
         }, opts.port);
     }
+    if (req.method === "PUT" && req.url === "/__bili/external-summary/credential") return handleSummaryCredentialPut(req, res);
     if (req.method === "POST" && req.url === "/__bili/config/reload") return handleConfigReload(opts, res, log);
     // #2102: wipe the diagnostic conflict ledgers (global, or one session via
     // ?session=<id>). Loopback + trusted-origin gated like every /__bili/ path.

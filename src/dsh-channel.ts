@@ -396,10 +396,14 @@ export function _resetProfileCopyLedgerForTest(): void {
 }
 
 /** Registry-form dep specs (^1.2.3, 1.2.3, >=1.0.0, dist-tags) carry no
- *  scheme; local pins (link:, file:, workspace:, git+, github:, https:) do.
+ *  scheme and no path separators; local pins (link:, file:, workspace:, git+,
+ *  github:, https:) and filesystem paths (./x, ../x, /abs, ~/x, C:\\x) do.
  *  Refresh must never clobber a deliberate local pin. */
 export function isRegistryDepSpec(spec: string): boolean {
-    return !/^[a-z][a-z0-9+.-]*:/i.test(spec);
+    if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) return false;
+    if (spec.includes("/") || spec.includes("\\")) return false;
+    if (spec === "." || spec === ".." || spec === "~") return false;
+    return true;
 }
 
 function underDir(dir: string, root: string): boolean {

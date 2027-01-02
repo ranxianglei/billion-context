@@ -80,7 +80,7 @@ import { filterAbsentSummaries, markCodexForgeReanchor, readCodexHeadSections } 
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { applyAbsorbView } from "../absorb.js";
 import { markDirty, snapshotMessages, type Session } from "../session.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, elementOfCore } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { EgressAuthorityRejectError, EgressIdentityFaultError, EgressStoreMissingError, egressStoreMissingMessage } from "../storage/egress-record.js";
 import type { ConversationIdentity } from "../session-id.js";
@@ -855,6 +855,34 @@ const responsesAdapter: WireLaneAdapter = {
  *  normal turn and forge the compacted history as {"output": [...]}; otherwise
  *  forward the body verbatim (still stripped of msgid carriers and of any
  *  bili-forged compaction sentinel, neither of which may ride the wire). */
+/** #10090: the /responses/compact endpoint reconciles a misaligned resend to
+ *  the ledger's served view. The projection layout is rebuilt from the served
+ *  rows (the client's pre-fold slots no longer describe the served history);
+ *  opaque head slots (no core) survive verbatim. */
+function applyServedViewProjection(projection: ResponsesProjection, served: readonly BiliMessage[]): void {
+    const layout: ResponsesProjection["layout"] = [];
+    for (const slot of projection.layout) {
+        if (slot.coreId === undefined && slot.coreIds === undefined) layout.push(slot);
+    }
+    const voiced = systemToUser(served.map((m) => ({ ...m })), (m) => isRenderedSummaryMessage(m));
+    let i = 0;
+    while (i < voiced.length) {
+        const element = elementOfCore(voiced[i]!.id).element;
+        let end = i + 1;
+        while (end < voiced.length && elementOfCore(voiced[end]!.id).element === element) end++;
+        const group = voiced.slice(i, end);
+        const original = coreToResponses(group, projection.customToolCallIds)[0];
+        if (original === undefined) {
+            throw new Error(`#10090: served-view row ${group[0]!.id} produced no Responses wire item`);
+        }
+        const ids = served.slice(i, end).map((m) => m.id);
+        layout.push({ original, coreId: ids[0]!, ...(ids.length > 1 ? { coreIds: ids } : {}) });
+        i = end;
+    }
+    projection.msgs = served.map((m) => ({ ...m }));
+    projection.layout = layout;
+}
+
 export function prepareResponsesCompact(
     body: Buffer,
     parsed: ResponsesRequestBody,
@@ -913,10 +941,14 @@ export function prepareResponsesCompact(
         const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneActive });
         if (egressPlaneActive) {
             const armed = egressAuthorityArmed({ sideRequest: false, internalFallback: false });
-            const auth = resolveEgressAuthority({ session, st: egressOpLog!, sessionId: session.id, core: projection.msgs, log, armed });
+            const auth = resolveEgressAuthority({ session, st: egressOpLog!, sessionId: session.id, core: projection.msgs, log, armed, compactEndpoint: true });
             if (armed && auth.swappedCore !== null) {
-                const swap = egressSwapConsume({ swappedCore: auth.swappedCore, tailFrom: auth.tailFrom, incrActive: false, incrSeedCount: -1, msgs: projection.msgs });
-                if (swap.consumed) projection.msgs = swap.msgs;
+                if (auth.servedViewReconciled === true) {
+                    applyServedViewProjection(projection, auth.swappedCore);
+                } else {
+                    const swap = egressSwapConsume({ swappedCore: auth.swappedCore, tailFrom: auth.tailFrom, incrActive: false, incrSeedCount: -1, msgs: projection.msgs });
+                    if (swap.consumed) projection.msgs = swap.msgs;
+                }
             }
         }
         // The forged handoff is one-shot with no tool channel: strip absorb so

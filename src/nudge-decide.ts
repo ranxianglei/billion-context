@@ -32,7 +32,7 @@ export const DECIDE_TIMEOUT_MS = 15_000;
 export const DECIDE_FALLBACK_THRESHOLD = 3;
 
 const LADDER_KEY = "nudgeDecideFails";
-const RANGE_RE = /^m(\d{4,})-m(\d{4,})$/;
+const RANGE_RE = /^m(\d{4,})[-\u2013\u2014]m(\d{4,})$/;
 const SPANS_SHOWN = 8;
 const TOPIC_MAX_CHARS = 80;
 
@@ -114,7 +114,8 @@ export function parseDecision(raw: string): DecisionOutcome {
     if (!o.compress) return { kind: "no" };
     let range: string | undefined;
     if (o.range !== undefined) {
-        if (typeof o.range === "string" && RANGE_RE.test(o.range)) range = o.range;
+        const rm = typeof o.range === "string" ? o.range.match(RANGE_RE) : null;
+        if (rm) range = `m${rm[1]}-m${rm[2]}`;
         else return { kind: "failed", detail: "malformed range" };
     }
     let topic: string | undefined;

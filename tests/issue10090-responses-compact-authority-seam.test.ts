@@ -26,6 +26,8 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetSessionsForTest, listSessions } from "../src/session.ts";
 import type { Session } from "../src/session.ts";
 import { prepareResponsesCompact } from "../src/server/lane-converters.ts";
+import { resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import type { EgressViewRow } from "../src/storage/egress-state.ts";
 import { EgressAuthorityRejectError, EgressIdentityFaultError } from "../src/storage/egress-record.ts";
 
 const CODEX_UA = "codex_cli_rs/0.1.0 (linux x86_64)";
@@ -55,7 +57,7 @@ function fcEvents(callId: string, args: string): string {
     ].join("");
 }
 
-async function runCompactEndpoint(egress: "1" | "0"): Promise<{ status: number; contentType: string; output: unknown[] | null; upstreamCalls: number }> {
+async function runCompactEndpoint(egress: "1" | "0", endpoint: "compact" | "responses" = "compact"): Promise<{ status: number; contentType: string; text: string; output: unknown[] | null; upstreamCalls: number }> {
     const prevEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     const prevCompact = process.env.BILI_CODEX_COMPACT;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = egress;
@@ -123,17 +125,18 @@ async function runCompactEndpoint(egress: "1" | "0"): Promise<{ status: number; 
         assert.ok((setupSession!.state.blocks ?? []).some((b) => b.active), "setup created an active block");
         const upstreamAfterSetup = upstreamBodies.length;
 
-        const r2 = await fetch(`${base}/responses/compact`, {
+        const r2 = await fetch(`${base}/responses${endpoint === "compact" ? "/compact" : ""}`, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
             body: JSON.stringify({ model: "gpt-resp", stream: false, session_id: SESSION, instructions: "You are the test coding agent.", input: conversation() }),
         });
         const text = await r2.text();
-        assert.equal(r2.status, 200, text);
-        const parsed = JSON.parse(text) as { output?: unknown[] };
+        let parsed: { output?: unknown[] } = {};
+        try { parsed = JSON.parse(text) as { output?: unknown[] }; } catch { /* non-JSON error body */ }
         return {
             status: r2.status,
             contentType: r2.headers.get("content-type") ?? "",
+            text,
             output: Array.isArray(parsed.output) ? parsed.output : null,
             upstreamCalls: upstreamBodies.length - upstreamAfterSetup,
         };
@@ -154,17 +157,78 @@ async function runCompactEndpoint(egress: "1" | "0"): Promise<{ status: number; 
 
 test("#10090 e2e (egress ON): compact endpoint applies the authority seam and forges the compacted history", async () => {
     const result = await runCompactEndpoint("1");
+    assert.equal(result.status, 200, result.text);
     assert.ok(result.contentType.includes("application/json"), "forged JSON response");
     assert.ok(result.output !== null && result.output.length > 0, "output carries the compacted history");
+    const wire = JSON.stringify(result.output);
+    assert.ok(wire.includes("MAIN-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK"), "the served ledger summary survives in the forged history");
+    assert.equal(wire.split("MAIN-SUMMARY-SETUP-CONTEXT-FOLDED").length - 1, 1, "the ledger carrier appears exactly once (no client-byte rewrite)");
+    assert.ok(wire.includes("Message 0 of the working session") && wire.includes("Message 6 of the working session"), "the served history rows ride the forged output");
     assert.equal(result.upstreamCalls, 0, "intercepted endpoint compact never contacts upstream");
 });
 
 test("#10090 e2e (egress OFF): compact endpoint behavior is unchanged — forged compacted history", async () => {
     const result = await runCompactEndpoint("0");
+    assert.equal(result.status, 200, result.text);
     assert.ok(result.contentType.includes("application/json"), "forged JSON response");
     assert.ok(result.output !== null && result.output.length > 0, "output carries the compacted history off-plane");
     assert.equal(result.upstreamCalls, 0, "intercepted endpoint compact never contacts upstream");
 });
+
+test("#10090 unit: resolveEgressAuthority rejects a misaligned resend for normal lanes, reconciles to the served view only for the compact endpoint", () => {
+    const prevEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const msg = (rid: number, id: string, role: string, text: string, type = role): EgressViewRow => ({
+        rid,
+        msgid: id,
+        tokens: 1,
+        type,
+        role,
+        bytes: JSON.stringify({ id, role, contentType: "text", text }),
+    });
+    const rows: EgressViewRow[] = [
+        msg(1, "r1", "user", "Message 0 of the working session."),
+        msg(8, "acp_summary_b1", "system", "[Compressed conversation section] — setup\nMAIN-SUMMARY-SETUP", "acp_summary"),
+        msg(3, "r3", "user", "Message 2 of the working session."),
+        msg(4, "r4", "assistant", "Message 3 of the working session."),
+        msg(5, "r5", "user", "Message 4 of the working session."),
+        msg(6, "r6", "assistant", "Message 5 of the working session."),
+        msg(7, "r7", "user", "Message 6 of the working session."),
+    ];
+    const st = {
+        egressStateMaxSeq: () => rows.length,
+        egressStateView: () => rows,
+        ensureEgressIdentity: () => undefined,
+    };
+    const sessionId = ["s", "10090", "unit"].join("-");
+    const core = [0, 1, 2, 3, 4, 5, 6].map((i) => ({
+        id: "",
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `Message ${i} of the working session.`,
+    }));
+    try {
+        assert.throws(
+            () => resolveEgressAuthority({ session: { id: sessionId, metadata: {} } as unknown as Session, st: st as never, sessionId, core: core as never, log: () => undefined, armed: true }),
+            (err: unknown) => err instanceof EgressAuthorityRejectError && /does not line up with the ledger/.test(String(err)),
+            "normal lanes keep the loud misalignment guard",
+        );
+        const compact = resolveEgressAuthority({ session: { id: sessionId, metadata: {} } as unknown as Session, st: st as never, sessionId, core: core as never, log: () => undefined, armed: true, compactEndpoint: true });
+        assert.equal(compact.servedViewReconciled, true, "compact endpoint reconciles instead of rejecting");
+        assert.deepEqual(compact.swappedCore?.map((m) => m.id), ["r1", "acp_summary_b1", "r3", "r4", "r5", "r6", "r7"], "the served ledger view (carrier in place) is the reconciled core");
+    } finally {
+        if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgress;
+    }
+});
+
+test("#10090 guard (egress ON): a normal-lane stale resend is refused loudly — reconciliation is compact-endpoint only", async () => {
+    const result = await runCompactEndpoint("1", "responses");
+    assert.notEqual(result.status, 200, "normal lane must refuse the stale resend");
+    assert.match(result.text, /incremental resend|bootstrap hit|does not line up with the ledger|egress_flow_unreadable/, "the refusal is a loud error, not a silent rewrite");
+    assert.equal(result.upstreamCalls, 0, "a refused turn never reaches upstream");
+});
+
 
 function compactArgs(): { parsed: ResponsesRequestBody; buf: Buffer; session: Session; req: http.IncomingMessage; core: CompressionCore; config: ReturnType<typeof defaultConfig> } {
     const parsed = {

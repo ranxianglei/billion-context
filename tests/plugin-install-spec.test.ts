@@ -285,7 +285,10 @@ function dshFixture(): { home: string; calls: string[][]; apply: (p: DshPlan) =>
             const pkgFile = path.join(home, "profiles", m[1], "package.json");
             const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
             if (m[2] === "add") pkg.dependencies = { ...(pkg.dependencies ?? {}), "billion-context": m[3] };
-            else delete pkg.dependencies?.["billion-context"];
+            else {
+                if (m[3] !== "billion-context") throw new Error(`pnpm remove only accepts the package name, got spec ${m[3]}`);
+                delete pkg.dependencies?.["billion-context"];
+            }
             fs.writeFileSync(pkgFile, JSON.stringify(pkg));
         }
         return { stdout: "", stderr: "" };
@@ -302,7 +305,7 @@ test("pluginInstall('dsh', {spec}): replace-then-add through the dsh channel", (
             assert.match(msg, /pinned: dsh resolves billion-context@0\.9\.9/);
             assert.match(msg, /previous dep 0\.1\.120 removed/);
             assert.deepEqual(calls, [
-                ["plugin", "--profile", "web", "remove", "0.1.120"],
+                ["plugin", "--profile", "web", "remove", "billion-context"],
                 ["plugin", "--profile", "web", "add", "billion-context@0.9.9"],
             ]);
             const pkg = readJson(path.join(home, "profiles", "web", "package.json"));

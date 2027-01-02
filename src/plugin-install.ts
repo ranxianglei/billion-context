@@ -23,7 +23,7 @@
 //            it self-spawns/attaches a proxy and routes traffic via HTTPS_PROXY +
 //            SSL_CERT_FILE (combined CA bundle), the same wire path as `bili hermes`;
 //            enablement is delegated to `hermes plugins enable`)
-//   zcode    ~/.zcode/cli/config.json  hooks.enabled + SessionStart hook +
+//   zcode    <zcodeDataRoot>/cli/config.json  hooks.enabled + SessionStart hook +
 //            mcp.servers.bili (stdio MCP); provider-store routing happens
 //            per-session, see src/zcode/ (no URL frozen at install time)
 //   workbuddy ~/.workbuddy/settings.json  env.CODEBUDDY_BASE_URL wraps the
@@ -40,7 +40,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError } from "jsonc-parser";
-import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings } from "./client-config.js";
+import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings, zcodeDataRoot } from "./client-config.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
@@ -942,12 +942,30 @@ function defaultWhereRunner(name: string): { stdout: string | null } {
     return { stdout: r.stdout ?? null };
 }
 
+// Ownership of the "bili" MCP registration is content-based, exactly like
+// every other managed block here: only a node-run command whose script is our
+// entry (basename match — dev checkouts and pnpm stores rename the package
+// dir) counts as ours; anything else keeps the name and is never touched.
+// install / remove / status / presence share this ONE judgment (#9988) — a
+// foreign registration is never deleted nor reported as installed.
+function claudeMcpEntryKind(entry: unknown): "absent" | "ours" | "legacy" | "foreign" {
+    if (typeof entry !== "object" || entry === null) return "absent";
+    const e = entry as { command?: unknown; args?: unknown };
+    const isNodeCommand = typeof e.command === "string" && /node(?:\.(?:exe|cmd))?$/i.test(path.basename(e.command));
+    const args = Array.isArray(e.args) ? e.args.filter((a): a is string => typeof a === "string") : [];
+    if (isNodeCommand && args.some((a) => /dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(a))) return "ours";
+    if (isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a))) return "legacy";
+    return "foreign";
+}
+
+function claudeMcpEntryOwned(entry: unknown): entry is { command?: unknown; args?: unknown; env?: unknown } {
+    const kind = claudeMcpEntryKind(entry);
+    return kind === "ours" || kind === "legacy";
+}
+
 // #1821: what to do about an existing "bili" MCP registration when installing.
-// Ownership is content-based, exactly like every other managed block here:
-// only a node-run command whose script is our entry (basename match — dev
-// checkouts and pnpm stores rename the package dir) counts as ours; anything
-// else keeps the name and is never touched. An unreadable .claude.json falls
-// back to the legacy behavior (plain add; the CLI owns its own file errors).
+// An unreadable .claude.json falls back to the legacy behavior (plain add; the
+// CLI owns its own file errors).
 function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
     { kind: "current" } | { kind: "fresh" } | { kind: "replace"; reason: string } | { kind: "foreign" } {
     let data: Record<string, unknown>;
@@ -957,15 +975,12 @@ function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
         return { kind: "fresh" };
     }
     const servers = typeof data.mcpServers === "object" && data.mcpServers !== null ? (data.mcpServers as Record<string, unknown>) : {};
-    const bili = servers.bili;
-    if (typeof bili !== "object" || bili === null) return { kind: "fresh" };
-    const entry = bili as { command?: unknown; args?: unknown; env?: unknown };
-    const isNodeCommand = typeof entry.command === "string" && /node(?:\.(?:exe|cmd))?$/i.test(path.basename(entry.command));
+    const kind = claudeMcpEntryKind(servers.bili);
+    if (kind === "absent") return { kind: "fresh" };
+    if (kind === "foreign") return { kind: "foreign" };
+    if (kind === "legacy") return { kind: "replace", reason: "migrated from dist/mcp.js" };
+    const entry = servers.bili as { env?: unknown; args?: unknown };
     const args = Array.isArray(entry.args) ? entry.args.filter((a): a is string => typeof a === "string") : [];
-    const ours = isNodeCommand && args.some((a) => /dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(a));
-    const legacy = isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a));
-    if (!ours && !legacy) return { kind: "foreign" };
-    if (!ours) return { kind: "replace", reason: "migrated from dist/mcp.js" };
     const pin = typeof entry.env === "object" && entry.env !== null ? (entry.env as Record<string, unknown>).BILI_MCP_PROXY : undefined;
     if (pin === stableOrigin && args.includes(entryJs)) return { kind: "current" };
     return { kind: "replace", reason: "re-pinned" };
@@ -1087,7 +1102,9 @@ function claudeRemove(): string {
         writeJson(file, data);
         parts.push(`managed block removed from ${file} (${removed.join(", ")})`);
     }
-    if (claudeMcpInstalled()) {
+    const mcpData = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
+    const mcpKind = claudeMcpEntryKind(isPlainMcpObject(mcpData.mcpServers) ? mcpData.mcpServers.bili : undefined);
+    if (mcpKind === "ours" || mcpKind === "legacy") {
         const claude = resolveClaudeCli(process.env.CLAUDE?.trim() || "claude");
         try {
             runClaudeCli(claude, ["mcp", "remove", "bili", "--scope", "user"]);
@@ -1095,6 +1112,8 @@ function claudeRemove(): string {
         } catch (err) {
             throw new Error(`claude: MCP removal failed (${err instanceof Error ? err.message : String(err)})${parts.length > 0 ? ` — ${parts.join("; ")} succeeded first` : ""}`);
         }
+    } else if (mcpKind === "foreign") {
+        parts.push(`MCP face left untouched (foreign bili server at ${claudeMcpJson()})`);
     }
     const cmdFile = claudeAcpCacheCommandFile();
     try {
@@ -1115,7 +1134,7 @@ function claudeRemove(): string {
 
 function claudeMcpInstalled(): boolean {
     const data = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
-    return isPlainMcpObject(data.mcpServers) && "bili" in data.mcpServers;
+    return isPlainMcpObject(data.mcpServers) && claudeMcpEntryOwned(data.mcpServers.bili);
 }
 
 function claudeStatus(): string {
@@ -1162,7 +1181,7 @@ function malformedCodexArgs(block: string): boolean {
 function codexInstall(): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.exec(text);
     if (existing !== null) {
         // End the block at the next TABLE header line (optional indent + `[`),
         // matching codexRemove. A plain indexOf("\n[") misses an indented next
@@ -1193,7 +1212,7 @@ function codexRemove(): string {
     if (!fs.existsSync(file)) return `codex: not installed (${file})`;
     const text = fs.readFileSync(file, "utf8");
     const start = (() => {
-        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.exec(text);
         return m === null ? -1 : m.index;
     })();
     if (start < 0) return `codex: not installed (${file})`;
@@ -1209,7 +1228,7 @@ function codexRemove(): string {
 
 function codexStatus(): string {
     const text = fs.existsSync(codexToml()) ? fs.readFileSync(codexToml(), "utf8") : "";
-    return /^\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
+    return /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text) ? "installed" : "not installed";
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -1861,14 +1880,15 @@ function dshInstall(spec?: LaneInstallSpec): string {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
     // A spec change must REPLACE the previous dep (dsh has no in-place dep
-    // update): remove the exact spec the profile currently declares first.
+    // update): pnpm remove only accepts the package name, so remove
+    // DSH_PACKAGE first (the declared spec is display-only).
     const replacing = spec !== undefined;
     for (const dir of dirs) {
         const name = path.basename(dir);
         if (replacing) {
             const cur = dshProfileDepSpec(dir);
             if (cur !== undefined) {
-                runDshPlugin(["plugin", "--profile", name, "remove", cur]);
+                runDshPlugin(["plugin", "--profile", name, "remove", DSH_PACKAGE]);
                 notes.push(`${name}: previous dep ${cur} removed (spec change)`);
             }
         }
@@ -2175,14 +2195,17 @@ function hermesStatus(): string {
 
 // — zcode (#1145) ————————————————————————————————————————————————
 // Native posture (claude#964 + kimi#963 combo): managed hook/MCP entries in
-// ~/.zcode/cli/config.json point at THIS install's dist; provider-store
+// <zcodeDataRoot>/cli/config.json point at THIS install's dist; provider-store
 // routing happens per-session in src/zcode/, so no URL is frozen here.
 
 const ZCODE_HOOK_ENTRY_RE = /(?:^|[\\/])zcode[\\/]bootstrap-hook\.(?:js|ts)$/;
 const ZCODE_MCP_ENTRY_RE = /(?:^|[\\/])zcode[\\/]mcp-entry\.(?:js|ts)$/;
 
+// #9979: upstream getDataBaseDir() = ZCODE_DATA_BASE_DIR > home,
+// getZCodeDataRootDir() = join(base, ".zcode") — share the same derivation as
+// client-config so install/status/doctor read the file ZCode itself reads.
 function zcodeUserConfigFile(): string {
-    return path.join(os.homedir(), ".zcode", "cli", "config.json");
+    return path.join(zcodeDataRoot(process.env), "cli", "config.json");
 }
 
 function zcodeAsPlain(value: unknown): Record<string, unknown> | undefined {
@@ -2204,7 +2227,7 @@ function isOursZcodeMcpServer(server: unknown): boolean {
     return !!s && s.type === "stdio" && zcodeArgsMatch(s.args, ZCODE_MCP_ENTRY_RE);
 }
 
-/** Managed-block apply for ~/.zcode/cli/config.json (#1145). Pure over the
+/** Managed-block apply for <zcodeDataRoot>/cli/config.json (#1145). Pure over the
  *  parsed doc: enables hooks, upserts our SessionStart entry, and owns ONLY
  *  mcp.servers.bili when it already points at our dist — a user's own "bili"
  *  server throws instead of being clobbered (§7.3). */
@@ -2658,9 +2681,9 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {}
         try {
             const mcpData = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
-            const bili = mcpData.mcpServers?.bili;
-            if (bili !== null && typeof bili === "object" && !Array.isArray(bili)) {
-                const s = bili as Record<string, unknown>;
+            const bili = isPlainMcpObject(mcpData.mcpServers) ? mcpData.mcpServers.bili : undefined;
+            if (claudeMcpEntryOwned(bili)) {
+                const s = bili;
                 out.installed = true;
                 const args = Array.isArray(s.args) ? (s.args as unknown[]).map(String) : [];
                 out.pointers.push([s.command, ...args].filter((x) => typeof x === "string" && x.length > 0).join(" "));
@@ -2681,7 +2704,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {
             return laneAbsent();
         }
-        if (!/^\[mcp_servers\.bili\]\s*$/m.test(text)) return laneAbsent();
+        if (!/^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text)) return laneAbsent();
         const start = text.indexOf("[mcp_servers.bili]");
         const rest = text.slice(start);
         const nextSection = /^\[[^\]\n]+\]/m.exec(rest.slice(1));
@@ -2781,7 +2804,6 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         if (!out.installed) out.pointers.push(manifestOk ? "manifest present but registry record missing" : "registry record present but manifest missing");
         try {
             const man = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
-            if (typeof man.version === "string") out.copyVersion = man.version;
             const mcpArgs = zcodeAsPlain(zcodeAsPlain(man.mcpServers)?.bili)?.args;
             for (const a of Array.isArray(mcpArgs) ? (mcpArgs as unknown[]).map(String) : []) {
                 if (path.isAbsolute(a)) out.targets.push(a);
@@ -2794,6 +2816,8 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
                 if (script !== undefined && path.isAbsolute(script)) out.targets.push(script);
             }
         } catch {}
+        const first = out.targets[0];
+        if (first !== undefined) out.copyVersion = pkgVersionAt(rootFromDistFile(first));
         return out;
     }
     if (agent === "hermes") {

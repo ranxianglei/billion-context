@@ -19,6 +19,7 @@ import { getBlindTunnelStats } from "./mitm.js";
 import { pckAblations } from "./pck-probe.js";
 import { getUnrecognizedPathStats } from "./server/observability.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { filterDeadRanges } from "./dead-ranges.js";
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
 import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
@@ -83,13 +84,19 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
         config: ctx.config,
         tokenCount: statusInputBaseline(ctx.session),
         renderTags: "none",
-        applyView: ctx.compressMessages,
+        // #9963 root fix: the recommendation must build AND screen on the EXACT
+        // view the fold runs on (foldView = compressMessages ?? messages). When
+        // compressMessages is unset, applyView must still fall back to messages —
+        // otherwise buildArray falls back to ledgerView (the FULL ledger incl
+        // folded rows) while the fold runs on the pruned send view, and the offer
+        // advertises spans the fold classifies "consumed" -> no-op loop.
+        applyView: ctx.compressMessages ?? ctx.messages,
     });
     if (!turn.nudge) return undefined;
     const minChars = ctx.config.compress.minCompressRange;
     return {
         nudge: turn.nudge,
-        ranges: excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs),
+        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
     };
 }
 

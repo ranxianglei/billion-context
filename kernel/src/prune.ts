@@ -135,7 +135,10 @@ export function isRenderedSummaryMessage(
 ): boolean {
   return (
     isSummaryMessageId(message.id) &&
-    message.role === "system" &&
+    // #9963 (Bug A): the carrier is rendered as a USER message (legacy blocks
+    // booked before the change are system). The reserved acp_summary_ id
+    // namespace + text contentType still gate out host-authored messages.
+    (message.role === "user" || message.role === "system") &&
     message.contentType === "text"
   );
 }
@@ -174,7 +177,7 @@ export function prune(
   const isCompressTool =
     options.isCompressTool ?? ((name: string) => name === "compress");
   const firstUserIndex = messages.findIndex(
-    (message) => message.role === "user",
+    (message) => message.role === "user" && !isRenderedSummaryMessage(message),
   );
   // #3640: an unresolved anchor (no covered id present in this input) parks
   // immediately BEFORE the newest user message, never at the list tail.
@@ -186,7 +189,7 @@ export function prune(
   // reassessed). No user message at all: keep the legacy tail.
   let lastUserIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === "user") {
+    if (messages[i]!.role === "user" && !isRenderedSummaryMessage(messages[i]!)) {
       lastUserIndex = i;
       break;
     }
@@ -600,7 +603,14 @@ function renderSummary(anchor: SummaryAnchor): CoreMessage {
   const text = body.length === 0 ? topicLine : `${topicLine}\n${body}`;
   return {
     id: summaryMessageId(anchor.blockId),
-    role: "system",
+    // #9963 (Bug A): the carrier is a USER message, not system. Every wire
+    // already re-voices a system carrier to user (openai/responses systemToUser,
+    // anthropic/google non-assistant->user) because mid-conversation system
+    // elements are client-illegal on several protocols; representing it as user
+    // at the source keeps the ledger/kernel view consistent with the wire and
+    // never emits a system carrier. Carriers are excluded from turn/user-boundary
+    // scans via isRenderedSummaryMessage / isSummaryMessageId (Bug A/B).
+    role: "user",
     contentType: "text",
     text,
     // #9004: stamp the booked carrier rid as ledgerSeq (the kernel's
