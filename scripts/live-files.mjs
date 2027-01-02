@@ -185,6 +185,9 @@ export const LIVE_FILES = [
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.
     "tests/egress-restart-e2e.test.ts",
+    // MCP stdio children talk only to each case's listen(0) HTTP fixture;
+    // teardown reaps each child and closes its listener. No shared port or state.
+    "tests/mcp-initialize-metadata.test.ts",
     // #7819 stopgap: CI hang watchdog + --test-timeout unit coverage
     // (scripts/ci-watchdog.mjs). E2E cases spawn short-lived sleeper children
     // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
