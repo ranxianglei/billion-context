@@ -29,7 +29,7 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
-import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
+import { recordResponsesWireTail, resetResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
 import { boundResponsesBody } from "../stream-terminal.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
@@ -477,6 +477,8 @@ export interface CompressLoopAdapter {
     // inbound continue targeting an id the proxy itself consumed can be
     // rewritten to the current tail.
     threadResponseIds?(): string[];
+    /** A Responses delta can only answer calls the client saw under the same IDs. */
+    hasUnanswerableWireCalls?(): boolean;
 }
 
 export async function executeProxyToolAsync(
@@ -2125,8 +2127,14 @@ export async function* runCompressLoop(
             // tail record is safe — the next responses turn simply re-anchors with
             // a full CREATE. Loud log, never silent (rule 0).
             try {
-                for (const id of adapter.threadResponseIds?.() ?? []) {
-                    recordResponsesWireTail(ctx.session, id);
+                if (adapter.hasUnanswerableWireCalls?.()) {
+                    // Even an older persisted tail predates the public call. Rebuild
+                    // its call/result pair from the ledger on the next CREATE.
+                    resetResponsesWireTail(ctx.session);
+                } else {
+                    for (const id of adapter.threadResponseIds?.() ?? []) {
+                        recordResponsesWireTail(ctx.session, id);
+                    }
                 }
             } catch (tailErr) {
                 loggerLog("error", `[${ctx.session.id ?? "unknown"}] responses wire-tail record FAILED (${String(tailErr)}) — turn unaffected; the next responses turn re-anchors with a full CREATE`);

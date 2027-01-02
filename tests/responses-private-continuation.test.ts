@@ -4,7 +4,14 @@ import { ACP_STATUS_OPEN, ACP_STATUS_CLOSE, createCore, defaultConfig, type Core
 import { compressLoopResponsesJson } from "../src/compress-loop-responses.ts";
 import { createResponsesAdapter, MAX_LOOP_ROUNDS, runCompressLoop } from "../src/loop/index.ts";
 import type { ParsedStreamEvent, ParseStreamOpts } from "../src/loop/core.ts";
+import { getStore } from "../src/persist.ts";
+import { assembleIncrementalView, probeIncrResend, readLastAnchorRid } from "../src/server/egress-incremental.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { createHandoffReply } from "../src/server/handoff-response.ts";
+import { CONVERTERS } from "../src/server/lane-converters.ts";
+import { readResponsesWireTail, recordResponsesWireTail, resolveResponsesDelta, resolveResponsesRelay } from "../src/server/responses-delta-lane.ts";
 import { getSession } from "../src/session.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
 
 type Item = Record<string, unknown>;
 type Frame = { type: string; item?: Item; item_id?: string; output_index?: number; delta?: string; response?: { output: Item[] } };
@@ -110,6 +117,99 @@ test("mixed terminal output repairs missing native calls once, preserving shared
     assert.deepEqual(result.wire.map(frame => frame.output_index), [0, 0, 1, 1, 2, 2]);
 });
 
+test("terminal-only shared reasoning precedes already closed tools exactly once", async () => {
+    const rs = reasoning("late_shared");
+    const result = await collect(createResponsesAdapter(), 1, [done(lookup, 1), done(native, 2), completed(rs, lookup, native)]);
+    assert.deepEqual(result.terminal.response?.output, [rs, native]);
+    assert.deepEqual(result.wire, [added(rs), done(rs), done(native, 1)]);
+    assert.deepEqual(result.calls.map(call => call.callId), [lookup.call_id, native.call_id]);
+});
+
+test("a terminal fills holes and completes the shared reasoning without duplicating public calls", async () => {
+    const first = reasoning("early");
+    const second = reasoning("second");
+    const partial = { ...first, encrypted_content: undefined };
+    const result = await collect(createResponsesAdapter(), 1, [
+        added(partial), done(partial), done(lookup, 2), added(native, 3), done(native, 3), done(native, 3), done(custom, 4),
+        completed(first, second, lookup, native, custom), completed(native),
+    ]);
+    assert.deepEqual(result.terminal, completed(first, second, native, custom));
+    assert.deepEqual(result.items, [first, second, native, custom]);
+    assert.deepEqual(result.wire.map(frame => frame.output_index), [0, 0, 1, 1, 2, 2, 3]);
+    assert.deepEqual(result.calls.map(call => call.callId), [lookup.call_id, native.call_id, custom.call_id]);
+});
+
+test("a public call keeps terminal encrypted content even when its reasoning already streamed", async () => {
+    const rs = reasoning("upgraded");
+    const partial = { ...rs, encrypted_content: undefined };
+    const result = await collect(createResponsesAdapter(), 1, [
+        added(partial), done(partial), done(lookup, 1), done(native, 2), completed(rs, lookup, native),
+    ]);
+    assert.deepEqual(result.terminal, completed(rs, native));
+    assert.deepEqual(result.items.map(item => item?.id), [rs.id, native.id]);
+});
+
+test("a new reasoning group isolates all opaque items belonging only to the private call", async () => {
+    const first = reasoning("hidden_one");
+    const second = reasoning("hidden_two");
+    const visible = reasoning("visible");
+    const output = [first, second, lookup, visible, native];
+    const head = { type: "response.in_progress", response: { output } };
+    const result = await collect(createResponsesAdapter(), 1, [head, done(lookup, 2), done(native, 4), completed(...output)]);
+    assert.deepEqual(result.wire, [{ ...head, response: { output: [visible, native] } }, added(visible), done(visible), done(native, 1)]);
+    assert.deepEqual(result.terminal, completed(visible, native));
+    assert.deepEqual(result.calls.map(call => call.callId), [lookup.call_id, native.call_id]);
+});
+
+test("sparse repeated tool envelopes drain on failure and EOF without filling nonexistent slots", async () => {
+    const index = Number.MAX_SAFE_INTEGER;
+    const failed = { type: "response.failed", response: { status: "failed", output: [lookup, native] } };
+    for (const end of [[], [failed]]) {
+        const result = await collect(createResponsesAdapter(), 1, [done(lookup, 2), done(native, index), done(native, index), ...end]);
+        assert.deepEqual(result.wire, [done(native)]);
+        if (end.length) {
+            assert.deepEqual(result.calls, []);
+            assert.deepEqual(result.terminal, { ...failed, response: { ...failed.response, output: [native] } });
+        }
+    }
+});
+
+test("a missing earlier slot does not hold back public argument deltas until completion", async () => {
+    const rs = reasoning("before_delta");
+    const head = { ...native, arguments: "" };
+    const delta = { type: "response.function_call_arguments.delta", item_id: native.id, output_index: 2, delta: native.arguments };
+    const progress = { type: "response.in_progress", response: { output: [] } };
+    const result = await collect(createResponsesAdapter(), 1, [
+        done(lookup, 1), added(head, 2), delta, progress, done(native, 2), completed(rs, lookup, native),
+    ]);
+    assert.deepEqual(result.wire, [added(head), { ...delta, output_index: 0 }, progress, done(native)]);
+    assert.deepEqual(result.terminal, completed(rs, native));
+});
+
+test("already published calls gain only their own late reasoning in the terminal", async () => {
+    const rs = reasoning("shifted_shared");
+    const hidden = reasoning("unrelated");
+    const other = { ...lookup, id: "fc_another", call_id: "call_another" };
+    const result = await collect(createResponsesAdapter(), 1, [
+        done(lookup), done(native, 1), done(hidden, 2), done(other, 3), completed(rs, lookup, native, hidden, other),
+    ]);
+    assert.deepEqual(result.wire, [done(native)]);
+    assert.deepEqual(result.terminal, completed(rs, native));
+    assert.deepEqual(result.calls.map(call => call.callId), [lookup.call_id, native.call_id, other.call_id]);
+});
+
+test("a large sparse action streams without claiming opaque reasoning across a missing slot", async () => {
+    const hidden = reasoning("large_private");
+    const shared = reasoning("large_shared");
+    const action = { ...custom, input: "x".repeat(65536) };
+    const progress = { type: "response.in_progress", response: { output: [] } };
+    const result = await collect(createResponsesAdapter(), 1, [
+        done(hidden), done(lookup, 1), done(action, 3), progress, completed(hidden, lookup, shared, action),
+    ]);
+    assert.deepEqual(result.wire.map(frame => frame.item?.id ?? frame.type), [action.id, progress.type]);
+    assert.deepEqual(result.terminal.response?.output.map(item => item.id), [shared.id, action.id]);
+});
+
 test("the proxy classifier uses the session's active name and also recognizes original-image reads", async () => {
     for (const name of ["acp_read_original_image", "dynamic_fixture", "read"]) {
         const item = { ...lookup, name, call_id: "  " };
@@ -166,6 +266,91 @@ function context(id: string, textProtocol: boolean) {
         log: () => {}, protocol: "responses" as const, textProtocol,
     };
 }
+
+const created = (id: string) => ({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+
+// Book the real first reply, then echo its issued anchor and the client's
+// result through the incremental probe and the outbound Responses converter.
+async function nextWire(id: string, frames: readonly Item[], expected: typeof native | typeof custom | null = native) {
+    const ctx = context("wire-" + id, false);
+    const { session, log } = ctx;
+    const st = getStore().egressOpLogStore();
+    assert.ok(st);
+    const sessionId = session.id;
+    const conversation: CoreMessage[] = [{ id: "u1", role: "user", contentType: "text", text: "inspect" }];
+    recordEgressTurn(planEgressTurn({ store: st, sessionId, prev: undefined, conversation, systemText: "", nowMs: Date.now() }));
+    recordResponsesWireTail(session, "resp_old");
+    const reply = createHandoffReply(session, undefined, "responses");
+    const output: Frame[] = [];
+    for await (const bytes of runCompressLoop(stream(...frames).body!, { ...ctx, reply, messages: conversation },
+        structuredClone(request), options, createResponsesAdapter())) output.push(...decode(bytes));
+    assert.equal(output.at(-1)?.type, "response.completed");
+    const visible = output.at(-1)!.response!.output;
+    const calls = visible.filter(item => item.type === "function_call" || item.type === "custom_tool_call");
+    assert.deepEqual(calls.map(item => item.call_id), expected ? [expected.call_id] : []);
+    const result = expected ? { type: expected.type + "_output", call_id: calls[0].call_id, output: "read result" }
+        : { role: "user", content: "continue" };
+    const parsed = { ...request, input: [...request.input, ...visible, result], previous_response_id: "resp_client" };
+    const probe = probeIncrResend({ gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
+        gateOn: true, bodyText: JSON.stringify(parsed) });
+    assert.ok(probe);
+    const lastAnchorRid = readLastAnchorRid(sessionId);
+    assert.equal(probe.hit.anchorRid, lastAnchorRid);
+    const view = assembleIncrementalView({ hit: probe.hit, st, sessionId, log, lastAnchorRid });
+    assert.equal(view.tailCount, 1);
+    const wire = CONVERTERS.responses.toWire({
+        core: view.core, model: request.model, flowSystem: "", nudgeText: undefined, tools: undefined,
+        parsed, session, stream: true, log, config: ctx.config, upstreamOrigin: options.url, strictEchoArmed: false,
+        opts: {
+            host: "127.0.0.1", port: 0, upstream: options.url, routes: {},
+            kernelConfig: ctx.config, modelContextLimit: ctx.config.modelContextLimit,
+            compress: { injectTool: false, injectNudge: false }, promptCache: { routing: "auto" },
+            sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false,
+            autoUpdate: false, mitm: { enabled: false, domains: [] },
+        },
+        relay: { tailDelta: resolveResponsesDelta(view.reconcile, resolveResponsesRelay(session), view.seedCount) },
+    });
+    return { wire, tail: readResponsesWireTail(session) };
+}
+
+const renamed = { ...native, call_id: "call_renamed" };
+for (const [name, tool, frames] of [
+    ["mixed", native, [created("resp_fixture"), completed(reasoning("shared"), lookup, native)]],
+    ["renamed-done", native, [created("resp_fixture"), added(native), done(renamed), completed(renamed)]],
+    ["renamed-terminal", native, [created("resp_fixture"), added(native), done(native), completed(renamed)]],
+    ["mixed-no-created", native, [completed(lookup, native)]],
+    ["renamed-custom", custom, [created("resp_fixture"), added(custom), done(custom), completed({ ...custom, call_id: "call_new" })]],
+] as const) {
+    test("wire continuation rebuilds the public pair after " + name, async () => {
+        const { wire, tail } = await nextWire(name, frames, tool);
+        assert.equal(wire.previous_response_id, undefined);
+        assert.equal(tail, undefined);
+        const pair = (wire.input as Item[]).filter(item => item.call_id);
+        assert.deepEqual(pair.map(item => item.call_id), [tool.call_id, tool.call_id]);
+        assert.equal(pair[0].name, tool.name);
+        assert.equal(pair[1].output, "read result");
+    });
+}
+
+test("wire continuation keeps an aligned public call incremental", async () => {
+    const { wire } = await nextWire("aligned", [created("resp_fixture"), added(native), done(native), completed(native)]);
+    assert.equal(wire.previous_response_id, "resp_fixture");
+    assert.deepEqual((wire.input as Item[]).map(item => [item.type, item.call_id]), [["function_call_output", native.call_id]]);
+});
+
+test("wire continuation keeps a text-only turn incremental", async () => {
+    const { wire } = await nextWire("text", [created("resp_fixture"), completed(message("ready"))], null);
+    assert.equal(wire.previous_response_id, "resp_fixture");
+    assert.equal((wire.input as Item[]).length, 1);
+});
+
+test("wire continuation resumes at a fresh response after a private-only round", async t => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => stream(created("resp_fixture"), completed(native)));
+    const { wire } = await nextWire("resumed", [created("resp_internal"), completed(lookup)]);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(wire.previous_response_id, "resp_fixture");
+    assert.deepEqual((wire.input as Item[]).map(item => [item.type, item.call_id]), [["function_call_output", native.call_id]]);
+});
 
 for (const textProtocol of [false, true]) {
     test("replay keeps reasoning with its matching pair across reused private IDs, textProtocol=" + textProtocol, async t => {

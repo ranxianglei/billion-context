@@ -67,7 +67,7 @@ export function isClientAction(item: WireObject): boolean {
  * reasoning belongs to a following public action until a new group starts. */
 export function visibleResponsesOutput(output: WireObject[], isPrivate: (item: WireObject) => boolean) {
     const hidden = new Set<WireObject>();
-    let opaque: WireObject | undefined;
+    const opaque: WireObject[] = [];
     let privateOnly = false;
     for (const item of output) {
         if (!item) continue;
@@ -77,13 +77,17 @@ export function visibleResponsesOutput(output: WireObject[], isPrivate: (item: W
             continue;
         }
         if (item.type === "reasoning") {
-            if (privateOnly && opaque) hidden.add(opaque);
-            opaque = (Array.isArray(item.summary) && item.summary.length) ||
-                (Array.isArray(item.content) && item.content.length) ? undefined : item;
-        } else opaque = undefined;
+            if (privateOnly) {
+                for (const prior of opaque) hidden.add(prior);
+                opaque.length = 0;
+            }
+            if ((Array.isArray(item.summary) && item.summary.length) ||
+                (Array.isArray(item.content) && item.content.length)) opaque.length = 0;
+            else opaque.push(item);
+        } else opaque.length = 0;
         privateOnly = false;
     }
-    if (privateOnly && opaque) hidden.add(opaque);
+    if (privateOnly) for (const prior of opaque) hidden.add(prior);
     return hidden.size ? output.filter(item => !hidden.has(item)) : output;
 }
 
@@ -564,6 +568,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     // The client sees a single output namespace across all continuation rounds.
     // Allocate slots on publication only. Internal tools never reserve one.
     const visible: WireObject[] = [];
+    const terminalReasoning = new Map<number, WireObject[]>();
     let changedLayout = false;
     const publishMessage = (text: string) => {
         const id = proxyMessageItemId(outputIndex);
@@ -572,7 +577,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
         return buildMessageItemSequence(id, outputIndex++, text);
     };
     const clientResponse = (response: WireObject) => changedLayout
-        ? { ...response, output: visible.filter(Boolean) }
+        ? { ...response, output: visible.flatMap((item, index) => {
+            const prior = terminalReasoning.get(index);
+            return prior ? [...prior, item] : item;
+        }) }
         : response;
     let responseObj: Record<string, unknown> | null = null;
     let citedText: { tag: string; itemId: unknown; outputIndex: number; contentIndex: number } | undefined;
@@ -588,6 +596,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     // (previous_response_id). Collected ONLY from real upstream events — the
     // ensureCreated() fallback id (resp-proxy-*) is never a valid wire tail.
     const wireResponseIds: string[] = [];
+    // Private results only reach the upstream in an internal re-request.
+    // Keep the previous tail blocked until that request earns a new wire ID.
+    let unanswerableWireCalls = false;
     // m00885: the client request bytes as shipped (user messages included,
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
@@ -669,6 +680,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             const nameless: string[] = [];
             const opaque: { frame: ResponseFrame; state: OutputItem }[] = [];
             let proxyOnly = false;
+            let crossedGap = false;
             // m00885: whole-field absorb-emission drop is armed only when this
             // request instructed the model about absorb (server-side provenance
             // — the absorb section exists on this request's wire iff absorbName
@@ -758,7 +770,14 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 return { kind: "meta", chunk: raw ?? rebuildResponsesEvent(type, obj), firstRoundOnly: false };
             }
             function* flushReasoning(): Generator<ParsedStreamEvent> {
-                for (const { frame, state } of opaque) yield publish(frame, state);
+                // A missing slot could start a new group after a private call.
+                if (proxyOnly && crossedGap) return;
+                for (const { frame, state } of opaque) {
+                    const item = state.finalItem;
+                    if (frame.type === "response.output_item.done" && item && item !== frame.obj.item) {
+                        yield publish({ type: frame.type, obj: { ...frame.obj, item } }, state);
+                    } else yield publish(frame, state);
+                }
                 opaque.length = 0;
                 proxyOnly = false;
             }
@@ -772,6 +791,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (typeof obj.delta === "string") state.args = (state.args ?? "") + obj.delta;
                 if (typeof obj[field] === "string" && obj[field]) state.args = obj[field];
                 if (intercepted) {
+                    unanswerableWireCalls = true;
                     proxyOnly = true;
                     changedLayout = true;
                 }
@@ -913,6 +933,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         toolCallsEmitted++;
                         yield { kind: "tool_call", name, callId, arguments: typeof item.arguments === "string" ? item.arguments : "" };
                     } else if (item.type === "function_call" || item.type === "custom_tool_call" || isClientAction(item)) {
+                        // A terminal snapshot can rename an already-published call.
+                        // Only the first ID is available to the client and ledger.
+                        if (state.callId !== state.clientCallId) unanswerableWireCalls = true;
                         // #1862: custom calls and native actions belong to the
                         // client even if their name matches a private function.
                         const args = item.type === "custom_tool_call" ? item.input : item.arguments;
@@ -924,17 +947,55 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 }
                 textReasoning = group;
             }
+            // A missing slot may be opaque reasoning that must precede the next
+            // public action. Hold only sparse envelopes. Deltas always stream,
+            // and a large or malformed gap cannot buffer the rest of the turn.
+            const sparse = new Map<number, (ResponseFrame & { raw: Buffer })[]>();
+            let sparseBytes = 0;
+            let nextSlot = 0;
+            function* releaseSlot(slot: number): Generator<ParsedStreamEvent> {
+                const frames = sparse.get(slot);
+                if (!frames) return;
+                sparse.delete(slot);
+                for (const frame of frames) {
+                    sparseBytes -= frame.raw.length;
+                    yield* route(frame, stateOf(frame.obj));
+                }
+            }
+            function* releaseSparse(): Generator<ParsedStreamEvent> {
+                for (const slot of [...sparse.keys()].sort((a, b) => a - b)) {
+                    nextSlot = Math.max(nextSlot, slot + 1);
+                    yield* releaseSlot(slot);
+                }
+            }
             function* settleItems(response?: WireObject, completed = false): Generator<ParsedStreamEvent> {
                 if (completed && Array.isArray(response?.output)) {
+                    crossedGap = false;
                     const anonymous = new Set([...items].filter(state => state.done && !state.id &&
                         state.callId && state.finalItem && isPrivate(state.finalItem)));
                     for (const [output_index, item] of response.output.entries()) {
+                        yield* releaseSlot(output_index);
                         if (typeof item?.type !== "string") continue;
                         const state = stateOf({ item, output_index }, anonymous);
                         anonymous.delete(state);
                         state.slot = output_index;
+                        // A delta may have already published this action. Its
+                        // index is fixed, so repair only the completed snapshot.
+                        if (state.clientIndex !== undefined && item.type !== "reasoning" && opaque.length &&
+                            opaque.every(entry => (entry.state.slot ?? Infinity) < output_index)) {
+                            const prior = opaque.flatMap(({ frame, state }) =>
+                                frame.type === "response.output_item.done" && state.finalItem ? [state.finalItem] : []);
+                            terminalReasoning.set(state.clientIndex, prior);
+                            opaque.length = 0;
+                            proxyOnly = false;
+                            changedLayout = true;
+                        }
                         if (state.done) {
-                            if (state.finalItem && item.type === "reasoning") state.finalItem = { ...state.finalItem, ...item };
+                            if (state.finalItem && item.type === "reasoning") {
+                                const finalItem: WireObject = { ...state.finalItem, ...item };
+                                state.finalItem = finalItem;
+                                if (state.clientIndex !== undefined) visible[state.clientIndex] = finalItem;
+                            }
                             if (state.finalItem && isPrivate(item)) {
                                 if (item.status !== undefined) state.finalItem.status = item.status;
                                 proxyOnly = true;
@@ -943,6 +1004,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         }
                         for (const frame of missingFrames(item, output_index, state)) yield* route(frame, state, true);
                     }
+                }
+                if (sparse.size) {
+                    crossedGap = true;
+                    yield* releaseSparse();
                 }
                 for (const state of pendingTools) {
                     if (state.pendingDone) yield* toolFrame(state.pendingDone, state, true);
@@ -1002,9 +1067,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
                         const resp = obj.response as Record<string, unknown> | undefined;
-                        if (resp && typeof resp.id === "string") {
+                        if (resp && hasId(resp.id)) {
                             createdRespId = resp.id;
                             wireResponseIds.push(resp.id);
+                            unanswerableWireCalls = false;
                         }
                         if (round === 1) createdForwarded = true;
                     }
@@ -1055,7 +1121,27 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     type.startsWith("response.reasoning") || type.startsWith("response.output_text.") ||
                     type.startsWith("response.content_part.") || type.startsWith("response.function_call_arguments.") ||
                     type.startsWith("response.custom_tool_call_input.")) {
-                    yield* route({ type, obj, raw: rawBuf }, stateOf(obj));
+                    const frame = { type, obj, raw: rawBuf };
+                    const slot = obj.output_index;
+                    const envelope = type === "response.output_item.added" || type === "response.output_item.done";
+                    const gap = typeof slot === "number" && Number.isSafeInteger(slot) && slot > nextSlot;
+                    if (gap && envelope && sparseBytes + rawBuf.length <= 64 * 1024) {
+                        const frames = sparse.get(slot) ?? [];
+                        frames.push(frame);
+                        sparse.set(slot, frames);
+                        sparseBytes += rawBuf.length;
+                        continue;
+                    }
+                    if (gap || (sparse.size && !envelope)) {
+                        crossedGap = true;
+                        yield* releaseSparse();
+                        if (gap) nextSlot = Math.max(nextSlot, slot + 1);
+                    }
+                    yield* route(frame, stateOf(obj));
+                    if (slot === nextSlot) {
+                        nextSlot++;
+                        while (sparse.has(nextSlot)) yield* releaseSlot(nextSlot++);
+                    }
                 } else {
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
@@ -1210,6 +1296,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
         },
         threadResponseIds() {
             return [...wireResponseIds];
+        },
+        hasUnanswerableWireCalls() {
+            return unanswerableWireCalls;
         },
     };
 }
