@@ -1640,6 +1640,12 @@ const mergeBranch = (
       if (cb === false) return evalExpr(expr.whenFalse, frame, st, depth);
       const a = evalExpr(expr.whenTrue, frame, st, depth);
       const b = evalExpr(expr.whenFalse, frame, st, depth);
+      const aNullish = a.kind === "null" || a.kind === "undef";
+      const bNullish = b.kind === "null" || b.kind === "undef";
+      if (aNullish !== bNullish) {
+        const other = aNullish ? b : a;
+        if (other.kind === "obj" || other.kind === "arr") return mergeValStrict(c, a, b);
+      }
       return iteVal(c, a, b);
     }
     if (ts.isTemplateExpression(expr)) {
@@ -2266,9 +2272,30 @@ const mergeBranch = (
       }
       if (ns === "Math") return mathCall(meth, argVals, call, st);
       if (ns === "Array" && meth === "isArray") {
-        if (argVals[0].kind === "arr") return { kind: "bool", t: bool(ctx, true) };
+        const v = argVals[0];
+        if (v === undefined) {
+          degrade(st, call, "Array.isArray on degraded value");
+          return { kind: "any" };
+        }
+        if (v.kind === "arr") {
+          // #10196: an arr merged with a null/undefined arm carries that
+          // absence on nullUnder/undefUnder; Array.isArray is false on the
+          // absence arm, so AND the arr result with each tag's negation.
+          let t: Bool<"main"> | undefined;
+          for (const raw of [(v as { nullUnder?: unknown }).nullUnder, (v as { undefUnder?: unknown }).undefUnder]) {
+            if (raw === undefined) continue;
+            if (typeof raw !== "object" || raw === null || typeof (raw as { not?: unknown }).not !== "function") {
+              degrade(st, call, "Array.isArray unreadable absence tag");
+              return { kind: "any" };
+            }
+            const tag = raw as Bool<"main">;
+            const tc = boolConst.get(tag);
+            t = andFold(t, tc === undefined ? notFold(tag) : bool(ctx, !tc));
+          }
+          return { kind: "bool", t: t ?? bool(ctx, true) };
+        }
         // undefined/null/bool/fn are provably not arrays (JS typeof)
-        if (argVals[0].kind !== "any") return { kind: "bool", t: bool(ctx, false) };
+        if (v.kind !== "any") return { kind: "bool", t: bool(ctx, false) };
         degrade(st, call, "Array.isArray on degraded value");
         return { kind: "any" };
       }
