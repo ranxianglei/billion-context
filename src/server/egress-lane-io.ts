@@ -176,6 +176,12 @@ export interface EgressAuthorityOutcome {
      * EgressAuthorityRejectError in the pairing loop, so pureResend is
      * exactly "zero fresh rows". */
     pureResend?: boolean;
+    /** #10090: true ONLY when the compact endpoint's resend did not line up
+     *  with the ledger and the seam reconciled to the served ledger view
+     *  (`swappedCore` = the full rebuilt view, carriers included) instead of
+     *  rejecting. Normal lanes never set this — their misalignment stays a
+     *  loud EgressAuthorityRejectError. */
+    servedViewReconciled?: boolean;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -382,6 +388,13 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** #10090: the /responses/compact endpoint resends the client's own
+     *  history, which can predate a server-side fold retirement (pre-fold
+     *  rows no longer line up with the ledger's served view). On a misaligned
+     *  resend the compact endpoint reconciles to the served view
+     *  (`servedViewReconciled`) instead of rejecting; every other lane keeps
+     *  the loud misalignment guard. */
+    compactEndpoint?: boolean;
 }): EgressAuthorityOutcome {
     const { session, st, sessionId, core, log, armed } = args;
     // #7574: a session latched as unreadable stays failed until an operator
@@ -588,6 +601,10 @@ export function resolveEgressAuthority(args: {
         const occ = baseCursor.get(k) ?? 0;
         if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         if (tailFrom >= 0) {
+            if (args.compactEndpoint === true) {
+                log("warn", `[${sessionId}] egress-authority: compact endpoint resend does not line up with the ledger (paired row ${i} after fresh row ${tailFrom}) — reconciling to the served view (${base.length} ledger row(s)); the ledger is the content authority`);
+                return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: base, recordCore: null, tailFrom: -1, servedViewReconciled: true };
+            }
             // Deliberately ungated (unlike the probe-fail throw above): every
             // path that reaches this loop has the egress plane active — armed
             // implies egressPlaneGateOn(), and lane-run only calls resolve
