@@ -3128,23 +3128,14 @@ const mergeBranch = (
             return { kind: "any" };
           }
           if (rc !== undefined) return { kind: "num", t: num(ctx, rc.charCodeAt(n)) };
-          const LI = r.t.length() as Term;
-          const kI = ctx.Int.val(n);
-          pushAsum(st, strLtI(kI, LI));
-          return { kind: "num", t: ctx.ToReal(r.t.at(kI).toCode() as never) as Num };
+          degrade(st, at, "charCodeAt with symbolic receiver");
+          return { kind: "any" };
         }
-        const LI = r.t.length() as Term;
-        const truncI = strTruncI(idxArg.t);
-        const inRange = andFold(strLeI(ctx.Int.val(0), truncI), strLtI(truncI, LI))!;
-        pushAsum(st, inRange);
-        if (rc !== undefined) {
-          let pick: Term = num(ctx, rc.charCodeAt(0));
-          for (let i = rc.length - 1; i >= 0; i--) {
-            pick = ctx.If(strEqI(truncI, ctx.Int.val(i)), num(ctx, rc.charCodeAt(i)), pick);
-          }
-          return { kind: "num", t: pick };
-        }
-        return { kind: "num", t: ctx.ToReal(r.t.at(truncI).toCode() as never) as Num };
+        // #10270: JS NaN (out-of-range) is unrepresentable in the Real model,
+        // and a symbolic index / symbolic receiver length cannot be proven
+        // in-range — degrade loudly instead of assuming it.
+        degrade(st, at, "charCodeAt with symbolic index");
+        return { kind: "any" };
       };
       const strAt = (r: { kind: "str"; t: Str }, raw: SymVal | undefined, numT: Num | null): SymVal => {
         // JS String.prototype.at: negative index wraps (+len), out-of-range

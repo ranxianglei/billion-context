@@ -227,36 +227,24 @@ test("verif #10077: symbolic receiver at() tracks JS undefined semantics", () =>
   }
 });
 
-test("verif #10077: symbolic charCodeAt is in-range under an explicit assumption", () => {
-  const idx = probe("charCodeAtSymbolicIndex", (ctx) => ({
+test("verif #10270: symbolic charCodeAt degrades loudly instead of assuming in-range", () => {
+  const idx = probeRaw("charCodeAtSymbolicIndex", (ctx) => ({
     i: { kind: "num", t: ctx.Real.const("i") },
   }));
-  assert.equal(idx.ret!.kind, "num");
-  assert.equal(idx.assumptions.length, 1, "out-of-range NaN is excluded by an explicit assumption");
-  const idxTerm = (idx.ret as { kind: "num"; t: Node }).t;
+  assert.equal(idx.r.ret!.kind, "any", "symbolic index cannot produce a numeric term");
+  assert.equal(idx.r.assumptions.length, 0, "no unproven in-range assumption may be pushed");
   assert.ok(
-    !collectOps(idxTerm).includes("str.at") && !collectOps(idxTerm).includes("str.to_code"),
-    "constant receiver uses an exact code-unit ite, never str.at/to_code",
+    idx.degradations.some((d) => d.includes("charCodeAt with symbolic index")),
+    `expected explicit symbolic-index degradation (got: ${idx.degradations.join("; ") || "none"})`,
   );
-  const idxAsum = idx.assumptions[0] as unknown as Node;
-  for (const i of [-2, -0.5, 0, 0.9, 1, 1.9, 2, 2.5, 3, 9]) {
-    const env: Env = { nums: { i }, strs: {} };
-    const inRange = Number.isInteger(Math.trunc(i)) && Math.trunc(i) >= 0 && Math.trunc(i) < 3;
-    assert.equal(evalBool(idxAsum, env), inRange, `in-range assumption for i=${i}`);
-    if (inRange) assert.equal(evalNum(idxTerm, env), "abc".charCodeAt(i), `charCodeAt(${i})`);
-  }
 
-  const sym = probe("charCodeAtSymbolicReceiver", (ctx) => ({
+  const sym = probeRaw("charCodeAtSymbolicReceiver", (ctx) => ({
     s: { kind: "str", t: ctx.String.const("s") },
   }));
-  assert.equal(sym.ret!.kind, "num");
-  assert.equal(sym.assumptions.length, 1, "symbolic receiver requires an in-range assumption for to_code");
-  const symTerm = (sym.ret as { kind: "num"; t: Node }).t;
-  assert.ok(collectOps(symTerm).includes("str.to_code"), "symbolic receiver uses str.to_code");
-  const symAsum = sym.assumptions[0] as unknown as Node;
-  for (const s of ["", "a", "abc"]) {
-    const env: Env = { nums: {}, strs: { s } };
-    assert.equal(evalBool(symAsum, env), s.length > 0, `in-range assumption for ${JSON.stringify(s)}`);
-    if (s.length > 0) assert.equal(evalNum(symTerm, env), s.charCodeAt(0), `${JSON.stringify(s)}.charCodeAt(0)`);
-  }
+  assert.equal(sym.r.ret!.kind, "any", "symbolic receiver cannot produce a numeric term");
+  assert.equal(sym.r.assumptions.length, 0, "no unproven in-range assumption may be pushed");
+  assert.ok(
+    sym.degradations.some((d) => d.includes("charCodeAt with symbolic receiver")),
+    `expected explicit symbolic-receiver degradation (got: ${sym.degradations.join("; ") || "none"})`,
+  );
 });
