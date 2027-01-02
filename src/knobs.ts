@@ -953,10 +953,11 @@ export function fakeBufCapBytes(): number {
 
 /** Config-file tiers of the storage knobs (#3040): single readers so the
  *  runtime-status surface and the store constructor report exactly what the
- *  file says (moved out of persist.ts, which used to be the only home). */
-export function fileStorageUnified(): string | undefined {
-    const v = loadConfigFile().storage?.unified;
-    return typeof v === "string" ? v : undefined;
+ *  file says (moved out of persist.ts, which used to be the only home).
+ *  #9812: raw value returned as-is — non-string JSON values must reach the
+ *  strict resolver (report as illegal spellings, never silently dropped). */
+export function fileStorageUnified(): unknown {
+    return loadConfigFile().storage?.unified;
 }
 
 /** KDD #25 (discussions/7735) + the single-gate unification (discussions/7773
@@ -1105,6 +1106,22 @@ function retiredStorageModeError(value: string, tier: string): Error {
     );
 }
 
+function storageModeValueKind(value: unknown): string {
+    if (value === null) return "null";
+    if (Array.isArray(value)) return "array";
+    return typeof value;
+}
+
+/** #9812: non-string file-tier values (boolean/number/null/array/object) are
+ *  illegal spellings, never "unset". Report the value KIND only — never the
+ *  value itself (it may be an arbitrary object from the config file). */
+function invalidFileStorageModeError(value: unknown): Error {
+    const kind = storageModeValueKind(value);
+    return new Error(
+        `[storage] unknown storage.unified value of type ${kind} — the retired legacy mode is not an option (#9272); expected a string spelling. Valid choices: "shadow" (double-write dry-run), "full" (unified-first reads, dual-write), "sqlite" (pure-SQLite, no JSON envelope). Unset means the pure-SQLite default.`,
+    );
+}
+
 /** Resolve the unified-storage level. Pure: env + file tier value in, mode
  *  out. NOT total since #9272: a retired spelling ("legacy", and the old
  *  0/false boolean legacy meaning) and a garbage spelling both THROW — the
@@ -1125,18 +1142,24 @@ export function resolveArchiveAfterDays(env: NodeJS.ProcessEnv = process.env, fi
     return 365;
 }
 
-export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): StorageMode {
+function resolveFileStorageMode(fileUnified: unknown): StorageMode {
+    if (fileUnified === undefined) return "full";
+    if (typeof fileUnified !== "string") throw invalidFileStorageModeError(fileUnified);
+    const file = fileUnified.trim().toLowerCase();
+    if (file === "full" || file === "sqlite") return "full";
+    if (file === "shadow") return "shadow";
+    if (file) throw retiredStorageModeError(file, "storage.unified");
+    return "full";
+}
+
+export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUnified?: unknown): StorageMode {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) {
         if (raw === "full" || raw === "unified" || raw === "sqlite") return "full";
         if (raw === "1" || raw === "true" || raw === "shadow") return "shadow";
         throw retiredStorageModeError(raw, "BILI_STORAGE_UNIFIED");
     }
-    const file = fileUnified?.trim().toLowerCase();
-    if (file === "full" || file === "sqlite") return "full";
-    if (file === "shadow") return "shadow";
-    if (file) throw retiredStorageModeError(file, "storage.unified");
-    return "full";
+    return resolveFileStorageMode(fileUnified);
 }
 
 /** Whether the RAW unified selection is the pure-sqlite posture: the spelling
@@ -1146,11 +1169,13 @@ export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUni
  *  distinct knobs even though both resolve to the same store machinery.
  *  (#9272: garbage and retired legacy spellings never reach a resolved lane —
  *  resolveStorageMode throws on them first.) */
-export function unifiedSelectionIsSqlite(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): boolean {
+export function unifiedSelectionIsSqlite(env: NodeJS.ProcessEnv = process.env, fileUnified?: unknown): boolean {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) return raw === "sqlite";
-    const file = fileUnified?.trim().toLowerCase();
-    return file === undefined || file === "" || file === "sqlite";
+    if (fileUnified === undefined) return true;
+    if (typeof fileUnified !== "string") throw invalidFileStorageModeError(fileUnified);
+    const file = fileUnified.trim().toLowerCase();
+    return file === "" || file === "sqlite";
 }
 
 /** Phase 3 JSON-envelope switch (#2960), tri-state: was the JSON envelope
@@ -1179,7 +1204,7 @@ export function resolveJsonWriterChoice(env: NodeJS.ProcessEnv = process.env, fi
  *  one-time warning. Rollback: storage.jsonWriter=on or
  *  BILI_STORAGE_JSON_WRITER=1 (index-only sessions keep loading via the boot
  *  union, and replicas/restore re-materialize envelopes). */
-export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fileValue?: string, fileUnified?: string): boolean {
+export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fileValue?: string, fileUnified?: unknown): boolean {
     const choice = resolveJsonWriterChoice(env, fileValue);
     if (choice !== "unset") return choice === "off";
     return unifiedSelectionIsSqlite(env, fileUnified);

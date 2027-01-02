@@ -12,7 +12,8 @@ import { planIngest, loadLegacyView, toLegacyLike, type LegacySessionLike } from
 import { restampRefsToLedger } from "acp-kernel";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { resolveStorageMode } from "../src/storage/shadow.ts";
-import { resolveStorageWalJournalSizeLimit } from "../src/knobs.ts";
+import { fileStorageUnified, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite } from "../src/knobs.ts";
+import { loadConfigFile } from "../src/config.ts";
 import { probeBuiltinSqlite, setPreferredSqliteEngineForTests, type SqliteEngineName } from "../src/storage/driver.ts";
 
 /**
@@ -395,6 +396,91 @@ test("resolveStorageMode file tier: storage.unified applies when the env is abse
     assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "full" }, "shadow"), "full");
     // A retired env spelling refuses even against a file tier (env checked first).
     assert.throws(() => resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), /#9272/);
+});
+
+function withUnifiedConfigFile(body: string, fn: (file: string) => void): void {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-storage-unified-file-"));
+    const file = path.join(dir, "billion-context.json");
+    fs.writeFileSync(file, body);
+    const prev = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = file;
+    try {
+        fn(file);
+    } finally {
+        if (prev === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = prev;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+// #9812: the file tier goes through loadConfigFile(), so a JSON boolean/number/
+// null/array/object value must refuse like the retired string spellings (#9272)
+// instead of being dropped into the absent/default bucket.
+test("#9812: storage.unified file tier rejects non-string JSON values through loadConfigFile (#9272)", () => {
+    const cases: Array<[string, unknown, string]> = [
+        ["false", false, "boolean"],
+        ["true", true, "boolean"],
+        ["0", 0, "number"],
+        ["1", 1, "number"],
+        ["null", null, "null"],
+        ["array", [], "array"],
+        ["object", { shadow: true }, "object"],
+    ];
+    for (const [label, value, kind] of cases) {
+        withUnifiedConfigFile(JSON.stringify({ storage: { unified: value } }), () => {
+            assert.deepEqual(loadConfigFile().storage, { unified: value });
+            assert.throws(
+                () => resolveStorageMode({}, fileStorageUnified()),
+                (error: Error) => {
+                    assert.match(error.message, /#9272/, `storage.unified=${label} must carry the #9272 refusal marker`);
+                    assert.match(error.message, /storage\.unified/, "message must name the field");
+                    assert.match(error.message, new RegExp(`\\b${kind}\\b`), `message must describe the value kind (${kind})`);
+                    assert.ok(!error.message.includes("shadow: true"), "object content must not be printed");
+                    return true;
+                },
+                `storage.unified=${label} must throw`,
+            );
+        });
+    }
+});
+
+test("#9812: valid and absent storage.unified file spellings still resolve unchanged", () => {
+    const cases: Array<[string, string]> = [
+        [JSON.stringify({ storage: {} }), "full"],
+        [JSON.stringify({ storage: { unified: "" } }), "full"],
+        [JSON.stringify({ storage: { unified: "shadow" } }), "shadow"],
+        [JSON.stringify({ storage: { unified: "Full" } }), "full"],
+        [JSON.stringify({ storage: { unified: "sqlite" } }), "full"],
+    ];
+    for (const [body, want] of cases) {
+        withUnifiedConfigFile(body, () => {
+            assert.equal(resolveStorageMode({}, fileStorageUnified()), want, `body=${body}`);
+        });
+    }
+});
+
+test("#9812: BILI_STORAGE_UNIFIED env stays authoritative over the file tier (both directions)", () => {
+    // Legal env wins over an illegal file value without consulting the file tier.
+    for (const raw of ["full", "shadow", "sqlite"] as const) {
+        withUnifiedConfigFile(JSON.stringify({ storage: { unified: false } }), () => {
+            assert.equal(
+                resolveStorageMode({ BILI_STORAGE_UNIFIED: raw }, fileStorageUnified()),
+                raw === "shadow" ? "shadow" : "full",
+                `BILI_STORAGE_UNIFIED=${raw} must win over storage.unified=false`,
+            );
+            assert.equal(unifiedSelectionIsSqlite({ BILI_STORAGE_UNIFIED: raw }, fileStorageUnified()), raw === "sqlite");
+        });
+    }
+    // Invalid env throws even when the file value is a valid spelling.
+    withUnifiedConfigFile(JSON.stringify({ storage: { unified: "full" } }), () => {
+        for (const raw of ["legacy", "false", "0", "garbage"]) {
+            assert.throws(
+                () => resolveStorageMode({ BILI_STORAGE_UNIFIED: raw }, fileStorageUnified()),
+                /#9272/,
+                `BILI_STORAGE_UNIFIED=${raw} must refuse even with a legal file tier`,
+            );
+        }
+    });
 });
 
 test("resolveStorageWalJournalSizeLimit: env wins, garbage falls through, file tier, default (#3250 → #7674)", () => {

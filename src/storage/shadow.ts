@@ -86,7 +86,7 @@ export function resetIntegrityQuickCheckLatchForTests(): void {
  *  a TDZ crash (update.ts calls knobs at top level; observed 2026-11-21). */
 export function storageStancePureSqlite(
     env: NodeJS.ProcessEnv = process.env,
-    fileUnified?: string,
+    fileUnified?: unknown,
     fileJsonWriter?: string,
     fileBackend?: string,
 ): boolean {
@@ -122,7 +122,7 @@ export function legacyDegradeAllowed(env: NodeJS.ProcessEnv = process.env): bool
 function applyProvenCorruptionPolicy(
     dir: string,
     env: NodeJS.ProcessEnv,
-    fileUnified: string | undefined,
+    fileUnified: unknown,
     fileJsonWriter: string | undefined,
     fileBackend: string | undefined,
     detail: string,
@@ -434,7 +434,7 @@ export class UnifiedShadow {
         dir: string,
         env: NodeJS.ProcessEnv = process.env,
         legacyLoad?: (record: unknown) => LegacySessionLike | null,
-        fileUnified?: string,
+        fileUnified?: unknown,
         fileWalLimit?: number,
         fileBackend?: string,
         fileJsonWriter?: string,
@@ -606,7 +606,7 @@ export class UnifiedShadow {
         dir: string,
         env: NodeJS.ProcessEnv = process.env,
         legacyLoad?: (record: unknown) => LegacySessionLike | null,
-        fileUnified?: string,
+        fileUnified?: unknown,
         fileWalLimit?: number,
         fileBackend?: string,
         fileMysqlDsn?: string,
