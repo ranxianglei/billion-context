@@ -772,22 +772,29 @@ test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalR
     );
 });
 
-// --- #9963: the dead-anchor legitimacy gate's NEGATIVE branches -----------------
-// The gate (src/server/egress-incremental.ts) re-anchors a dead-but-legitimate
-// anchor (its birth I row persists in the append-only egress_flow) but must HARD-FAIL
-// every way a rid can be illegitimate. A regression that flips the optional-method
-// shim default (?? false) to (?? true), drops the session_id filter, or drops
-// row_type = 'I' would silently accept a forged / foreign rid. These pin each
-// negative direction (AGENTS.md gate discipline: every gate ships both directions);
-// the positive direction (a dead-but-legitimate anchor re-anchors) is pinned by
+// --- #9963/#10137: the dead-anchor flow gate's NEGATIVE branches -----------------
+// The gate (src/server/egress-incremental.ts) cuts a dead-but-legitimate anchor at
+// its FLOW position (its birth I row persists in the append-only egress_flow) but
+// must HARD-FAIL every way a rid can be illegitimate. A regression that flips the
+// optional-method shim default (undefined → fail closed) to a silent re-anchor,
+// drops the session_id filter, or drops row_type = 'I' would silently accept a
+// forged / foreign rid. These pin each negative direction (AGENTS.md gate
+// discipline: every gate ships both directions); the positive direction (a
+// dead-but-legitimate anchor re-anchors) is pinned by
 // tests/repro-case2-dead-anchor.test.ts, which also pins the cross-session scoping
 // against the real store.
 
-/** A store whose flow ledger reports an explicit issued-set for egressFlowHasRid. */
+/** A store whose flow ledger reports an explicit issued-set for egressFlowBirthSeqs.
+ *  Birth op_seq = rid in these shims (issuance order ascends with rid), so the
+ *  assembler's flow-position cut behaves exactly as the issued-set implies. */
 function mockStoreWithFlow(rows: MockRow[], issued: (rid: number) => boolean): EgressOpLogStore {
     return {
         egressStateView: () => rows as never,
-        egressFlowHasRid: (_sid: string, rid: number) => issued(rid),
+        egressFlowBirthSeqs: (_sid: string, rids: readonly number[]) => {
+            const m = new Map<number, number>();
+            for (const rid of rids) if (issued(rid)) m.set(rid, rid);
+            return m;
+        },
     } as unknown as EgressOpLogStore;
 }
 
@@ -832,16 +839,16 @@ test("assemble: #9963 — a dead-but-legitimate anchor with an EMPTY live view h
     );
 });
 
-test("assemble: #9963 — a store WITHOUT egressFlowHasRid (shim) fails CLOSED on a dead anchor", () => {
+test("assemble: #9963/#10137 — a store WITHOUT egressFlowBirthSeqs (shim) fails CLOSED on a dead anchor", () => {
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req", ),
         coreRow(2, "a2", "assistant", "world", "res"),
     ];
     // mockStore implements ONLY egressStateView. The optional-method shim
-    // (st.egressFlowHasRid?.(...) ?? false) must fail closed — never silently
-    // re-anchor on a store that cannot attest legitimacy (the documented default
-    // on the EgressOpLogStore interface).
+    // (st.egressFlowBirthSeqs?.(...) === undefined) must fail closed — never
+    // silently re-anchor on a store that cannot attest the flow position (the
+    // documented default on the EgressOpLogStore interface).
     const st = mockStore(rows);
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -852,7 +859,7 @@ test("assemble: #9963 — a store WITHOUT egressFlowHasRid (shim) fails CLOSED o
     assert.throws(
         () => assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() }),
         IncrementalResendError,
-        "the ?? false shim default must hard-fail a dead anchor — never silently re-anchor",
+        "the undefined shim default must hard-fail a dead anchor — never silently re-anchor",
     );
 });
 
@@ -883,6 +890,86 @@ test("assemble: #9963 — a dead-but-legitimate anchor re-anchors to a live view
     const coreText = v.core.map((m) => m.text ?? "").join("\n");
     assert.match(coreText, /hello/, "the re-anchored seed carries the live view's user row");
     assert.match(coreText, /world/, "the re-anchored seed carries the live view's assistant row");
+});
+
+// --- #10137: anchor POSITION comes from the flow (birth order), not a live rid scan ---
+// #9963 moved anchor LEGITIMACY to the append-only flow; #10137 moves POSITION there too.
+// A fold splices its summary carrier MID-VIEW at the current MAX rid, so the live view's
+// rid does NOT ascend with position. The old "first live rid >= anchor" cut stopped at the
+// carrier and dropped still-live PRE-anchor rows positioned after it (symptom 1); a dead
+// anchor also skipped reconcile entirely, so the resent tail re-booked under fresh rids
+// beside the undelivered orphan band -> permanent duplicates (symptom 2); and a fold that
+// covered everything below the anchor left an empty seed that hard-failed/wedged (symptom 3).
+// Birth op_seq == rid in the shim (rids are dense/one-shot, so issuance ascends with rid); a
+// carrier is a row born LATE (high rid) but spliced EARLY (mid-view) — exactly a fold carrier's
+// rid/position effect. NO D-range / carrier / block-ledger is consulted (the #10143 coupling).
+
+test("assemble: #10137 symptom 1+2 — a mid-view high-rid carrier does NOT drop still-live pre-anchor rows; the dead anchor reconciles at the live cut", () => {
+    // View position order (rid NON-monotonic): pre-anchor r1,r2; fold-1 carrier rid81 spliced
+    // mid-view; still-live pre-anchor r21,r22 AFTER the carrier; fold-2 carrier rid82; post-anchor
+    // orphan r41,r42. The dead anchor rid35 sits (in flow order) between r22 and the fold-2 region.
+    // The old rid-scan cut at the FIRST rid>=35 (carrier rid81) and dropped r21,r22; the flow cut keeps them.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "pre1", "req"),
+        coreRow(2, "a2", "assistant", "pre2", "res"),
+        coreRow(81, "fold1", "assistant", "FOLD1 carrier summary", "res"),
+        coreRow(21, "u21", "user", "mid21 pre-anchor live", "req"),
+        coreRow(22, "a22", "assistant", "mid22 pre-anchor live", "res"),
+        coreRow(82, "fold2", "assistant", "FOLD2 carrier summary", "res"),
+        coreRow(41, "u41", "user", "post41 orphan", "req"),
+        coreRow(42, "a42", "assistant", "post42 orphan", "res"),
+    ];
+    const st = mockStoreWithFlow(rows, () => true); // every cited rid was issued (birth seq = rid)
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(35, "ghost") }, // dead anchor rid35 (folded away)
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 35);
+    const v = assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() });
+    const seedText = v.seed.map((m) => m.text ?? "").join("\n");
+    // symptom 1: still-live PRE-anchor rows positioned AFTER the mid-view carrier survive the cut.
+    assert.match(seedText, /mid21 pre-anchor live/, "the flow-position cut keeps pre-anchor rows after the mid-view carrier (the rid-scan dropped them)");
+    assert.match(seedText, /mid22 pre-anchor live/, "both pre-anchor rows after the carrier ride the seed");
+    assert.match(seedText, /pre1/, "rows before the carrier ride the seed");
+    // the fold-1 carrier summarizes a PRE-anchor region -> spliced before the cut -> rides the seed.
+    assert.match(seedText, /FOLD1 carrier summary/, "a carrier spliced before the cut (pre-anchor region) rides the seed");
+    // post-anchor rows + the fold-2 carrier are the orphan band -> NOT in the seed.
+    assert.doesNotMatch(seedText, /post41 orphan/, "post-anchor rows are above the cut (orphan band), not in the seed");
+    assert.doesNotMatch(seedText, /post42 orphan/, "post-anchor rows are above the cut");
+    assert.doesNotMatch(seedText, /FOLD2 carrier summary/, "the post-anchor fold carrier is above the cut (orphan band)");
+    // symptom 2: a dead anchor RECONCILES (scoped to the LIVE cut row), not a plain upsert.
+    assert.equal(v.reconcile, true, "a dead-but-legitimate anchor must reconcile the orphan band (old code skipped reconcile -> permanent duplicates)");
+    assert.equal(v.reconcileAnchorRid, 22, "the reconcile is scoped to the LIVE cut row (rid22), never the dead anchor rid35 — buildReconcileOps always gets a live rid");
+});
+
+test("assemble: #10137 symptom 3 — a fold that covered everything below the anchor yields an EMPTY seed that still assembles (no wedge)", () => {
+    // The dead anchor rid2 is the earliest-born message; a fold covered everything below it, so NO
+    // live message row was issued at/before it (carrier rid81 + post-anchor rid41/42 were all born
+    // later). The flow cut is empty -> an empty seed served from the client's tail alone. A legitimate
+    // post-fold state, not a corrupt ledger: it must NOT hard-fail/wedge (the old empty-seed throw wedged it).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(81, "fold1", "assistant", "FOLD carrier summary", "res"),
+        coreRow(41, "u41", "user", "post41", "req"),
+        coreRow(42, "a42", "assistant", "post42", "res"),
+    ];
+    const st = mockStoreWithFlow(rows, () => true);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") }, // dead anchor rid2 (earliest, folded)
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    const v = assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() });
+    assert.equal(v.seedCount, 0, "no live message row precedes the anchor in flow order -> an empty seed (legitimate post-fold state)");
+    assert.equal(v.reconcile, true, "the empty-cut dead anchor still reconciles (retires the whole orphan band)");
+    assert.equal(v.reconcileAnchorRid, 0, "with an empty cut the reconcile is scoped to the system head (rid0), always a live row");
+    const coreText = v.core.map((m) => m.text ?? "").join("\n");
+    assert.match(coreText, /third/, "the client's resent tail rides the core even with an empty seed");
 });
 
 test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {

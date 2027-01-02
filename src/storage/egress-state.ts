@@ -1820,6 +1820,41 @@ export function egressResolveForkOpSeq(
     return null;
 }
 
+/** #10137: the BIRTH I-op op_seq for a SET of rids, in ONE bounded lookup.
+ *  The anchor-position authority is the append-only egress_flow: a rid's birth
+ *  op_seq is the historical point it was issued (immutable, never renumbered —
+ *  the same watermark egressResolveForkOpSeq resolves for a single rid). The
+ *  incremental assembler cuts the live view at the anchor's FLOW position, so it
+ *  needs the birth seq of the (possibly dead) anchor AND of every live row it
+ *  compares against. Bounded by the rid SET (the live view + the anchor), NEVER a
+ *  whole-flow load: the (session_id, rid) index seeks each rid's I row. A rid
+ *  absent from the result was never issued in this session (no birth I row) — the
+ *  caller treats that as illegitimate. Generic: says nothing about folds, carriers,
+ *  or D-ranges (the fold-coupling #10143 was rejected for). */
+export function egressFlowBirthSeqs(
+    db: SqliteDatabase,
+    sessionId: string,
+    rids: readonly number[],
+): Map<number, number> {
+    const out = new Map<number, number>();
+    if (rids.length === 0) return out;
+    // Chunk under SQLite's host-parameter cap; each chunk is an indexed seek per
+    // rid (idx_egress_flow_rid), bounded by the rid set, not the flow size.
+    const CHUNK = 500;
+    for (let start = 0; start < rids.length; start += CHUNK) {
+        const chunk = rids.slice(start, start + CHUNK);
+        const placeholders = chunk.map(() => "?").join(",");
+        const rows = db
+            .prepare(
+                `SELECT rid, op_seq FROM egress_flow
+                  WHERE session_id = ? AND row_type = 'I' AND rid IN (${placeholders})`,
+            )
+            .all(sessionId, ...chunk) as { rid: number; op_seq: number }[];
+        for (const row of rows) out.set(row.rid, row.op_seq);
+    }
+    return out;
+}
+
 /** #9355 op_seq fork: replay the parent's flow PREFIX (op_seq <= watermark)
  *  into a view - the conversation as it stood at the fork point. Pure
  *  in-memory replay from an empty view (egressReplay); the contiguous prefix

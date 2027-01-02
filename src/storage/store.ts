@@ -39,6 +39,7 @@ import {
     egressRowHighWater,
     egressMessageHighWater,
     egressResolveForkOpSeq as egressResolveForkOpSeqInDb,
+    egressFlowBirthSeqs as egressFlowBirthSeqsInDb,
     egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
     EgressStateCorruptError,
     EgressFullTableLoadError,
@@ -3243,20 +3244,18 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #9963: is this rid a LEGITIMATE anchor — i.e. was it ever issued? The
-     *  authority is the append-only egress_flow: a fold D-retires the anchored
-     *  row from the materialized egress_state, but egress_flow never physically
-     *  deletes, so a retired rid's birth I row persists. A rid WITH a birth I row
-     *  was issued and is legitimate to anchor to even though it is no longer a
-     *  live egress_state row; a rid WITHOUT one was never issued (forged / from a
-     *  different session) and must hard-fail. This is a GENERIC legitimacy check —
-     *  it says nothing about compression, folds, or carriers; the caller decides
-     *  what to do with a legitimate-but-dead anchor (re-anchor to the live view). */
-    egressFlowHasRid(sessionId: string, rid: number): boolean {
-        const birth = this.db
-            .prepare(`SELECT 1 FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
-            .get(sessionId, rid);
-        return birth !== undefined;
+    /** #10137 (#9963 follow-up): the BIRTH I-op op_seq for a set of rids — the
+     *  anchor-position authority. A rid with a birth I row in the append-only
+     *  egress_flow was issued (egress_state may have retired it since, e.g. by a
+     *  fold D-op); its birth op_seq is the historical issuance point the
+     *  incremental assembler cuts the live view at. A rid absent from the result
+     *  was never issued (forged / foreign session) and must hard-fail. SUBSUMES the
+     *  old #9963 egressFlowHasRid existence check (absence === never issued) and
+     *  adds the position the dead-anchor cut needs — ONE flow lookup, not two
+     *  wheels. Bounded by the rid set (live view + anchor), never a whole-flow
+     *  load. Generic — says nothing about compression/folds/carriers. */
+    egressFlowBirthSeqs(sessionId: string, rids: readonly number[]): Map<number, number> {
+        return egressFlowBirthSeqsInDb(this.db, sessionId, rids);
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

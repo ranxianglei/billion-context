@@ -207,7 +207,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
     }
 });
 
-test("#9963 cross-session scoping: a rid issued in session A is NOT legitimate in session B — egressFlowHasRid is session-scoped, so B hard-fails (no cross-session re-anchor)", async () => {
+test("#9963/#10137 cross-session scoping: a rid issued in session A is NOT legitimate in session B — egressFlowBirthSeqs is session-scoped, so B hard-fails (no cross-session re-anchor)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "repro-xsession-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -226,7 +226,7 @@ test("#9963 cross-session scoping: a rid issued in session A is NOT legitimate i
         const ridA = resA[resA.length - 1]!.rid as number;
 
         // Sanity: the rid IS legitimate in session A (its birth I row is there).
-        assert.equal(ustore().egressFlowHasRid(sidA, ridA), true, "sanity: ridA is issued in session A");
+        assert.equal(ustore().egressFlowBirthSeqs(sidA, [ridA]).has(ridA), true, "sanity: ridA is issued in session A");
 
         // Session B cites session A's rid as its anchor. B's flow has NO birth row
         // for ridA (the flow is session-scoped), so the anchor is illegitimate in B
@@ -242,7 +242,7 @@ test("#9963 cross-session scoping: a rid issued in session A is NOT legitimate i
         } catch (e) { caught = e; }
         assert.ok(caught instanceof IncrementalResendError, "a cross-session rid must hard-fail in session B, got: " + String(caught));
         // And directly: the rid is NOT legitimate in B (session-scoped flow lookup).
-        assert.equal(ustore().egressFlowHasRid(sidB, ridA), false, "ridA must not be legitimate in session B");
+        assert.equal(ustore().egressFlowBirthSeqs(sidB, [ridA]).has(ridA), false, "ridA must not be legitimate in session B");
     } finally {
         closeStore(store, dir, db);
     }

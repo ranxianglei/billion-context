@@ -388,15 +388,19 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
-    /** #9963: is this rid a legitimate anchor — was it ever issued? The generic
-     *  legitimacy check the incremental assembler's dead-anchor branch uses: a rid
-     *  with a birth I row in the append-only egress_flow was issued (egress_state
-     *  may have retired it since, e.g. by a fold D-op) and is legitimate to anchor
-     *  to; a rid without one was never issued and must hard-fail. Generic — says
-     *  nothing about compression/folds/carriers. Optional: a shim without it keeps
-     *  the legacy hard fail (a retired rid then 500s — safe, never a false
-     *  resolution); the production UnifiedStore implements it. */
-    egressFlowHasRid?(sessionId: string, rid: number): boolean;
+    /** #10137 (#9963 follow-up): the BIRTH I-op op_seq for a set of rids — the
+     *  anchor-position authority the incremental assembler's dead-anchor branch
+     *  uses. A rid with a birth I row in the append-only egress_flow was issued
+     *  (egress_state may have retired it since, e.g. by a fold D-op); its birth
+     *  op_seq is the historical issuance point the live view is cut at. A rid
+     *  absent from the map was never issued and must hard-fail. Subsumes the old
+     *  #9963 egressFlowHasRid existence check (absence === never issued) and adds
+     *  the position the cut needs — one flow lookup, bounded by the rid set (live
+     *  view + anchor), never a whole-flow load. Generic — says nothing about
+     *  compression/folds/carriers. Optional: a shim without it keeps the legacy
+     *  hard fail (a retired rid then 500s — safe, never a false resolution); the
+     *  production UnifiedStore implements it. */
+    egressFlowBirthSeqs?(sessionId: string, rids: readonly number[]): Map<number, number>;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
