@@ -233,11 +233,15 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
             }
         }
         // nudge echoes: whole user message (exact tail match); an assistant
-        // echo degrades to a space so tool_calls survive
+        // echo degrades to a space so tool_calls survive. #9976: the latest
+        // user turn is live input (bili's own nudge is appended outbound,
+        // after this pass), so never splice it — fail open like #5812.
         if (typeof rec.content === "string" && isNudgeEchoText(rec.content)) {
             if (role === "user") {
-                messages.splice(i, 1);
-                counts.nudges++;
+                if (!latestUserTurn) {
+                    messages.splice(i, 1);
+                    counts.nudges++;
+                }
             } else {
                 rec.content = " ";
             }
@@ -297,10 +301,15 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         );
         if (allPlain) {
             const joined = parts.map((p) => (p as Record<string, unknown>).text as string).join("");
-            if (isAcpPanelText(joined) || isNudgeEchoText(joined)) {
+            const panel = isAcpPanelText(joined);
+            const nudge = isNudgeEchoText(joined);
+            // #9976: latest user turn is live input — never splice a nudge
+            // echo there (bili's own nudge is appended outbound, after this
+            // pass); fail open like #5812.
+            if (panel || (nudge && !latestUserTurn)) {
                 contents.splice(i, 1);
-                counts.panels += isAcpPanelText(joined) ? 1 : 0;
-                counts.nudges += isNudgeEchoText(joined) && !isAcpPanelText(joined) ? 1 : 0;
+                counts.panels += panel ? 1 : 0;
+                counts.nudges += nudge && !panel ? 1 : 0;
             }
         }
     }
@@ -335,7 +344,9 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         const latestUserTurn = i === lastUserIdx;
         if (typeof rec.content === "string") {
             rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });
-            if (role === "user" && isNudgeEchoText(rec.content as string)) {
+            // #9976: never splice the latest user turn — live input fails
+            // open (#5812); bili's own nudge is appended outbound.
+            if (role === "user" && !latestUserTurn && isNudgeEchoText(rec.content as string)) {
                 input.splice(i, 1);
                 counts.nudges++;
             }
