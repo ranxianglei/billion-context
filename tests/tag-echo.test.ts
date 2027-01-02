@@ -722,7 +722,9 @@ const SELF_BARE = `${LT}acp/>`;
 test("stripAcpTags removes self-closing render forms, keeping surrounding prose (#2348)", () => {
     assert.equal(stripAcpTags(`前文 ${SELF_ATTRS} 后文`), "前文  后文");
     assert.equal(stripAcpTags(`前文 ${SELF_BARE} 后文`), "前文  后文");
-    assert.equal(stripAcpTags(`${SELF_ATTRS}\n${SELF_ATTRS}\n${SELF_BARE}`), "\n\n");
+    // #9416: each message-start echo takes its renderer-appended newline with
+    // it, so a run of self-closing echoes at the head leaves nothing behind.
+    assert.equal(stripAcpTags(`${SELF_ATTRS}\n${SELF_ATTRS}\n${SELF_BARE}`), "");
     // typo'd acplike names follow the same rule as their paired form (#673)
     assert.equal(stripAcpTags(`${LT}acpi/>`), "");
 });
@@ -818,7 +820,8 @@ test("anthropic adapter keeps prose after a self-closing echo (#2348)", async ()
 const C_SPECIMEN = `${OPEN}tokens="38" string="true"\x3em00282${CLOSE}\n${OPEN}tokens="44" type="text"\x3em00281${LT}/\uFF1C\uFF1CDSML\uFF1C\uFF1C parameter>`;
 
 test("fullwidth-corrupt close dies atomically with its ref span, whole-text (#2348 §4)", () => {
-    assert.equal(stripAcpTags(C_SPECIMEN), "\n", "both spans go, only the newline survives");
+    // #9416: the leading echo's renderer-appended newline goes with it.
+    assert.equal(stripAcpTags(C_SPECIMEN), "", "both spans and the message-start newline go");
     assert.equal(stripAcpTags(`lead ${C_SPECIMEN} tail`), "lead \n tail", "no orphan ref+close residue");
 });
 

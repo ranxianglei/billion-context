@@ -246,6 +246,32 @@ const BROKEN_ATTRS = new RegExp("\x3c" + NAME + "\\s[^<>]*(?=\x3c)");
 // real element name carry no `=`, and a properly formed render tag matches
 // LONE_OPEN/PAIRED, not this.
 const MANGLED_OPEN = new RegExp("\x3c" + NAME + "\\s*=\\s*[^<>]*>");
+// #9416: a complete render-tag echo sitting at the very start of a field is
+// a message-start echo of a rendered ref: the renderer always appends `\n`
+// after the tag (kernel/src/render-refs.ts: `acpTag(...) + "\n"`). Every
+// strip pass used to remove the tag but keep that newline, so the saved
+// assistant turn gained one more leading blank line each turn until the
+// text-run runaway guard tripped at 200. The whole-text path consumes the
+// `\r`/`\n` run right after the tag; the streaming filter mirrors it (and
+// keeps pending() true while awaiting that run, see postTagNewline below).
+const MESSAGE_START_ECHO = new RegExp(
+    "^(?:" + DEGEN_PAIR.source + "|" + SELF_CLOSE.source + "|" + MANGLED_OPEN.source + ")",
+);
+function messageStartEchoEnd(s: string): number | null {
+    // A PAIRED echo only counts when its body is actually a refs run — the
+    // rendered shape. An empty-body pair (`<acp tokens="1"></acp>`) is not a
+    // rendered ref echo and keeps its trailing newline (streaming parity).
+    const p = PAIRED.exec(s);
+    if (p !== null && p.index === 0) {
+        const open = p[0].slice(0, p[0].indexOf(">") + 1);
+        // A tool-typed "pair" is a fabricated tool result, not a rendered ref
+        // echo: the tool-echo channel owns it (and keeps its trailing newline).
+        if (TOOL_TYPE_ATTR_RE.test(open)) return null;
+        return REFS_ONLY.test(p[1] ?? "") ? p[0].length : null;
+    }
+    const m = MESSAGE_START_ECHO.exec(s);
+    return m === null ? null : m[0].length;
+}
 const DEFINITE_TAIL = new RegExp("^\x3c" + NAME + "\\s|^\x3c" + NAME + "=|^\x3c\\/" + NAME);
 const OPEN_WITH_ATTRS = new RegExp("^\x3c" + NAME + "\\s");
 // #6557: a model-emitted opening whose `type` names a TOOL lane
@@ -602,6 +628,39 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         }
         out = out.slice(0, open.index);
         break;
+    }
+    // #9416: a complete render-tag echo sitting at the very start of the
+    // field is a message-start echo of a rendered ref — the renderer always
+    // appends `\n` after the tag (kernel/src/render-refs.ts: `acpTag(...) +
+    // "\n"`). Closing that tag but keeping the newline let it accumulate
+    // turn over turn (a monotonic leading-newline ratchet that eventually
+    // tripped the text-run runaway guard at 200). Consume the immediately
+    // following `\r`/`\n` run; spaces and prose newlines elsewhere stay.
+    // Chained message-start echoes (a run of ref tags the model stacked at the
+    // head) each take their own trailing newline run with them.
+    for (;;) {
+        const end = messageStartEchoEnd(out);
+        if (end === null) {
+            // A bare unpaired opening sitting directly in front of a complete
+            // echo is dropped alone (the general chain below removes LONE_OPEN
+            // too); drop it here so the echo behind it is still seen as
+            // message-start. Keeps the streaming filter and this path
+            // split-invariant on `<acp><acp …>m00001</acp>\n` (streaming emits
+            // `hello`, not `\nhello`). A prose body (`<acp>x m01233</acp>`)
+            // keeps the ordinary #1720/#2023 path untouched.
+            const lo = LONE_OPEN.exec(out);
+            if (
+                lo === null ||
+                lo.index !== 0 ||
+                OPEN_WITH_ATTRS.test(lo[0]) ||
+                messageStartEchoEnd(out.slice(lo[0].length)) === null
+            ) break;
+            out = out.slice(lo[0].length);
+            continue;
+        }
+        const rest = out.slice(end);
+        const trimmed = rest.replace(/^[\r\n]+/, "");
+        out = trimmed === rest ? rest : trimmed;
     }
     out = out.replace(new RegExp(PAIRED.source, "g"), "");
     // #2023: a refs run sitting directly against an UNMATCHED close is residue
@@ -1208,6 +1267,19 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
      *  attribute list). Only bare opens may be prose wearing a tag (#1881);
      *  an attrs-bearing open's tail is tag content even when never closed. */
     let swallowBareOpen = false;
+    // #9416: consume the `\r`/`\n` run that follows a message-start render-tag
+    // echo. Armed when a complete ref-only/self-closing/mangled echo is dropped
+    // at the very head of the response (no bytes emitted yet), and drained
+    // across chunk boundaries: pending() stays true until the run ends so a
+    // fast-path caller (plugin.ts `!anyPending()`) cannot forward the newline
+    // verbatim. flush() clears it — tool-call-only turns end here.
+    let awaitingPostTagNewline = false;
+    /** True when the live swallow session began as a message-start echo. */
+    let swallowAtMessageStart = false;
+    /** A complete echo at the very head of the response: nothing emitted before
+     *  it (in this call or any earlier push) and the match starts at buffer 0. */
+    const atMessageStart = (matchIndex: number, outLen: number): boolean =>
+        matchIndex === 0 && outLen === 0 && outputChars === 0;
     let droppedAny = false;
     let notified = false;
     let inputChars = 0;
@@ -1304,6 +1376,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         preHeld = "";
         let out = "";
         for (;;) {
+            // #9416: swallow the leading `\r`/`\n` run left behind by a
+            // message-start echo. Spaces/indentation and prose newlines later
+            // in the field stay; an all-newline chunk keeps the state armed.
+            if (awaitingPostTagNewline) {
+                buf = buf.replace(/^[\r\n]+/, "");
+                if (buf.length === 0) return out;
+                awaitingPostTagNewline = false;
+            }
             if (swallowUntilClose) {
                 const combined = swallowed + buf;
                 // #2190/#4107: a completed degenerate unit at the payload
@@ -1331,6 +1411,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         swallowed = "";
                         swallowUntilClose = false;
                         buf = combined.slice(dspan.end);
+                        if (swallowAtMessageStart) awaitingPostTagNewline = true;
+                        swallowAtMessageStart = false;
                         continue;
                     }
                 }
@@ -1361,6 +1443,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                             dropSwallowSpan(o[0]);
                             swallowed = "";
                             swallowUntilClose = false;
+                            swallowAtMessageStart = false;
                             buf = combined.slice(o.index);
                             continue;
                         }
@@ -1376,6 +1459,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     if (REFS_ONLY.test(inner) || !swallowReleases) {
                         dropSwallowSpan(combined.slice(0, span.end));
                         buf = combined.slice(span.end);
+                        if (swallowAtMessageStart) awaitingPostTagNewline = true;
+                        swallowAtMessageStart = false;
                     } else {
                         // #4169: the body is released as prose, but its own
                         // tag-shaped echoes take the SAME verdicts as any other
@@ -1400,6 +1485,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     }
                     swallowed = "";
                     swallowUntilClose = false;
+                    swallowAtMessageStart = false;
                     continue;
                 }
                 if (combined.length > swallowLimit) {
@@ -1432,6 +1518,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         }
                         swallowed = "";
                         swallowUntilClose = false;
+                        swallowAtMessageStart = false;
                         buf = combined;
                         // #644: the over-budget tail is content, not the tag's
                         // interior — un-arm any pending verdict so the released
@@ -1510,6 +1597,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 swallowUntilClose = true;
                 swallowLimit = IMITATION_SWALLOW_CAP;
                 swallowReleases = false;
+                swallowAtMessageStart = false;
                 swallowed = "";
                 continue;
             }
@@ -1613,6 +1701,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         recordDrop(m[0]);
                         drop(buf.slice(0, dspan.end));
                         buf = buf.slice(dspan.end);
+                        if (atMessageStart(m.index, out.length)) awaitingPostTagNewline = true;
                         continue;
                     }
                 }
@@ -1663,9 +1752,22 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 swallowLimit = wrapped || toolTyped ? IMITATION_SWALLOW_CAP : SWALLOW_CAP;
                 swallowReleases = !wrapped && !toolTyped;
                 swallowBareOpen = bare;
+                swallowAtMessageStart = atMessageStart(m.index, out.length) && !wrapped && !toolTyped;
                 swallowed = "";
             } else {
                 drop(m[0]);
+                // #9416: only COMPLETE message-start echoes consume the newline
+                // the renderer appends after them (paired / self-closing /
+                // mangled open) — a lone close or orphan ref stays verbatim.
+                // A PAIRED match only qualifies when its body is a refs run
+                // and it is not a tool-typed fabrication (streaming parity
+                // with messageStartEchoEnd).
+                const pairedRefEcho = m === p
+                    && REFS_ONLY.test(p![1] ?? "")
+                    && !TOOL_TYPE_ATTR_RE.test(m[0].slice(0, m[0].indexOf(">") + 1));
+                if ((pairedRefEcho || m === s || m === g) && atMessageStart(m.index, out.length)) {
+                    awaitingPostTagNewline = true;
+                }
             }
         }
         return out;
@@ -1728,6 +1830,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         }
                     } else if (isOrphanToolCallTail(field)) {
                         drop(field);
+                        awaitingPostTagNewline = false;
                         return "";
                     } else {
                         preOut += process(field);
@@ -1745,6 +1848,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             swallowed = "";
             held = "";
             swallowUntilClose = false;
+            swallowAtMessageStart = false;
             let result: string;
             if (wasSwallowing && (!swallowReleases || !swallowBareOpen)) {
                 // Stream ended inside an unclosed render tag: a wrapped-turn
@@ -1850,6 +1954,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // order ahead of the settled tail. preOut (tcHold path) precedes
             // both.
             result = preOut + result;
+            awaitingPostTagNewline = false;
             if (result.length > 0) lastEmitted = result[result.length - 1];
             if (result.length > 0 && onResidueWarn && containsEchoResidue(result)) onResidueWarn(result);
             outputChars += result.length;
@@ -1859,7 +1964,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             return droppedAny;
         },
         pending(): boolean {
-            return held.length > 0 || preHeld.length > 0 || swallowUntilClose;
+            return held.length > 0 || preHeld.length > 0 || swallowUntilClose || awaitingPostTagNewline;
         },
         stats(): TagEchoFilterStats {
             return { inputChars, outputChars, dropped: droppedAny, dropCount };
