@@ -2781,7 +2781,6 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         if (!out.installed) out.pointers.push(manifestOk ? "manifest present but registry record missing" : "registry record present but manifest missing");
         try {
             const man = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
-            if (typeof man.version === "string") out.copyVersion = man.version;
             const mcpArgs = zcodeAsPlain(zcodeAsPlain(man.mcpServers)?.bili)?.args;
             for (const a of Array.isArray(mcpArgs) ? (mcpArgs as unknown[]).map(String) : []) {
                 if (path.isAbsolute(a)) out.targets.push(a);
@@ -2794,6 +2793,8 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
                 if (script !== undefined && path.isAbsolute(script)) out.targets.push(script);
             }
         } catch {}
+        const first = out.targets[0];
+        if (first !== undefined) out.copyVersion = pkgVersionAt(rootFromDistFile(first));
         return out;
     }
     if (agent === "hermes") {
