@@ -75,7 +75,7 @@
 import type { SqliteDatabase } from "./driver.js";
 import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, isEgressHeadRow, KSTATE_NUDGE_KEY, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
-import { egressUsageForkCopy } from "./egress-usage.js";
+import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange, ProtectedRange } from "acp-kernel";
 import { parseCompressResultRecord, type CompressResultRecord } from "../compress-result.js";
@@ -938,8 +938,10 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
 
 /** Fork by op_seq watermark (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 —
  *  a fork is a pure SQL insert...select): copy the parent's four egress tables
- *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its whole
- *  usage stream to the child session_id inside ONE transaction. forkOpSeq is the
+ *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its usage
+ *  stream to the child session_id inside ONE transaction (#9842: fork-to-now copies
+ *  the WHOLE usage stream; a point fork copies only the at <= watermark prefix, the
+ *  watermark being the fork-point flow row's created_at). forkOpSeq is the
  *  op_seq watermark that defines the fork point: null → whole-table copy (fork-to-now
  *  — the child inherits the parent's full ledger); a number W → POINT fork: the child
  *  inherits the parent's ledger AS IT STOOD AT op_seq W. The flow prefix (op_seq <= W)
@@ -971,10 +973,10 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
-        // Usage stream (8th egress table): the child inherits the parent's WHOLE
-        // usage stream (owner ruling: one usage stream per session).
-        egressUsageForkCopy(db, fromSessionId, toSessionId);
         if (forkOpSeq === null) {
+            // fork-to-now: the child inherits the parent's WHOLE usage stream
+            // (owner ruling: one usage stream per session).
+            egressUsageForkCopy(db, fromSessionId, toSessionId);
             // fork-to-now: verbatim whole-table copy of all four tables (the child
             // inherits the parent's full ledger; no cut).
             db.prepare(
@@ -1011,6 +1013,21 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
                  WHERE session_id = ? AND key = ?`,
             ).run(toSessionId, Date.now(), fromSessionId, KSTATE_NUDGE_KEY);
         } else {
+            // #9842: point-fork copies only the usage prefix at <= the fork-point
+            // flow row's created_at (the last flow row of the op_seq prefix <= W).
+            // Same epoch-ms clock as egress_usage.at and the same time->op_seq
+            // mapping egressResolveForkOpSeq uses. No flow row at or below W → no
+            // fork-point clock → the child's stream is replaced with nothing.
+            const forkRow = db
+                .prepare(
+                    "SELECT created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq DESC LIMIT 1",
+                )
+                .get(fromSessionId, forkOpSeq) as { created_at: number } | undefined;
+            if (forkRow === undefined) {
+                db.prepare("DELETE FROM egress_usage WHERE session_id = ?").run(toSessionId);
+            } else {
+                egressUsageForkCopyPrefix(db, fromSessionId, toSessionId, forkRow.created_at);
+            }
             // POINT fork at op_seq W. egress_flow: copy the prefix (op_seq <= W)
             // VERBATIM, preserving the parent's op_seq. The parent's op_seq is dense
             // (#7574), so the prefix is contiguous 1..W and every I op's after anchor
