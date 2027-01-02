@@ -28,7 +28,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, EGRESS_SYSTEM_MSGID, type EgressOp, type InsertOp } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressFlowOp, egressStateRead, EgressConcurrentWriteError, EGRESS_SYSTEM_MSGID, type EgressOp, type InsertOp } from "../src/storage/egress-state.ts";
 import { appendEgressTurnBatch, peekNudgeInject, pushNudgeInject, takeNudgeInject, type EgressOpLogStore, type NudgeInjectRecord } from "../src/storage/egress-record.ts";
 import { type EgressBlockLedgerInput, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 
@@ -383,5 +383,30 @@ test("#10288: REAL UnifiedStore — the nudgeRow0Json threading survives the pro
     } finally {
         await store.closeQuietlyAsync();
         fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("#10288 follow-up: the point read (egressFlowOp) — what the flow-log expansion fetches — returns the nudge column with the injectRecord on the stamped row and without it on the rest (the web range-render data path)", () => {
+    const H = open();
+    try {
+        const S = "sess-point-read";
+        const r = rec({ at: 999 });
+        pushNudgeInject(S, r);
+        appendEgressTurnBatch({ store: H.store, sessionId: S, ops: insOps(2, null), baseSeq: undefined, nowMs: 1000, prev: [], ledger: undefined, nudgeJson: JSON.stringify(STATE) });
+        const rows = flowRows(H, S);
+        assert.equal(rows.length, 2);
+        // the stamped (first) row: the point read carries the injectRecord + ranges
+        const stamped = egressFlowOp(H.db, S, rows[0].op_seq);
+        assert.ok(stamped && stamped.nudge, "the stamped row's point read returns the nudge column");
+        const sp = JSON.parse(stamped.nudge);
+        assert.ok(sp.injectRecord, "the stamped row carries the injectRecord");
+        assert.deepEqual(sp.injectRecord.ranges, r.ranges, "the recommended ranges survive the point read");
+        assert.equal(sp.injectRecord.at, 999);
+        // the second row stays plain on the point read too
+        const plain = egressFlowOp(H.db, S, rows[1].op_seq);
+        assert.ok(plain && plain.nudge, "the plain row's point read returns the nudge column");
+        assert.equal(JSON.parse(plain.nudge).injectRecord, undefined, "the non-first row stays plain on the point read");
+    } finally {
+        close(H);
     }
 });
