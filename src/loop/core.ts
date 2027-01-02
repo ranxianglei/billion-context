@@ -33,6 +33,13 @@ import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { recordCompressAttempt } from "../compress-result.js";
+// #10210: a compress receipt (no-op / failed) is booked as a durable ledger row
+// so the round-2 re-request and every later turn serve the SAME bytes from the
+// state table — the unified state-table render (no ephemeral in-memory receipt
+// that the next turn silently replaces with the model reply).
+import { preFlushEgressPendingForFold } from "../egress-fold-booking.js";
+import { recordEgressGenerationOrphanEx } from "../storage/egress-record.js";
+import { getStore } from "../persist.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
@@ -1586,6 +1593,11 @@ export async function* runCompressLoop(
                 if (realCalls > 0) ctx.log(`[acp-loop] round ${round}: ${realCalls} real tool call(s) forwarded to client`);
             }
 
+            // #10210: the booked receipt tag (set by the booking block below) must
+            // be visible to the failed-only rcpt push further down, so declare it
+            // at the round-loop body level, not inside the per-round hygiene block.
+            let bookedCompressReceiptTag: string | null = null;
+
             // Per-round hygiene (fixes the injection-persistence 炸锅): the
             // system head is transient (carried by the adapter's flowSystem,
             // never in coreMessages), and hideConsumedCompressCalls runs each
@@ -1751,6 +1763,39 @@ export async function* runCompressLoop(
                     if (hidden.hidden > 0) {
                         ctx.log(`[acp-loop] round ${round} hideConsumed hid ${hidden.hidden} compress record(s)`);
                         replaceMessages(coreMessages, hidden.messages);
+                    }
+                }
+                // #10210: a compress that folded NOTHING (no-op) or FAILED still
+                // streamed a receipt marker to the client (emitMarker above). That
+                // marker used to ride the re-request as an ephemeral, untagged
+                // assistant frame and was never booked — so the NEXT turn rendered
+                // the model reply at that slot instead, rewriting the frozen prefix
+                // (one gratuitous cache miss per no-op/failure). Book the receipt as
+                // a durable state-table row here so the round-2 re-request and every
+                // later turn serve the SAME bytes (unified state-table render). A
+                // successful fold books its own carrier in bookEgressCompressFold,
+                // so only the no-op / refused / error class needs this.
+                {
+                    const receiptResults = proxyResults.filter(
+                        (pr) => pr.name === "compress" && !pr.result.includes("[Compressed"),
+                    );
+                    const receiptStore = getStore()?.egressOpLogStore();
+                    if (receiptResults.length > 0 && receiptStore) {
+                        preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
+                        for (const pr of receiptResults) {
+                            const booked = recordEgressGenerationOrphanEx({
+                                store: receiptStore,
+                                sessionId: ctx.session.id,
+                                message: {
+                                    id: `acp_receipt_${pr.callId}`,
+                                    role: "assistant",
+                                    contentType: "text",
+                                    text: buildVisibilityMarker(pr.name, pr.result),
+                                },
+                                nowMs: Date.now(),
+                            });
+                            if (booked) bookedCompressReceiptTag = booked.tag;
+                        }
                     }
                 }
                 // #422: a successful compress changed the session state — refresh
@@ -1926,7 +1971,13 @@ export async function* runCompressLoop(
                 coreMessages.length = kept;
                 if (streamedMarkers.length > 0) {
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
-                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
+                    // #10210: the receipt was booked as a durable state-table row above
+                    // (bookedCompressReceiptTag). Prefix the SAME acp tag the ledger serve
+                    // will stamp next turn so the round-2 re-request and every later turn
+                    // carry byte-identical receipt bytes — no ephemeral untagged frame that
+                    // the next turn silently replaces (the #10210 prefix break).
+                    const rcptText = streamedMarkers.join("");
+                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: bookedCompressReceiptTag ? `${bookedCompressReceiptTag}\n${rcptText}` : rcptText });
                 } else {
                     // Every failure marker of this round was deduped against an
                     // earlier round — the client saw nothing new, so a receipt
