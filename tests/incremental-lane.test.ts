@@ -14,6 +14,7 @@ import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { __resetIncrementalLaneForTests } from "../src/incremental-lane.ts";
+import { LARGE_DECODED_ADMISSION_BYTES } from "../src/request-body-budget.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-incr-"));
@@ -589,6 +590,32 @@ test("#3433: lane rejects non-anthropic message shapes with 400, never half-conv
         assert.equal(seed.status, 200);
         assert.equal(seed.headers.get("x-bili-applied-seq"), "1");
     } finally {
+        await h.close();
+    }
+});
+
+test("incremental lane: sequential turns over the 32 MiB cost band give their admission slot back", async () => {
+    // The lane re-enters handleRequest with its own assembled body, so a small
+    // delta still takes a large-decode slot once the history is over the band.
+    // The slot must be returned when the turn ends: the budget is process-wide,
+    // so a leaked one answers 503 request_body_busy to every later large request
+    // until restart. Turns here are strictly sequential, and there are more of
+    // them than slots, through both lane entries.
+    const h = await harness("full");
+    const big = { id: "u1", role: "user", contentType: "text", content: "hello ".repeat(Math.ceil((LARGE_DECODED_ADMISSION_BYTES + 1) / 6)) };
+    try {
+        for (const [entry, send] of [
+            ["turn endpoint", (sinceSeq: number, messages: unknown[]) => h.turn({ sinceSeq, messages })],
+            ["marker divert", (sinceSeq: number, messages: unknown[]) => h.markerTurn(h.path, { conversationId: "conv-inc-marker", sinceSeq, messages })],
+        ] as const) {
+            if (entry === "marker divert") process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS = "100";
+            for (let n = 1; n <= 3; n++) {
+                const result = await send(n === 1 ? 0 : 2 * n - 3, n === 1 ? [big] : [assistantTurn(n - 1), userTurn(n)]);
+                assert.equal(result.status, 200, `${entry} turn ${n}: ${JSON.stringify(result.body)}`);
+            }
+        }
+    } finally {
+        delete process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS;
         await h.close();
     }
 });
