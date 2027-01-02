@@ -2,6 +2,7 @@
 // up, route config.toml through it, and report runtime-info. Shared by the
 // MCP entry (authoritative) and the SessionStart hook (best-effort attach).
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { LAUNCHER_DEFAULT_HOST, ensureProxyRunning } from "../launcher.js";
@@ -100,6 +101,55 @@ async function withConfigLock<T>(kimiHome: string, fn: () => T): Promise<T> {
     }
 }
 
+// #9980 / #1002 snapshot discipline: .bili-bak holds the user's unrouted
+// config state before bili's LATEST write, re-snapshotted whenever the file
+// changed since our previous write — user edits made while native mode is
+// active are never lost on restore.
+function hashText(text: string): string {
+    return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+// #9980: only ENOENT means "no file yet" — every other errno (EACCES, EIO,
+// EISDIR, …) must surface loudly, never be mistaken for an absent config.
+function readTextIfExists(file: string): string | undefined {
+    try {
+        return fs.readFileSync(file, "utf8");
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw err;
+    }
+}
+
+/** Snapshot the user's unrouted state before bili's write, then write nextText.
+ *  All reads happen before any write: an unreadable config.toml or .bili-last
+ *  throws with config.toml and both snapshots untouched (#9980). */
+export function snapshotAndWriteKimi(cfgPath: string, nextText: string): void {
+    const bakPath = `${cfgPath}.bili-bak`;
+    const lastPath = `${cfgPath}.bili-last`;
+    const cur = readTextIfExists(cfgPath);
+    if (cur !== undefined) {
+        const prev = readTextIfExists(lastPath)?.trim();
+        if (!(prev === hashText(cur) && fs.existsSync(bakPath))) {
+            fs.writeFileSync(bakPath, unrouteKimiConfig(cur));
+        }
+    }
+    fs.writeFileSync(cfgPath, nextText);
+    fs.writeFileSync(lastPath, `${hashText(nextText)}\n`);
+}
+
+function removeKimiSnapshots(cfgPath: string): void {
+    for (const snap of [`${cfgPath}.bili-bak`, `${cfgPath}.bili-last`]) {
+        try {
+            fs.rmSync(snap, { force: true });
+        } catch (err) {
+            // `force` already ignores ENOENT; keep the explicit ENOENT guard for
+            // platforms/filesystems that still surface it, but never swallow
+            // EACCES/EPERM/EBUSY (#9980).
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+    }
+}
+
 export interface KimiRouteApplied {
     readonly origin: string;
     readonly port: number;
@@ -118,18 +168,16 @@ interface RouteKimiOptions {
 }
 
 /** Rewrite config.toml so the active model route flows through `origin`
- *  (idempotent), snapshotting the pristine file on first mutation. Returns
- *  what was applied, or undefined with a logged reason when routing is not
- *  possible for this user's setup. */
+ *  (idempotent), snapshotting the user's unrouted state before each mutation
+ *  (#1002 snapshot discipline). Returns what was applied, or undefined with a
+ *  logged reason when routing is not possible for this user's setup. */
 export async function routeKimiConfig(opts: RouteKimiOptions): Promise<KimiRouteApplied | undefined> {
     const env = opts.env ?? process.env;
     const log = opts.log ?? defaultLog;
     const home = opts.kimiHome ?? resolveKimiHome(env);
     const cfgPath = path.join(home, "config.toml");
-    let text: string;
-    try {
-        text = fs.readFileSync(cfgPath, "utf8");
-    } catch {
+    const text = readTextIfExists(cfgPath);
+    if (text === undefined) {
         log(`no ${cfgPath} — nothing to route`);
         return undefined;
     }
@@ -150,11 +198,9 @@ export async function routeKimiConfig(opts: RouteKimiOptions): Promise<KimiRoute
         extraLines: res.extraLines,
     };
     const authSource = res.authSource;
-    const bakPath = path.join(home, "config.toml.bili-bak");
     await withConfigLock(home, () => {
         const current = fs.readFileSync(cfgPath, "utf8");
-        if (!fs.existsSync(bakPath)) fs.writeFileSync(bakPath, current);
-        fs.writeFileSync(cfgPath, applyKimiManagedConfig(current, state));
+        snapshotAndWriteKimi(cfgPath, applyKimiManagedConfig(current, state));
     });
     // Re-resolve against the written text to catch self-apply corruption early.
     const check = resolveKimiRoute(fs.readFileSync(cfgPath, "utf8"), env);
@@ -178,7 +224,7 @@ export async function activateKimiPluginMode(applied: KimiRouteApplied, opts: Om
     const home = opts.kimiHome ?? resolveKimiHome(env);
     const cfgPath = path.join(home, "config.toml");
     await withConfigLock(home, () => {
-        fs.writeFileSync(cfgPath, stampKimiPluginHeader(fs.readFileSync(cfgPath, "utf8")));
+        snapshotAndWriteKimi(cfgPath, stampKimiPluginHeader(fs.readFileSync(cfgPath, "utf8")));
     });
     const info: RuntimeInfoReport = {
         agent: "kimi",
@@ -203,47 +249,45 @@ export function unrouteKimi(opts: { env?: NodeJS.ProcessEnv; kimiHome?: string; 
     const log = opts.log ?? defaultLog;
     const home = opts.kimiHome ?? resolveKimiHome(env);
     const cfgPath = path.join(home, "config.toml");
-    const bakPath = path.join(home, "config.toml.bili-bak");
-    try {
-        let text: string;
-        try {
-            text = fs.readFileSync(cfgPath, "utf8");
-        } catch {
-            return;
-        }
-        if (text.includes("# bili begin")) {
-            fs.writeFileSync(cfgPath, unrouteKimiConfig(text));
-            log("reverted config.toml to pre-native routing");
-        }
-        try {
-            fs.rmSync(bakPath, { force: true });
-        } catch {}
-    } catch (err) {
-        log(`unroute failed: ${err instanceof Error ? err.message : String(err)}`);
+    const text = readTextIfExists(cfgPath);
+    if (text === undefined) return;
+    if (text.includes("# bili begin")) {
+        fs.writeFileSync(cfgPath, unrouteKimiConfig(text));
+        log("reverted config.toml to pre-native routing");
     }
+    removeKimiSnapshots(cfgPath);
 }
 
 interface RestoreKimiBackupResult {
     readonly restored: boolean;
 }
 
-/** Uninstall-level restore: put the pristine .bili-bak text back verbatim. */
+/** Uninstall-level restore: put the .bili-bak text back verbatim, unless the
+ *  user edited config.toml after bili's latest write (#9980) — then keep their
+ *  latest state by stripping the managed block in place. */
 export function restoreKimiBackup(opts: { env?: NodeJS.ProcessEnv; kimiHome?: string; log?: (msg: string) => void }): RestoreKimiBackupResult {
     const env = opts.env ?? process.env;
     const log = opts.log ?? defaultLog;
     const home = opts.kimiHome ?? resolveKimiHome(env);
     const cfgPath = path.join(home, "config.toml");
     const bakPath = path.join(home, "config.toml.bili-bak");
-    try {
-        const bak = fs.readFileSync(bakPath, "utf8");
-        fs.writeFileSync(cfgPath, bak);
-        fs.rmSync(bakPath, { force: true });
-        log("restored config.toml from the pre-install snapshot");
-        return { restored: true };
-    } catch {
+    const lastPath = path.join(home, "config.toml.bili-last");
+    const bak = readTextIfExists(bakPath);
+    if (bak === undefined) {
         unrouteKimi(opts);
         return { restored: false };
     }
+    const current = readTextIfExists(cfgPath);
+    let target = bak;
+    if (current !== undefined) {
+        const last = readTextIfExists(lastPath)?.trim();
+        const edited = last !== undefined ? hashText(current) !== last : unrouteKimiConfig(current) !== bak;
+        if (edited) target = unrouteKimiConfig(current);
+    }
+    fs.writeFileSync(cfgPath, target);
+    removeKimiSnapshots(cfgPath);
+    log("restored config.toml from the pre-install snapshot");
+    return { restored: true };
 }
 
 export function defaultLog(msg: string): void {
@@ -300,11 +344,17 @@ export async function bootstrapKimiNative(opts: BootstrapKimiOptions = {}): Prom
  *  present this SAME map — different sources make their proxies mutually
  *  unattachable on the model-windows cell and stack instances (#3557). */
 export function kimiConfigModelWindows(env: NodeJS.ProcessEnv = process.env): Record<string, number> | undefined {
+    let text: string;
     try {
-        const scanned = scanKimiModelWindows(fs.readFileSync(path.join(resolveKimiHome(env), "config.toml"), "utf8"));
-        if (Object.keys(scanned).length > 0) return scanned;
-    } catch {}
-    return undefined;
+        text = fs.readFileSync(path.join(resolveKimiHome(env), "config.toml"), "utf8");
+    } catch {
+        // Documented contract: this is optional metadata for proxy attach — no
+        // file (or an unreadable one) simply yields no windows, caller omits
+        // the field, and nothing is ever written here.
+        return undefined;
+    }
+    const scanned = scanKimiModelWindows(text);
+    return Object.keys(scanned).length > 0 ? scanned : undefined;
 }
 
 async function defaultEnsureProxy(): Promise<{ origin: string; attached: boolean }> {
