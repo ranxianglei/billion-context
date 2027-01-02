@@ -38,7 +38,7 @@ import { recordCompressAttempt } from "../compress-result.js";
 // state table — the unified state-table render (no ephemeral in-memory receipt
 // that the next turn silently replaces with the model reply).
 import { preFlushEgressPendingForFold } from "../egress-fold-booking.js";
-import { recordEgressGenerationOrphanEx } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, type EgressSourceMsg } from "../storage/egress-record.js";
 import { getStore } from "../persist.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -1776,25 +1776,64 @@ export async function* runCompressLoop(
                 // successful fold books its own carrier in bookEgressCompressFold,
                 // so only the no-op / refused / error class needs this.
                 {
-                    const receiptResults = proxyResults.filter(
-                        (pr) => pr.name === "compress" && !pr.result.includes("[Compressed"),
-                    );
+                    const compressResults = proxyResults.filter((pr) => pr.name === "compress");
                     const receiptStore = getStore()?.egressOpLogStore();
-                    if (receiptResults.length > 0 && receiptStore) {
+                    if (compressResults.length > 0 && receiptStore) {
                         preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
-                        for (const pr of receiptResults) {
-                            const booked = recordEgressGenerationOrphanEx({
-                                store: receiptStore,
-                                sessionId: ctx.session.id,
-                                message: {
-                                    id: `acp_receipt_${pr.callId}`,
-                                    role: "assistant",
-                                    contentType: "text",
-                                    text: buildVisibilityMarker(pr.name, pr.result),
-                                },
-                                nowMs: Date.now(),
-                            });
-                            if (booked) bookedCompressReceiptTag = booked.tag;
+                        for (const pr of compressResults) {
+                            const isFold = pr.result.includes("[Compressed");
+                            const failed = proxyToolResultFailed(pr.result);
+                            // no-op / refused / error: the streamed receipt marker becomes a
+                            // durable assistant row (a successful fold books its own carrier).
+                            if (!isFold) {
+                                const booked = recordEgressGenerationOrphanEx({
+                                    store: receiptStore,
+                                    sessionId: ctx.session.id,
+                                    message: {
+                                        id: `acp_receipt_${pr.callId}`,
+                                        role: "assistant",
+                                        contentType: "text",
+                                        text: buildVisibilityMarker(pr.name, pr.result),
+                                    },
+                                    nowMs: Date.now(),
+                                });
+                                if (booked) bookedCompressReceiptTag = booked.tag;
+                            }
+                            // #10210: a non-failed compress (fold OR no-op) also books its
+                            // tool-call + tool-result frames. They used to ride the re-request
+                            // as ephemeral acp_loop_* records the client never echoes, so the
+                            // NEXT turn dropped them and rewrote the frozen prefix. Booked, the
+                            // ledger serves the SAME frames every turn (stable compression tail);
+                            // refreshFolded's isCompressLoopFrame filter then reads them from the
+                            // ledger instead of re-appending the ephemeral copies.
+                            if (!failed) {
+                                recordEgressGenerationOrphanEx({
+                                    store: receiptStore,
+                                    sessionId: ctx.session.id,
+                                    message: {
+                                        id: `acp_frame_tc_${pr.callId}`,
+                                        role: "assistant",
+                                        contentType: "tool-call",
+                                        toolName: pr.name,
+                                        toolCallId: pr.callId,
+                                        text: pr.wireArguments,
+                                    } as EgressSourceMsg,
+                                    nowMs: Date.now(),
+                                });
+                                recordEgressGenerationOrphanEx({
+                                    store: receiptStore,
+                                    sessionId: ctx.session.id,
+                                    message: {
+                                        id: `acp_frame_tr_${pr.callId}`,
+                                        role: "tool",
+                                        contentType: "tool-result",
+                                        toolName: pr.name,
+                                        toolCallId: pr.callId,
+                                        text: pr.result,
+                                    } as EgressSourceMsg,
+                                    nowMs: Date.now(),
+                                });
+                            }
                         }
                     }
                 }
