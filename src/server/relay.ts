@@ -99,11 +99,13 @@ import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeT
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
-// #10210: the compress call/result frames the loop pushes (acp_loop_r*_asst_tc_*
-// and acp_loop_r*_tool_*) are server-side proxy records the client never echoes.
-// The booked receipt now carries them in the served ledger view, so they are
-// dropped from the refreshFolded overlay — keeping them would re-introduce the
-// ephemeral-frame prefix break on the next turn.
+// The compress call/result frames the loop pushes (acp_loop_r*_asst_tc_* and
+// acp_loop_r*_tool_*) are ephemeral proxy records: the client never echoes them
+// and the ledger never books them (owner ruling 2027-01-03 — booking them stored
+// the fold summary a second time; the acp_summary carrier / receipt row IS the
+// durable compression tail, KDD #7). Drop them from the refreshFolded overlay:
+// keeping them would put bytes on top of the served view that the next turn does
+// not carry (#10210's prefix break) and render the compression summary twice.
 function isCompressLoopFrame(m: BiliMessage): boolean {
     if (typeof m.id !== "string" || !m.id.startsWith("acp_loop_")) return false;
     return m.toolName === "compress" && (m.contentType === "tool-call" || m.contentType === "tool-result");
