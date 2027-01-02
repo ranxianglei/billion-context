@@ -234,6 +234,26 @@ test("usage/commit rings power the inflow-vs-drain verdict", () => {
     });
 });
 
+test("falling usage verdict never prints a raw negative new-content rate", () => {
+    resetContextAnalysisForTest();
+    withClock((now, set) => {
+        recordNudgeObservation("s-fall", { nudge: null, messages: [msg("1", 1000)] }, 500_000, 750_000, false);
+        set(now() + 1_800_000);
+        recordNudgeObservation("s-fall", nudgeTurn(50_000, 0, 30_000, "ready"), 450_000, 750_000, true);
+        set(now() + 60_000);
+        recordCompressCommit("s-fall", 60_000, 1);
+        set(now() + 1_200_000);
+        recordNudgeObservation("s-fall", nudgeTurn(50_000, 0, 30_000, "ready"), 400_000, 750_000, true);
+        set(now() + 60_000);
+        recordCompressCommit("s-fall", 60_000, 1);
+        const lines = formatContextAnalysis("s-fall", now())!;
+        const verdict = lines.join(" | ");
+        if (/≈-\d/.test(verdict)) throw new Error(verdict);
+        if (/\d\.\d{3,}/.test(verdict)) throw new Error(verdict);
+        if (!lines.some((l) => l.includes("usage falling"))) throw new Error(verdict);
+    });
+});
+
 test("session cap evicts the coldest session (LRU)", () => {
     resetContextAnalysisForTest();
     withClock((now, set) => {
