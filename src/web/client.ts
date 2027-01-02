@@ -4257,6 +4257,7 @@ function changelogCatOf(rawLine) {
                                     + (nudgeRec.tier !== null && nudgeRec.tier !== undefined ? " · T" + escapeHtml(String(nudgeRec.tier)) : "") + "</div>";
                                 const ranges = Array.isArray(nudgeRec.ranges) ? nudgeRec.ranges : [];
                                 for (const rg of ranges) {
+                                    if (!rg || typeof rg !== "object") continue;
                                     nh += '<div class="small mono">mref ' + escapeHtml(String(rg.startRef ?? "?")) + "–" + escapeHtml(String(rg.endRef ?? "?"))
                                         + " · " + escapeHtml(String(rg.tokens ?? "?")) + " tok · " + escapeHtml(String(rg.count ?? "?")) + " msgs</div>";
                                 }

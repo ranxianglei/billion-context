@@ -4,10 +4,15 @@
  * Pinned contract (owner ask, issue #10288):
  *   - NO injection → every row carries the plain NudgeState snapshot, no
  *     injectRecord key (the negative direction — the column stays a snapshot);
- *   - an injection queued at the seam rides the NEXT turn-append's FIRST flow
- *     row as {...NudgeState, injectRecord} (the next-row rule — the injection
- *     lands in the gap after the turn's batch is booked and has no row of its
- *     own); every other row of the batch stays plain;
+ *   - an injection queued at the seam rides the FIRST flow row WRITTEN after
+ *     the injection as {...NudgeState, injectRecord} (the next-row rule — the
+ *     injection lands in the gap after the turn's batch is booked and has no
+ *     row of its own; on the normal deferred arm that is the injecting turn's
+ *     own req batch, on the passive arm the next turn's batch); every other
+ *     row of the batch stays plain;
+ *   - the appendFold leg (the production write path since #8312) stamps +
+ *     consumes ONLY on a plain turn (foldPlan === null); a real fold's first
+ *     row is a deletion, not a message, so it neither stamps nor consumes;
  *   - the queue shifts ONLY after the write lands: a CAS refusal leaves the
  *     record for the next append; an empty batch does not consume it;
  *   - FIFO order across appends; the per-session queue is capped (oldest drops
@@ -25,6 +30,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, EgressConcurrentWriteError, type EgressOp } from "../src/storage/egress-state.ts";
 import { appendEgressTurnBatch, peekNudgeInject, pushNudgeInject, takeNudgeInject, type EgressOpLogStore, type NudgeInjectRecord } from "../src/storage/egress-record.ts";
+import { type EgressBlockLedgerInput, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-nudge-inject-hermetic-"));
@@ -218,6 +224,52 @@ test("#10288: merge with no snapshot → the row-0 column is {injectRecord} alon
         assert.equal(rows.length, 1);
         assert.deepEqual(JSON.parse(rows[0].nudge!), { injectRecord: r });
         assert.equal(peekNudgeInject(S), undefined);
+    } finally {
+        close(H);
+    }
+});
+
+test("#10288: production shape (#8312 block-plane store) — the appendFold leg stamps row 0 + consumes on a plain turn; a real fold does neither", () => {
+    const H = open();
+    try {
+        // The production store shape since #8312: fold methods present + a
+        // defined ledger → appendEgressTurnBatch lands on the appendFold leg
+        // (the single write path). The block plane itself is stubbed — this
+        // test pins the ROW-0 stamp + queue consumption, not the block diff.
+        const prodStore: EgressOpLogStore = {
+            ...H.store,
+            egressBlockView: () => new Map<string, EgressBlockSnapshot>(),
+            egressBlockAppendOps: () => [],
+            egressAppendFold: (sid, ops, baseSeq, nowMs, _block, nudgeJson, nudgeRow0Json) =>
+                H.store.egressAppendTurn(sid, ops, baseSeq, nowMs, nudgeJson, nudgeRow0Json),
+        };
+        const plainLedger: EgressBlockLedgerInput = { state: { blocks: [] } as unknown as EgressBlockLedgerInput["state"], blockContents: new Map() };
+        // (a) plain turn (foldPlan === null): row 0 carries the record, the
+        // rest stay plain, the queue drains, kstate stays raw.
+        const S = "sess-prodshape";
+        const r1 = rec({ at: 111 });
+        pushNudgeInject(S, r1);
+        appendEgressTurnBatch({ store: prodStore, sessionId: S, ops: insOps(2, null), baseSeq: undefined, nowMs: 1000, prev: [], ledger: plainLedger, nudgeJson: JSON.stringify(STATE) });
+        const rows = flowRows(H, S);
+        assert.equal(rows.length, 2);
+        assert.deepEqual((JSON.parse(rows[0].nudge!) as Record<string, unknown>).injectRecord, r1, "the appendFold leg stamps row 0 on a plain turn");
+        assert.equal((JSON.parse(rows[1].nudge!) as Record<string, unknown>).injectRecord, undefined, "row 1 stays plain");
+        assert.equal(peekNudgeInject(S), undefined, "the appendFold leg consumes the record");
+        assert.equal(JSON.parse(kstateNudge(H, S)!).injectRecord, undefined, "kstate:nudge stays the raw snapshot on the fold leg too");
+        // (b) real fold (block diff non-empty → foldPlan !== null): its first
+        // row is a deletion turn, not a message — no stamp, no consumption.
+        const S2 = "sess-prodshape-fold";
+        const foldLedger: EgressBlockLedgerInput = {
+            state: { blocks: [{ blockId: "b1", tier: 1, active: true, coveredRanges: [], effectiveMessageIds: [], directMessageIds: [] }] } as unknown as EgressBlockLedgerInput["state"],
+            blockContents: new Map(),
+        };
+        const r2 = rec({ at: 222 });
+        pushNudgeInject(S2, r2);
+        appendEgressTurnBatch({ store: prodStore, sessionId: S2, ops: insOps(1, null), baseSeq: undefined, nowMs: 1000, prev: [], ledger: foldLedger, nudgeJson: JSON.stringify(STATE) });
+        const rows2 = flowRows(H, S2);
+        assert.equal(rows2.length, 1);
+        assert.equal((JSON.parse(rows2[0].nudge!) as Record<string, unknown>).injectRecord, undefined, "a real fold's first row is a deletion — no stamp");
+        assert.deepEqual(peekNudgeInject(S2), r2, "a real fold does not consume — the record rides the next turn's batch");
     } finally {
         close(H);
     }

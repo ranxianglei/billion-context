@@ -6,6 +6,7 @@ import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPath
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { type EgressFlowRow, type EgressViewRow } from "../storage/egress-state.js";
+import { log as loggerLog } from "../logger.js";
 import { egressStripLeadingTagText } from "../storage/egress-view.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
@@ -1913,7 +1914,9 @@ function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
         try {
             const parsed = JSON.parse(r.nudge) as { injectRecord?: unknown } | null;
             if (parsed !== null && typeof parsed === "object" && parsed.injectRecord !== undefined) nudgeInject = true;
-        } catch {}
+        } catch (err) {
+            loggerLog("warn", `[egress-flow] unparseable nudge column on flow row op_seq ${r.opSeq} — nudgeInject flag left off (the point read shows the raw column): ${err instanceof Error ? err.message : String(err)}`);
+        }
     }
     // #9841 (owner ask): a D row's preview IS its delete range — the payload
     // carries the inclusive rid endpoints; render them in the page's m-ref
