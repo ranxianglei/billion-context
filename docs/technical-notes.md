@@ -590,6 +590,16 @@ A fresh-install `npm audit` reports one high-severity advisory, GHSA-mrhx-c7xc-m
 
 A hard CI/runtime audit gate is deliberately deferred: it would stay red because of the jimp chain unless we add an exception, and any exception must be narrowly scoped, explained, and revisitable — never a blanket suppression. Revisit once the direct-zod bump has landed and upstream jimp is tracked.
 
+## Sparse session saves in SQLite
+
+For a full remap with `MAX(seq)` at least 4096 and at least four times the
+incoming row count, `UnifiedStore` queries the generations of requested message
+IDs in pages of 500. Retired rows still reserve their sequence numbers. A
+complete-log sweep checks every live row, including IDs absent from the request.
+Stored BLOB IDs, message triggers or duplicate identity matches select the
+original full read. These limits bound the IDs per query. The number of rows
+returned also depends on generations per ID and the number of live messages.
+
 ## Full-resend watermark fastpath (#5403 / #5418) — RETIRED (#9435)
 
 > **RETIRED (issue #9435, 2026-12-26).** The server engine behind this section was deleted: its callers vanished with #9174 (the prepare-lane refactor moved the pipeline into `lane-run.ts` and never re-hung the watermark hooks), the rollout keys (`pluginFullResendWatermark` / `pluginDeltaResend`) and the test files that pinned them are gone — master CI had been red on those tests ever since. What survives: `rekeyWindowCores` in `src/server/fastpath.ts` (the egress-incremental probe's window re-key helper) and `fastpath-scan.ts` (the structural scanner, now serving the #8966 egress probe); the client `pf-channel.ts` state machine is inert residue (it never seeds without server stamps). The rest of this section is kept as the historical design record.

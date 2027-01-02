@@ -109,7 +109,7 @@ import { listInstances, type RegistryEntry } from "../instance.js";
  *  journal_size_limit (when configured) or an operator's ?vacuum=full. */
 const WAL_CHECKPOINT_EVERY_INGESTS = 20;
 
-/** PR #4725 N3: covered-seq span point queries chunk the msg_id IN (…) list
+/** PR #4725 N3: span and remap queries chunk the msg_id IN (…) list
  *  to stay under SQLite's 999 bound-parameter limit (1 session id + 500). */
 const SEQ_SPAN_QUERY_BATCH = 500;
 /** Max bound parameters per generated statement (refs batching, #5744).
@@ -1874,8 +1874,12 @@ export class UnifiedStore {
                     for (const m of messages) {
                         incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
                     }
+                    // The sparse join already reactivated every matching tombstone
+                    // in the unambiguous case. Still read ALL live rows here:
+                    // an unrequested ID may need its first retirement (#5756).
                     const staleRows = this.db
-                        .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")
+                        .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?" +
+                            (full.sweepLiveOnly ? " AND retired_at IS NULL" : ""))
                         .all(s.sessionId) as { seq: number; msg_id: string; identity: string; retired_at: number | null }[];
                     for (const row of staleRows) {
                         if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
@@ -2187,7 +2191,12 @@ export class UnifiedStore {
             // #4801 guard: a retirement re-demotes covered ids (the stored
             // bound may no longer be the live one), so any change in the
             // retired-row count since the last ingest forces the exact path.
-            if (blocksUnchanged) {
+            if (!egressOn && input.blocks.length === 0) {
+                // No bounds to validate: forget the old count instead of scanning
+                // for tombstones. If blocks return, validate their span afresh.
+                // Egress still needs the change signal to reap ledger rows (#7577).
+                this.retiredCountMemo.delete(s.sessionId);
+            } else if (blocksUnchanged) {
                 const retiredRow = this.db
                     .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
                     .get(s.sessionId) as { c: number };
@@ -3394,7 +3403,7 @@ export class UnifiedStore {
     /** Full-ingest path of ingestSession, extracted for readability: the
      *  absolute-seq remap plus the #3133 watermark alignment decision.
      *  Mutates input.session.tailJson (pointer sequences become absolute). */
-    private remapPlanToAbsolute(input: IngestSessionInput): { messages: MessageRow[]; watermark: number | null } {
+    private remapPlanToAbsolute(input: IngestSessionInput): { messages: MessageRow[]; watermark: number | null; sweepLiveOnly: boolean } {
         const s = input.session;
         // Absolute-seq remap (#2671 soak finding): planIngest assigns seq
         // RELATIVE to the current snapshot's log (pluginSnapshot first,
@@ -3405,14 +3414,49 @@ export class UnifiedStore {
         // forever and tail pointers resolve to stale turns. Remap to
         // stable absolute seqs: same identity (msgId + content hash)
         // keeps its old seq; new identities continue after max(seq).
-        const existing = this.db
-            .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
-            .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
+        // MAX uses (session_id, seq), including retired and unrequested IDs.
+        // A small window over a long history only needs generations of the
+        // incoming IDs. Keep the original read for dense plans, mixed SQLite
+        // storage classes in old imports and trigger-driven changes mid-remap.
+        const max = this.db.prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ?").get(s.sessionId) as { m: number | null };
+        const last = max.m ?? -1;
+        // A BLOB in the non-STRICT msg_id column can match a JS string key
+        // during the full read but cannot match a TEXT parameter in SQL.
+        // BLOBs sort after all TEXT, so the (session_id, msg_id) index can
+        // answer this existence check without evaluating typeof on every row.
+        let sparse = Number.isSafeInteger(last) && last >= 4096 && last >= 4 * input.messages.length &&
+            !this.db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND msg_id >= X'' LIMIT 1").get(s.sessionId) &&
+            !this.db.prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'messages' COLLATE NOCASE " +
+                "UNION ALL SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' AND tbl_name = 'messages' COLLATE NOCASE LIMIT 1",
+            ).get();
+        type StoredMessage = { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null };
+        const selectRows = "SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?";
+        let existing: StoredMessage[] = [];
+        if (sparse) {
+            const ids = [...new Set(input.messages.map((m) => m.msgId))];
+            for (let i = 0; i < ids.length; i += SEQ_SPAN_QUERY_BATCH) {
+                const page = ids.slice(i, i + SEQ_SPAN_QUERY_BATCH);
+                const rows = this.db.prepare(selectRows + ` AND msg_id IN (${page.map(() => "?").join(", ")})`)
+                    .all(s.sessionId, ...page) as StoredMessage[];
+                // ORDER BY seq can make SQLite walk the session per page. If
+                // two generations share an identity, keep the original query
+                // order (last row wins), which can change after ANALYZE. All
+                // generations of a given msg_id are on the same page.
+                const keys = new Set(rows.map((r) => `${r.msg_id}\u0000${r.identity}`));
+                if (keys.size !== rows.length) {
+                    sparse = false;
+                    break;
+                }
+                for (const row of rows) existing.push(row);
+            }
+        }
+        if (!sparse) existing = this.db.prepare(selectRows).all(s.sessionId) as StoredMessage[];
         const seqByIdentity = new Map<string, number>();
         const hashBySeq = new Map<number, string>();
         const storedRefBySeq = new Map<number, string | null>();
         const retiredSeqs: number[] = [];
-        let nextSeq = 0;
+        let nextSeq = sparse ? last + 1 : 0;
         for (const row of existing) {
             // #4390: identity join — same logical message keeps its seq even
             // when its bytes were re-minted with shifted wire positions.
@@ -3541,7 +3585,7 @@ export class UnifiedStore {
             ...(pluginSnapshotSeqs !== undefined ? { pluginSnapshotSeqs } : {}),
             ...(tailSeqs !== undefined ? { tailSeqs } : {}),
         });
-        return { messages, watermark };
+        return { messages, watermark, sweepLiveOnly: sparse && repairs.length === 0 };
     }
 
     /** #3133: the session's ingest watermark — the absolute seq backing the
