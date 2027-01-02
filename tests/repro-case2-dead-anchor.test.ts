@@ -141,15 +141,15 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
 
         // ---- #9963: the next incremental request carries the dead anchor. The
         // anchor was retired by the fold, but it is a LEGITIMATE anchor (its birth
-        // I row persists in the append-only egress_flow). The assembler must
-        // re-anchor it to the current live view and continue — NOT hard-500. The
-        // old behavior was a permanent deadlock: the client keeps re-citing the
-        // dead rid, every retry 500s, the session can never continue. This is a
-        // GENERIC reconciliation: the anchor-legitimacy check consults only the
-        // append-only flow (never the compression block ledger / coveredRanges /
-        // carrier), and a dead-but-legitimate anchor re-anchors to whatever the
-        // live view holds now. The live view still contains the fold's summary
-        // carrier, so the re-anchored seed carries the summary.
+        // I row persists in the append-only egress_flow). Legitimacy has NOTHING to
+        // do with liveness, compression, folds, or carriers — it is a plain "was this
+        // rid ever issued?" check against the append-only flow. The assembler must
+        // keep the anchor AT ITS RID POSITION and continue — NOT hard-500. The old
+        // behavior was a permanent deadlock: the client keeps re-citing the dead rid,
+        // every retry 500s, the session can never continue. The seed is the live rows
+        // that PRECEDE the anchor's rid (here r1..r9); the anchor element and
+        // everything after it re-enter through the client's re-sent tail (offset 0),
+        // so the end-of-view fold carrier is NOT dragged into the seed.
         const hit = {
             anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
             elementSpans: [], body: {} as never, imageProbeHit: true,
@@ -163,17 +163,19 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         console.log("[assemble] caught:", caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught));
         assert.equal(caught, null, "the folded (dead) anchor must re-anchor to the live view, not hard-500 (#9963)");
         assert.ok(result !== null, "assemble must return a view");
-        // The seed is the WHOLE current live view (re-anchored after the view's last
-        // row) — it must still carry the fold's summary (the carrier text), proving
-        // the dead anchor re-anchored to the live view rather than being dropped or
-        // hard-failed. (The carrier is a live egress_state row, so it is in the view.)
+        // The seed is the live rows that PRECEDE the anchor's rid (the cut is at the
+        // anchor's rid position, NOT the end of the view) — it must NOT carry the
+        // fold's summary carrier (which sits at the end of the view and would only be
+        // dragged in by a cut-at-the-end), and it MUST carry the pre-anchor live rows.
         const seedDump = JSON.stringify(result!.seed ?? []);
-        console.log("[assemble] seed carries the fold summary:", /the thirty-one folded messages agree to refactor the cache layer/.test(seedDump));
-        assert.match(seedDump, /the thirty-one folded messages agree to refactor the cache layer/, "the re-anchored seed must carry the fold summary (the carrier) — #9963");
+        const seedHasSummary = /the thirty-one folded messages agree to refactor the cache layer/.test(seedDump);
+        console.log("[assemble] seed carries the fold summary (must be false — the cut is before the anchor):", seedHasSummary);
+        assert.ok(!seedHasSummary, "the seed must NOT carry the fold summary — the anchor stays at its rid position (cut before it), so the end-of-view carrier is not dragged into the seed (#9963)");
+        assert.ok(/conseq 8/.test(seedDump), "the seed must carry the live rows that PRECEDE the anchor (r1..r9; r9 ends with 'conseq 8') — the cut is at the anchor's rid position, not the end of the view (#9963)");
         console.log("");
         console.log("=== #9963 FIX VERIFIED ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead-but-legitimate anchor re-anchored to the live view:");
-        console.log("  seed carries the summary; no IncrementalResendError (no HTTP 500 deadlock).");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead-but-legitimate anchor is KEPT AT ITS RID POSITION:");
+        console.log("  seed = live rows preceding the anchor (no end-of-view carrier); the anchor element re-enters via the tail (offset 0); no IncrementalResendError (no HTTP 500 deadlock).");
 
         // ---- CONTRAST: what save() would do — issue a FRESH anchor to a LIVE res row ----
         // In the real flow the compress fold happens mid-turn; the turn then completes and
