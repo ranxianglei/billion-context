@@ -1219,9 +1219,28 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const iterFrame: Frame = { vars: new Map(frame.vars) };
         const iterState: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
         execStmt(stmt.statement, iterFrame, iterState, depth);
-        // continue: still run the increment — handled by running increment
-        // on iterFrame after body (continue skips rest of body only).
-        if (stmt.incrementor) evalExpr(stmt.incrementor, iterFrame, iterState, depth);
+        // JS for-loop update runs only on paths that complete the body
+        // normally or via `continue` — break/return/throw skip it. Evaluate
+        // the update on a copy and merge it under that guard when symbolic.
+        if (stmt.incrementor) {
+          let skipUpdate: Bool<"main"> | null = null;
+          if (iterState.breakCond && constBool(iterState.breakCond) !== false) skipUpdate = iterState.breakCond;
+          if (iterState.thrown && constBool(iterState.thrown) !== false) skipUpdate = orFold(skipUpdate, iterState.thrown) ?? skipUpdate;
+          if (iterState.hardRet) skipUpdate = bool(ctx, true);
+          for (const pr of iterState.pendingRets) skipUpdate = orFold(skipUpdate, pr.cond) ?? skipUpdate;
+          const updateGuard = skipUpdate ? notFold(skipUpdate) : bool(ctx, true);
+          const ug = constBool(updateGuard);
+          if (ug !== false) {
+            if (ug === true) {
+              evalExpr(stmt.incrementor, iterFrame, iterState, depth);
+            } else {
+              const updFrame: Frame = { vars: new Map(iterFrame.vars) };
+              const updState: RunState = { ...iterState, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: iterState.assumptions, degradations: iterState.degradations, pathCond: andFold(iterState.pathCond, updateGuard) ?? updateGuard };
+              evalExpr(stmt.incrementor, updFrame, updState, depth);
+              mergeBranch(iterFrame, iterState, updateGuard, updFrame, updState, null, null);
+            }
+          }
+        }
         // post-break iterations never run: gate the merge by ¬break-so-far
         mergeBranch(frame, st, andFold(tb, st.breakCond ? notFold(st.breakCond) : bool(ctx, true)) as Bool<"main">, iterFrame, iterState, null, null);
         st.continueCond = null; // continue ends only this iteration
