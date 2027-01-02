@@ -34,7 +34,6 @@ import { log as loggerLog } from "../logger.js";
 import { wirePinGroups } from "../msgid-pin.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
 
 export const ENV_ACK_HEADER = "x-bili-ack";
@@ -86,67 +85,19 @@ function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malfor
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 
-/** Resolve an anchor msgid to its position in the live view. A live row
- *  matches directly; a fold may have retired it into a block, in which case
- *  the anchor maps to that block's summary carrier position. Returns the view
- *  index, or -1 when genuinely absent (never a false resolution). */
-function resolveAnchorIndex(
-    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot> } | null | undefined,
-    sessionId: string,
-    view: readonly { msgid: string }[],
-    anchorId: string,
-): number {
-    let idx = -1;
-    for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) idx = i;
-    if (idx >= 0) return idx;
-    // Not a live row: it may have been folded into a block. Resolve the anchor
-    // to that block's summary carrier position in the live view.
-    if (!st || typeof st.egressBlockView !== "function") return idx;
-    let blocks: Map<string, EgressBlockSnapshot>;
-    try {
-        blocks = st.egressBlockView(sessionId);
-    } catch {
-        return idx;
-    }
-    for (const [blockId, snap] of blocks) {
-        if (snap.effectiveMessageIds?.includes(anchorId)) {
-            const summaryId = `acp_summary_${blockId}`;
-            for (let i = view.length - 1; i >= 0; i--) {
-                if (view[i]!.msgid === summaryId) return i;
-            }
-        }
-    }
-    return idx;
-}
-
-/** #8716: resolve an append anchor by its SERVER-ISSUED message number (rid).
- *  A live row carries the rid directly; a fold may have retired it, in which
- *  case the append-only flow log still holds the rid→msgid I-row, and that
- *  msgid resolves to the block's summary carrier exactly like the msgid path.
- *  Returns the view index, or -1 when genuinely absent (caller faults
- *  envelope_reanchor). A store without the rid lookup degrades to the direct
- *  answer — never a false resolution. */
+/** Resolve an append anchor by its SERVER-ISSUED message number (rid). A live
+ *  row carries the rid directly. Returns the view index, or -1 when genuinely
+ *  absent (caller faults envelope_reanchor) — never a false resolution.
+ *  #8716's fold-retirement lookup (the flow-log rid→msgid I-row → block
+ *  summary carrier) is removed together with the retired msgid addressing:
+ *  a fold-retired anchor now faults loudly instead of re-anchoring. */
 function resolveAnchorIndexByRid(
-    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot>; egressFlowMsgidByRid?: (sessionId: string, rid: number) => string | null } | null | undefined,
-    sessionId: string,
     view: readonly { msgid: string; rid?: number }[],
     baseRid: number,
 ): number {
     let idx = -1;
     for (let i = 0; i < view.length; i++) if (view[i]!.rid === baseRid) idx = i;
-    if (idx >= 0) return idx;
-    // Not a live row: a fold may have retired it into a block. The flow log is
-    // append-only (retired rows' I-ops persist), so the rid→msgid mapping is
-    // durable; then reuse the msgid resolver's fold→carrier logic.
-    if (!st || typeof st.egressFlowMsgidByRid !== "function") return idx;
-    let msgid: string | null;
-    try {
-        msgid = st.egressFlowMsgidByRid(sessionId, baseRid);
-    } catch {
-        return idx;
-    }
-    if (msgid === null || msgid.length === 0) return idx;
-    return resolveAnchorIndex(st, sessionId, view, msgid);
+    return idx;
 }
 
 /** #8908: the ack anchor is the last CLIENT cell (direction "req"), NEVER a
@@ -192,16 +143,17 @@ export function buildAck(sessionId: string, pendingMaxRid?: number): string | un
 
 /** Rebuild the ledger prefix up to and including the anchor rid, byte-exact,
  *  for the lane's incremental assemble (#8994: the plugin lane and the proxy
- *  lane both rebuild from here). #8716: the rid anchor (echoed from the ack)
- *  is the anchor. Faults `envelope_reanchor` when the anchor is not in the
- *  live ledger (never recorded, or retired by a fold with no flow-log row) —
- *  the session's anchor is spent and a new sid is needed. */
+ *  lane both rebuild from here). The rid anchor (echoed from the ack) is the
+ *  anchor. Faults `envelope_reanchor` when the anchor is not in the live
+ *  ledger (never recorded, or retired by a fold — #8716's flow-log lookup is
+ *  removed together with the retired msgid addressing) — the session's
+ *  anchor is spent and a new sid is needed. */
 export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined): { prefix: BiliMessage[] } {
     const st = getStore()?.egressOpLogStore();
     const view = st?.egressStateView(sessionId);
     let anchorLast = -1;
     if (view !== undefined && anchorRid !== undefined) {
-        anchorLast = resolveAnchorIndexByRid(st, sessionId, view, anchorRid);
+        anchorLast = resolveAnchorIndexByRid(view, anchorRid);
     }
     if (view === undefined || anchorLast < 0) {
         reject(sessionId, "envelope_reanchor", "incremental append: anchor not found in the live ledger — the session's anchor is spent (a new sid is needed)");

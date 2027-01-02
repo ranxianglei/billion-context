@@ -185,9 +185,7 @@ function setup(withInflight: boolean, withPending: boolean) {
 /** The FULL gate check4 predicate over the flow table — read DIRECTLY off the
  *  sqlite file exactly the way scripts/gate/eg-mode-assert.mjs does: I-row
  *  rids dense from the system sentinel 0 (no holes, no duplicates, no NULLs)
- *  AND op_seq dense from 1 over ALL row types. (egressFlowMsgidByRid cannot
- *  serve here: the record leg writes I rows with msgid "" for plain rows, and
- *  that helper maps empty msgid to null.) */
+ *  AND op_seq dense from 1 over ALL row types. */
 function assertFlowDense(dbPath: string, sid: string, maxRid: number) {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -226,7 +224,6 @@ test("#9756 positive: the fold pre-flushes the deferred batch — the in-flight 
     assert.equal(session.state.messageRefs.byRaw["r11"], indexToRef(11));
     assert.equal(session.state.messageRefs.byRaw["r13"], indexToRef(13));
     assert.equal(st.egressStateMaxRid?.(sid), 10);
-    assert.equal(st.egressFlowMsgidByRid?.(sid, 11), null, "precondition: r11 unrecorded");
 
     // Pre-fix this leaves r11..r13 as permanent holes (the res-done flush is
     // CAS-dropped after the booking advances the seq). Post-fix the pre-flush
