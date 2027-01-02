@@ -382,13 +382,6 @@ export function readCodexRoute(
     return out;
 }
 
-/** The route value bili would write right now for `file` — used by status
- *  reporting to tell "configured for THIS origin" from "configured for a
- *  drifted one". */
-export function desiredCodexRoute(text: string, origin: string): string {
-    return codexRouteValue(origin, codexRealUpstream(parseCodexToml(text)));
-}
-
 /** Remove bili's route field, leaving every other byte alone. Returns the new
  *  text plus whether anything changed. */
 export function restoreCodexRoute(

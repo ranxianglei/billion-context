@@ -43,10 +43,10 @@ import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError
 import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings, parseCodexToml, zcodeDataRoot } from "./client-config.js";
 import { detectCcSwitch } from "./codex-integration/cc-switch.js";
 import { assertCodexConfigLoads, codexHooksEnabledNote, findBiliCodexHook, planCodexHook, stripCodexHook } from "./codex-integration/hooks.js";
-import { codexRouteOrigin, codexRouteRecordPath, desiredCodexRoute, planCodexRoute, readCodexRoute, readCodexRouteRecord, removeCodexRouteRecord, restoreCodexRoute, writeCodexRouteRecord } from "./codex-integration/route.js";
+import { codexRouteOrigin, codexRouteRecordPath, planCodexRoute, readCodexRoute, readCodexRouteRecord, removeCodexRouteRecord, restoreCodexRoute, writeCodexRouteRecord } from "./codex-integration/route.js";
 import { codexSkillStatus, installCodexSkill, removeCodexSkill } from "./codex-integration/skill.js";
 import { inspectCodexIntegration, type CodexIntegrationReport } from "./codex-integration/status.js";
-import { defaultServiceRecordPath, installProxyService, removeProxyService } from "./proxy-service/service.js";
+import { installProxyService, removeProxyService } from "./proxy-service/service.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
@@ -1478,14 +1478,9 @@ function codexStatus(): string {
     const mcp = /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text);
     const owned = readCodexRouteRecord(codexRouteRecordPath(file));
     const route = readCodexRoute(text, owned);
-    const routeText = route.conflict !== undefined ? `route blocked (${route.conflict.kind})` : route.routed ? (route.value === desiredCodexRoute(text, codexRouteOrigin(process.env)) ? "route installed" : `route drifted (${route.value})`) : "route not installed";
     const hookInstalled = findBiliCodexHook(text) !== undefined;
-    const hookText = hookInstalled ? (codexHooksEnabledNote(text) === "" ? "hook installed" : `hook installed but disabled (${codexHooksEnabledNote(text)})`) : "hook not installed";
-    const skillState = codexSkillStatus(process.env);
-    const skillText = skillState === "installed" ? "skill installed" : skillState === "outdated" ? "skill outdated (rerun install)" : skillState === "foreign" ? "skill not ours (left untouched)" : "skill not installed";
-    if (!mcp && !route.routed && !hookInstalled && skillState !== "installed") return "not installed";
-    const serviceRegistered = fs.existsSync(defaultServiceRecordPath());
-    return `${mcp ? "mcp installed" : "mcp missing"}; ${routeText}; ${hookText}; ${skillText}; service ${serviceRegistered ? "registered" : "none"}`;
+    const skillInstalled = codexSkillStatus(process.env) === "installed";
+    return mcp || route.routed || hookInstalled || skillInstalled ? "installed" : "not installed";
 }
 
 // — opencode ————————————————————————————————————————————————————————————

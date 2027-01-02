@@ -159,12 +159,6 @@ function spawnRunner(platform: NodeJS.Platform): TaskRunner {
         });
 }
 
-/** The lifecycle record under the DEFAULT state directory — `bili plugin
- *  status` reports the service face from it without spawning a probe. */
-export function defaultServiceRecordPath(): string {
-    return serviceRecordPath();
-}
-
 function serviceRecordPath(directory = stateDir()): string {
     return path.join(directory, SERVICE_STATE_FILE);
 }
