@@ -555,6 +555,8 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     throw new TranslationUnsupported(what, file, lineOf(node));
   };
 
+  let activeSt: RunState | null = null;
+
   /* ---------------- value constructors ---------------- */
 
   const arrOf = (elems: SymVal[], len?: Num): Extract<SymVal, { kind: "arr" }> =>
@@ -694,11 +696,12 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       const uu = au ? orFold(notFold(cond), au) : notFold(cond);
       return { ...(a as object), undefUnder: uu } as SymVal;
     }
-    if (a.kind === "undef" && b.kind !== "undef") return mergeVal(cond.not(), b, { kind: "undef" }) === null ? { kind: "any" } : b;
+    if (a.kind === "undef" && b.kind !== "undef") return b;
     if (b.kind === "undef" && a.kind !== "undef") return a;
     if (a.kind === "null" && b.kind !== "null") return b;
     if (b.kind === "null" && a.kind !== "null") return a;
     if (a.kind !== b.kind) {
+      degradeActive(`branch merge of mismatched kinds (${a.kind}/${b.kind})`);
       return { kind: "any" };
     }
     switch (a.kind) {
@@ -852,6 +855,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         return { kind: "obj", fields, ...(presence.size ? { presence } : {}), ...(symFields ? { symFields } : {}), ...(nullUnder ? { nullUnder } : {}) };
       }
       default: {
+        degradeActive(`branch merge of unsupported kind (${a.kind}/${b.kind})`);
         return { kind: "any" };
       }
     }
@@ -1042,7 +1046,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       for (const d of stmt.declarationList.declarations) {
         const init0 = d.initializer ? evalExpr(d.initializer, frame, st, depth) : { kind: "undef" as const };
         if (init0 === undefined) console.log("[INIT-UNDEFINED] line", lineOf(d), ts.isIdentifier(d.name) ? d.name.text : "pattern");
-        const init: SymVal = init0 === undefined ? { kind: "any" } : init0;
+        const init: SymVal = init0 === undefined ? anyVal(st, d, "variable initializer produced no value") : init0;
         if (ts.isIdentifier(d.name)) {
           frame.vars.set(d.name.text, init);
         } else if (ts.isObjectBindingPattern(d.name)) {
@@ -1434,6 +1438,16 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     st.seenDeg.add(key);
     st.degradations.push(key);
   };
+
+  /* #10114 — every silent { kind: "any" } must leave a degradation record. */
+  const anyVal = (st: RunState, node: ts.Node, what: string): SymVal => {
+    degrade(st, node, what);
+    return { kind: "any" };
+  };
+  const degradeActive = (what: string): void => {
+    if (activeSt) degrade(activeSt, decl, what);
+  };
+
 const mergeBranch = (
     frame: Frame,
     st: RunState,
@@ -1622,11 +1636,11 @@ const mergeBranch = (
         const v = evalExpr(expr.operand, frame, st, depth);
         const t = truthy(ctx, v);
         // const leaves (op:"true"/"false") carry no .not() — notFold folds them.
-        return t ? { kind: "bool", t: notFold(t) } : { kind: "any" };
+        return t ? { kind: "bool", t: notFold(t) } : anyVal(st, expr, "! on degraded operand");
       }
       if (expr.operator === ts.SyntaxKind.MinusToken) {
         const v = evalExpr(expr.operand, frame, st, depth);
-        return isNum(v) ? { kind: "num", t: v.t.neg() } : { kind: "any" };
+        return isNum(v) ? { kind: "num", t: v.t.neg() } : anyVal(st, expr, "unary - on non-number");
       }
       if (expr.operator === ts.SyntaxKind.PlusToken) return evalExpr(expr.operand, frame, st, depth);
       bad(expr, `prefix ${ts.SyntaxKind[expr.operator]}`);
@@ -1661,7 +1675,7 @@ const mergeBranch = (
         // the module-init probe: `a${b}c${d}e` evaluated to "abd").
         if (span.literal.text) parts.push({ kind: "str", t: ctx.String.val(span.literal.text) });
       }
-      return concatAll(parts);
+      return concatAll(parts, st, expr);
     }
     if (ts.isArrayLiteralExpression(expr)) {
       const elems: SymVal[] = [];
@@ -1736,7 +1750,7 @@ const mergeBranch = (
           const sv0 = evalExpr(prop.name, frame, st, depth);
           const sv =
             sv0 === undefined || sv0.kind === undefined
-              ? ({ kind: "any" } as const)
+              ? anyVal(st, prop, "object shorthand property degraded")
               : sv0;
           fields.set(prop.name.text, sv);
           presence.delete(prop.name.text);
@@ -1851,13 +1865,13 @@ const mergeBranch = (
     }
   };
 
-  const concatAll = (parts: SymVal[]): SymVal => {
+  const concatAll = (parts: SymVal[], st: RunState, at: ts.Node): SymVal => {
     const strs: Str[] = [];
     let allConst = true;
     let acc = "";
     for (const p of parts) {
       if (!isStr(p)) {
-        return { kind: "any" };
+        return anyVal(st, at, `template interpolation of ${p.kind}`);
       }
       const sv = strConst.get(p.t);
       if (sv === undefined) allConst = false;
@@ -1872,7 +1886,7 @@ const mergeBranch = (
   const member = (obj: SymVal, name: string, at: ts.Node, st: RunState): SymVal => {
     if (isArr(obj)) {
       if (name === "length") return { kind: "num", t: obj.len };
-      return { kind: "any" }; // methods are handled at call sites
+      return anyVal(st, at, `array property .${name}`);
     }
     if (isStr(obj)) {
       if (name === "length") {
@@ -1880,7 +1894,7 @@ const mergeBranch = (
         if (sv !== undefined) return { kind: "num", t: num(ctx, sv.length) };
         return { kind: "num", t: lenR(obj.t) };
       }
-      return { kind: "any" };
+      return anyVal(st, at, `string property .${name}`);
     }
     if (isObj(obj)) {
       // A merged-away object (nullUnder) must not hand out its surviving
@@ -1939,7 +1953,7 @@ const mergeBranch = (
       }
       return acc;
     }
-    return { kind: "any" };
+    return anyVal(st, at, `element access on ${obj.kind} with ${idx.kind} index`);
   };
 
   const ASSIGN_OPS: ts.SyntaxKind[] = [
@@ -2227,7 +2241,7 @@ const mergeBranch = (
         }
       }
     }
-    return { kind: "any" };
+    return anyVal(st, at, `binary op ${ts.SyntaxKind[op]} on ${l.kind}/${r.kind}`);
   };
 
   /* ---------------- calls ---------------- */
@@ -2331,7 +2345,10 @@ const mergeBranch = (
       }
       const recv = evalExpr(calleeExpr.expression, frame, st, depth);
       const m = calleeExpr.name.text;
-      return callMethod(recv, m, argVals, call, st, frame, depth);
+      const degBefore = st.degradations.length;
+      const res = callMethod(recv, m, argVals, call, st, frame, depth);
+      if (res.kind === "any" && st.degradations.length === degBefore) degrade(st, call, `method .${m} returned opaque any`);
+      return res;
     }
 
     // Plain identifier calls -------------------------------------------
@@ -2352,7 +2369,7 @@ const mergeBranch = (
       if (name === "String") {
         if (isStr(a0)) return a0;
         if (isNum(a0)) return numToStringStrFor(a0.t);
-        return { kind: "any" };
+        return anyVal(st, call, `String() on ${a0 ? a0.kind : "missing"} argument`);
       }
       if (isNum(a0)) return a0;
       // Number(constString) folds faithfully — refNum() and friends parse
@@ -2364,7 +2381,7 @@ const mergeBranch = (
           return { kind: "num", t: num(ctx, Number(cs)) };
         }
       }
-      return { kind: "any" };
+      return anyVal(st, call, `Number() on ${a0 ? a0.kind : "missing"} argument`);
     }
     if (name === "isNaN") {
       const a0 = argVals[0];
@@ -2446,7 +2463,7 @@ const mergeBranch = (
     });
     const innerState: RunState = runState0();
     const body = ts.isFunctionDeclaration(fn) ? fn.body : fn.body;
-    if (!body) return { kind: "any" };
+    if (!body) return anyVal(st, at, "inline call of bodyless function");
     if (ts.isBlock(body)) {
       execStmt(body, inner, innerState, depth + 1);
     } else {
@@ -2498,7 +2515,11 @@ const mergeBranch = (
       }
       st.mutations!.push(mut);
     }
-    // degradations shared
+    pushAll2(st.degradations, innerState.degradations);
+    if (innerState.seenDeg) {
+      if (st.seenDeg === undefined) st.seenDeg = new Set();
+      for (const k of innerState.seenDeg) st.seenDeg.add(k);
+    }
     if (innerState.thrown) st.thrown = orFold(st.thrown ?? bool(ctx, false), innerState.thrown) ?? null;
     // fold conditional returns (pendingRets) LIFO over the unconditional ret
     let out = innerState.ret;
@@ -2852,7 +2873,7 @@ const mergeBranch = (
         case "includes": {
           const target = args[0];
           const eqs = recv.elems.map((e) => valEq(e, target));
-          if (eqs.some((e) => e === null)) return { kind: "any" };
+          if (eqs.some((e) => e === null)) return anyVal(st, at, "array .includes element equality degraded");
           let acc = bool(ctx, false);
           for (let k = 0; k < recv.elems.length; k++) {
             acc = acc.or(recv.len.gt(num(ctx, k)).and(eqs[k]!));
@@ -2862,7 +2883,7 @@ const mergeBranch = (
         case "indexOf": {
           const target = args[0];
           const eqs = recv.elems.map((e) => valEq(e, target));
-          if (eqs.some((e) => e === null)) return { kind: "any" };
+          if (eqs.some((e) => e === null)) return anyVal(st, at, "array .indexOf element equality degraded");
           let acc: Num = num(ctx, -1);
           for (let k = recv.elems.length - 1; k >= 0; k--) {
             acc = ctx.If(recv.len.gt(num(ctx, k)).and(eqs[k]!), num(ctx, k), acc);
@@ -3056,21 +3077,21 @@ const mergeBranch = (
         case "length": return { kind: "num", t: lenR(recv.t) };
         case "includes": {
           const a0 = isStr(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
+          if (!a0) return anyVal(st, at, "string .includes non-string search");
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.includes(ac)) };
           return { kind: "bool", t: recv.t.contains(a0) };
         }
         case "startsWith": {
           const a0 = isStr(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
+          if (!a0) return anyVal(st, at, "string .startsWith non-string search");
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.startsWith(ac)) };
           return { kind: "bool", t: recv.t.prefixOf(a0) };
         }
         case "endsWith": {
           const a0 = isStr(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
+          if (!a0) return anyVal(st, at, "string .endsWith non-string search");
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.endsWith(ac)) };
           return { kind: "bool", t: recv.t.suffixOf(a0) };
@@ -3084,7 +3105,7 @@ const mergeBranch = (
         }
         case "lastIndexOf": {
           const a0 = isStr(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
+          if (!a0) return anyVal(st, at, "string .lastIndexOf non-string search");
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
           if (rc !== undefined && ac !== undefined) return { kind: "num", t: num(ctx, rc.lastIndexOf(ac)) };
           // Symbolic: over-approximate as an integer in [-1, len(recv) - len(a0)]
@@ -3160,7 +3181,7 @@ const mergeBranch = (
           if (c !== undefined && i0 !== undefined && Number.isInteger(i0) && i0 >= 0 && i0 < c.length) {
             return { kind: "str", t: ctx.String.val(c[i0]!) };
           }
-          return { kind: "any" };
+          return anyVal(st, at, "charAt unsupported (symbolic receiver or index)");
         }
         case "replace": {
           const a0 = isStr(args[0]) ? args[0].t : null;
@@ -3245,7 +3266,7 @@ const mergeBranch = (
             const chars = [...recvC2].map((ch) => ({ kind: "str" as const, t: ctx.String.val(ch) }));
             return { kind: "arr", elems: chars, len: num(ctx, chars.length) };
           }
-          return { kind: "any" };
+          return anyVal(st, at, "string .split unsupported (only constant receiver with empty separator)");
         }
         default:
           degrade(st, at, `string method .${m}`);
@@ -3313,9 +3334,9 @@ const mergeBranch = (
       for (let i = chain.length - 1; i >= 0; i--) {
         const hop = chain[i]!;
         const parentVal = evalExpr(hop.expression, frame, st, 0);
-        if (parentVal.kind !== "obj") return newArr; // degrade silently: root rebind only
+        if (parentVal.kind !== "obj") { degrade(st, hop, `array rebind chain non-object parent (${parentVal.kind})`); return newArr; }
         const fields = new Map(parentVal.fields);
-        if (!ts.isPropertyAccessExpression(hop)) return newArr; // element-middle chains: root rebind only
+        if (!ts.isPropertyAccessExpression(hop)) { degrade(st, hop, "array rebind element-middle chain"); return newArr; }
         fields.set(hop.name.text, rebuilt);
         const p = parentVal.presence ? new Map(parentVal.presence) : undefined;
         p?.delete(hop.name.text);
@@ -3352,7 +3373,11 @@ const mergeBranch = (
     else if (cb.body) innerState.ret = evalExpr(cb.body, inner, innerState, depth + 1);
     const pushAll2 = <T,>(dst: T[], src: T[]): void => { if (src !== dst) for (const x of src) dst.push(x); };
     pushAll2(st.assumptions, innerState.assumptions);
-    // degradations shared
+    pushAll2(st.degradations, innerState.degradations);
+    if (innerState.seenDeg) {
+      if (st.seenDeg === undefined) st.seenDeg = new Set();
+      for (const k of innerState.seenDeg) st.seenDeg.add(k);
+    }
     if (innerState.thrown) st.thrown = orFold(st.thrown ?? bool(ctx, false), innerState.thrown) ?? null;
     // fold inner conditional returns (arrow bodies with early returns)
     let ret: SymVal | null = innerState.ret;
@@ -3407,14 +3432,14 @@ const mergeBranch = (
   /** Map/Set modeled as obj with special fields (bounded vector + len). */
   const mapSetOp = (recv: Extract<SymVal, { kind: "obj" }>, m: string, args: SymVal[], at: ts.Node, st: RunState): SymVal => {
     const entriesArr = recv.fields.get("__map_entries") ?? recv.fields.get("__set_values");
-    if (!isArr(entriesArr)) return { kind: "any" };
+    if (!isArr(entriesArr)) return anyVal(st, at, `map/set .${m} on non-array entries`);
     switch (m) {
       case "has": {
         const key = args[0];
         if (recv.fields.has("__map_entries") && isArr(entriesArr)) {
           // entries are {key, value} objs
           const eqs = entriesArr.elems.map((e) => (isObj(e) ? valEq(e.fields.get("key") ?? { kind: "any" }, key) : null));
-          if (eqs.some((e) => e === null)) return { kind: "any" };
+          if (eqs.some((e) => e === null)) return anyVal(st, at, "map .has key equality degraded");
           let acc = bool(ctx, false);
           for (let k = 0; k < eqs.length; k++) {
             acc = acc.or(entriesArr.len.gt(num(ctx, k)).and(eqs[k]!));
@@ -3422,7 +3447,7 @@ const mergeBranch = (
           return { kind: "bool", t: acc };
         }
         const eqs = entriesArr.elems.map((e) => valEq(e, args[0]));
-        if (eqs.some((e) => e === null)) return { kind: "any" };
+        if (eqs.some((e) => e === null)) return anyVal(st, at, "set .has element equality degraded");
         let acc = bool(ctx, false);
         for (let k = 0; k < eqs.length; k++) {
           acc = acc.or(entriesArr.len.gt(num(ctx, k)).and(eqs[k]!));
@@ -3437,7 +3462,7 @@ const mergeBranch = (
           return iteVal(nu.not(), e.fields.get("key") ?? { kind: "undef" }, { kind: "undef" });
         };
         const eqs = entriesArr.elems.map((e) => (isObj(e) ? valEq(keyOf(e), args[0]) : null));
-        if (eqs.some((e) => e === null)) return { kind: "any" };
+        if (eqs.some((e) => e === null)) return anyVal(st, at, "map .get key equality degraded");
         // miss arm keeps an undefUnder tag (like the obj symFields fan):
         // `map.get(k) !== undefined` must stay symbolic when a guarded slot
         // may or may not match — a plain undef loses the tag through merges
@@ -3641,6 +3666,7 @@ const mergeBranch = (
 
   const frame: Frame = { vars: new Map(Object.entries(params)) };
   const st = runState0();
+  activeSt = st;
   // Bind declared entry params the caller did not pass: run their default
   // initializers (JS semantics — defaults may reference earlier params) or
   // bind undefined. Without this, later params are simply unbound.
