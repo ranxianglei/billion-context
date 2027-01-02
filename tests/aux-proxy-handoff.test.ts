@@ -117,6 +117,7 @@ test("health reports no aux proxy when the configuration is explicitly direct", 
 
 test("health drops an unsupported proxy scheme instead of handing it to a child", async () => {
     // Only http(s) origins work: a SOCKS URL would break npm/git in the child.
-    const health = await healthOf({ auxProxyFallback: { allProxy: "socks5://127.0.0.1:1080" } });
+    // An unrelated proxy configured on a Windows test host can legitimately win next.
+    const health = await healthOf({ auxProxyFallback: { allProxy: "socks5://127.0.0.1:1080", systemProxy: { enabled: false } } });
     assert.equal(health.auxProxy, null);
 });

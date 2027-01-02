@@ -528,7 +528,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // openai/responses adapters can apply the side-call mirror repair
                 // — the protocol detail stays in the adapters, not in this spine.
                 const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model, strictEchoArmed, log, sessionId });
-                const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
+                const outcome = sideBody !== undefined ? await runNudgeDecision({ req, res: a.res, signal: a.signal, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
@@ -546,7 +546,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                                 for (const ref of pr.refs ?? []) candidateProtectedRefs.add(ref);
                             }
                             const pc = await runPassiveCompress({
-                                req, opts, protocol: outbound, session, log, core, config,
+                                req, res: a.res, signal: a.signal, opts, protocol: outbound, session, log, core, config,
                                 messages: serveCore,
                                 candidates: candidate ? [candidate] : [],
                                 candidateProtectedRefs,
