@@ -50,6 +50,31 @@ function buildBody(history: unknown[], sessionName: string): string {
     });
 }
 
+// #9633: a warm resend must carry the identity channel — the <bili-anchor> the
+// server stamped onto the PREVIOUS reply (chat wire rides it on
+// choices[0].message.reasoning_content, #9470). A full-history resend without
+// it is refused against a non-empty ledger (bootstrap-hit 500). The rollouts-off
+// control arm never books, so nothing is stamped and parseReplyAnchor returns
+// null there — the echo is a no-op for the control and live for the served arm,
+// with no per-arm branching.
+function parseReplyAnchor(text: string): string | null {
+    let j: { choices?: Array<{ message?: { reasoning_content?: string } }> };
+    try { j = JSON.parse(text); } catch { return null; }
+    const rc = j?.choices?.[0]?.message?.reasoning_content ?? "";
+    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(rc);
+    return m ? m[1]! : null;
+}
+
+function withEchoAnchor(history: unknown[], anchor: string): unknown[] {
+    const tag = `<bili-anchor rid="${anchor}"></bili-anchor>`;
+    const out = history.map((m) => ({ ...(m as Record<string, unknown>) }));
+    for (let i = out.length - 1; i >= 0; i--) {
+        const el = out[i] as { role?: string; content?: unknown };
+        if (el.role === "assistant") { el.content = String(el.content ?? "") + " " + tag; break; }
+    }
+    return out;
+}
+
 async function runSession(
     base: string,
     sessionName: string,
@@ -57,8 +82,10 @@ async function runSession(
     captured: string[],
 ): Promise<void> {
     const ctrl = new AbortController();
+    let anchor: string | null = null;
     try {
         for (const turn of script) {
+            const messages = anchor === null ? turn.messages : withEchoAnchor(turn.messages, anchor);
             const res = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
                 // The server only honors opts.sessionHeader ("x-acp-session");
@@ -67,12 +94,13 @@ async function runSession(
                 // x-bili-plugin turns on pluginMode so the declared biliMsgIds
                 // are honored (the pin gate requires pluginMode || wireNative).
                 headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName, "x-bili-plugin": "dsh" },
-                body: buildBody(turn.messages, sessionName),
+                body: buildBody(messages, sessionName),
                 signal: ctrl.signal,
             });
             const t = await res.text();
             assert.equal(res.status, 200, `turn failed: ${res.status} ${t.slice(0, 200)}`);
             captured.push(t);
+            anchor = parseReplyAnchor(t);
         }
     } finally {
         ctrl.abort();

@@ -45,6 +45,29 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
+// #9633: a warm resend must carry the identity channel — the <bili-anchor> the
+// server stamped onto the PREVIOUS reply (chat wire rides it on
+// choices[0].message.reasoning_content, #9470). A full-history resend without
+// it is refused against a non-empty ledger (bootstrap-hit 500). The anchor is
+// tracked per session; the first (bootstrap) turn has none and ships full.
+function parseReplyAnchor(text: string): string | null {
+    let j: { choices?: Array<{ message?: { reasoning_content?: string } }> };
+    try { j = JSON.parse(text); } catch { return null; }
+    const rc = j?.choices?.[0]?.message?.reasoning_content ?? "";
+    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(rc);
+    return m ? m[1]! : null;
+}
+
+function withEchoAnchor(history: unknown[], anchor: string): unknown[] {
+    const tag = `<bili-anchor rid="${anchor}"></bili-anchor>`;
+    const out = history.map((m) => ({ ...(m as Record<string, unknown>) }));
+    for (let i = out.length - 1; i >= 0; i--) {
+        const el = out[i] as { role?: string; content?: unknown };
+        if (el.role === "assistant") { el.content = String(el.content ?? "") + " " + tag; break; }
+    }
+    return out;
+}
+
 test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "egress-authority-pinned-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -91,13 +114,18 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
         srv = await startServer(opts);
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+        const anchors = new Map<string, string>();
         const post = async (
             sessionId: string,
             messages: unknown[],
             ids?: string[],
             opts?: { anonymous?: boolean },
         ): Promise<{ status: number; headers: Map<string, string>; body: string }> => {
-            const body: Record<string, unknown> = { model: MODEL, stream: false, messages };
+            // #9633: echo the anchor stamped on this session's previous reply so
+            // the warm resend carries the identity channel (first turn: none).
+            const anchor = anchors.get(sessionId);
+            const wireMessages = anchor === undefined ? messages : withEchoAnchor(messages, anchor);
+            const body: Record<string, unknown> = { model: MODEL, stream: false, messages: wireMessages };
             if (ids) body.biliMsgIds = ids;
             // anonymous: omit x-bili-plugin → the request is NOT pluginMode → no
             // msgid capability declared → an idless turn records under the
@@ -113,6 +141,8 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
                 signal: AbortSignal.timeout(30_000),
             });
             const text = await resp.text();
+            const newAnchor = parseReplyAnchor(text);
+            if (newAnchor !== null) anchors.set(sessionId, newAnchor);
             return { status: resp.status, headers: new Map([...resp.headers].map(([k, v]) => [k.toLowerCase(), v])), body: text };
         };
         const settle = async (sessionId: string): Promise<void> => {
