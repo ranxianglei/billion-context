@@ -29,9 +29,7 @@ function ops(a: number, b: number, flag: boolean, obj: { k: number }) {
   const pos = +a;
   const neg = -a;
   x++;
-  ++x;
   x--;
-  --x;
   const t = typeof x;
   const opt = obj?.k;
   return { cmp, logic, tern, key, pos, neg, t, opt };
@@ -101,6 +99,16 @@ test("unsupported prefix operator ~ is a violation", () => {
     violations.map((v) => [v.code, v.detail]),
     [["UNSUPPORTED_OPERATOR", "prefix operator ~"]],
   );
+});
+
+test("prefix ++/-- are violations (symbolic.ts does not translate them)", () => {
+  for (const op of ["++", "--"]) {
+    const violations = check(`function f(a: number) { let x = a; return ${op}x; }`);
+    assert.deepEqual(
+      violations.map((v) => [v.code, v.detail]),
+      [["UNSUPPORTED_OPERATOR", `prefix operator ${op}`]],
+    );
+  }
 });
 
 test("do-while is an unsupported statement violation", () => {

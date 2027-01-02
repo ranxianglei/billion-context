@@ -187,14 +187,14 @@ const BINARY_OPERATORS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.InKeyword,
 ]);
 
-/** Prefix unary operators symbolic.ts evalExpr handles: !, unary -/+ and
- * the ++/-- updates. typeof is a separate node kind (TypeOfExpression). */
+/** Prefix unary operators symbolic.ts evalExpr handles: ! and unary -/+.
+ * Prefix ++/-- are untranslated (symbolic.ts throws "unsupported translation:
+ * prefix PlusPlusToken") and therefore violations. typeof is a separate node
+ * kind (TypeOfExpression). */
 const PREFIX_OPERATORS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.ExclamationToken,
   ts.SyntaxKind.MinusToken,
   ts.SyntaxKind.PlusToken,
-  ts.SyntaxKind.PlusPlusToken,
-  ts.SyntaxKind.MinusMinusToken,
 ]);
 
 const POSTFIX_OPERATORS = new Set<ts.SyntaxKind>([
