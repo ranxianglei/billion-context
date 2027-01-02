@@ -548,6 +548,8 @@ test("wireMessagesLookAnthropic: anthropic shapes pass, OpenAI-tool shapes fall 
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: "hi" }, { role: "tool", content: "out" }]), false, "OpenAI tool role is not convertible");
     assert.equal(wireMessagesLookAnthropic([{ role: "assistant", content: "x", tool_calls: [{ id: "c", type: "function", function: { name: "f" } }] }]), false, "tool_calls cannot ride anthropicToCore");
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: "hi", tool_call_id: "c" }]), false);
+    assert.equal(wireMessagesLookAnthropic([{ role: "system", content: "sys" }, { role: "user", content: "hi" }]), false, "in-array system is OpenAI wire, not anthropic");
+    assert.equal(wireMessagesLookAnthropic([{ role: "developer", content: "sys" }, { role: "user", content: "hi" }]), false, "in-array developer is OpenAI wire, not anthropic");
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: 42 }]), false, "content must be string or array");
 });
 
@@ -583,6 +585,13 @@ test("#3433: lane rejects non-anthropic message shapes with 400, never half-conv
         ] });
         assert.equal(toolCalls.status, 400);
         assert.match((toolCalls.body as { error?: string }).error ?? "", /anthropic wire shape/);
+
+        const systemRole = await h.turn({ sinceSeq: 0, resync: true, messages: [
+            { role: "system", content: "sys" },
+            { role: "user", content: "hi" },
+        ] });
+        assert.equal(systemRole.status, 400);
+        assert.match((systemRole.body as { error?: string }).error ?? "", /anthropic wire shape/);
 
         // the rejections applied nothing — a valid anthropic seed still lands
         const seed = await h.turn({ sinceSeq: 0, resync: true, messages: [{ role: "user", content: "hello" }] });
