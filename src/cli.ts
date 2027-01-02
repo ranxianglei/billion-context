@@ -56,7 +56,7 @@ import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
 import { runMcpStdio } from "./mcp.js";
-import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
+import { PLUGIN_AGENTS, assertLaneSpecSupported, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
 import { applyProfileHome, materializeGitCopy, materializeVersionCopy, opencodeSlotDir, parseLaneSpec } from "./plugin-spec.js";
 import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
@@ -899,6 +899,8 @@ export async function main(): Promise<void> {
                 let spec: LaneInstallSpec | undefined;
                 if (pluginSpec !== undefined) {
                     const parsed = parseLaneSpec(pluginSpec);
+                    // #9989: refuse a PATH-BASED lane BEFORE materializing (clone/build side effects).
+                    if (parsed.kind !== "latest") assertLaneSpecSupported(pluginAgent!);
                     const log = (line: string) => console.log(line);
                     if (parsed.kind === "git") {
                         const m = await materializeGitCopy(pluginAgent!, parsed, { force: pluginForce, log });

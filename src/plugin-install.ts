@@ -2875,17 +2875,21 @@ export function isPluginAgent(value: string): value is PluginAgent {
     return (PLUGIN_AGENTS as readonly string[]).includes(value);
 }
 
-export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean; spec?: LaneInstallSpec } = {}): string {
-    if (opts.spec !== undefined) {
-        const supported: PluginAgent[] = ["opencode", "pi", "dsh"];
-        if (!supported.includes(agent)) {
-            throw new Error(
-                `${agent}: per-lane spec is not supported — this lane is PATH-BASED: it loads the dist/ of the ACTIVE global bili install (see #925), ` +
-                `so its version follows the global one. Change it with \`bili update [version]\` (published) or \`bili install <ref>\` (git). ` +
-                `Lanes with their own version channel: ${supported.join(", ")}.`,
-            );
-        }
+const LANE_SPEC_AGENTS: PluginAgent[] = ["opencode", "pi", "dsh"];
+
+/** #9989: refuse a per-lane spec on a PATH-BASED lane BEFORE any materialization side effects. */
+export function assertLaneSpecSupported(agent: PluginAgent): void {
+    if (!LANE_SPEC_AGENTS.includes(agent)) {
+        throw new Error(
+            `${agent}: per-lane spec is not supported — this lane is PATH-BASED: it loads the dist/ of the ACTIVE global bili install (see #925), ` +
+            `so its version follows the global one. Change it with \`bili update [version]\` (published) or \`bili install <ref>\` (git). ` +
+            `Lanes with their own version channel: ${LANE_SPEC_AGENTS.join(", ")}.`,
+        );
     }
+}
+
+export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean; spec?: LaneInstallSpec } = {}): string {
+    if (opts.spec !== undefined) assertLaneSpecSupported(agent);
     return agent === "pi" ? piInstall(opts.spec) : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall(opts.spec) : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true, opts.spec);
 }
 
