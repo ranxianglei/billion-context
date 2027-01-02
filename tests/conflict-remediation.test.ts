@@ -228,3 +228,55 @@ test("formatConflictSection: mixed orphan + suspected ledger keeps the existing 
     assert.ok(text.includes("confirm each named plugin"), text);
     assert.ok(text.endsWith(CONFLICT_DOCS_POINTER), text);
 });
+
+test("formatConflictSection: mixed native-compaction + identity-orphan ledger gets handled framing, not the [suspected] bucket or auto-compaction fix (#9888)", () => {
+    const now = Date.now();
+    const active: ConflictEvent[] = [
+        { at: now - 60_000, kind: "native-compaction", detail: "compaction_trigger item" },
+        { at: now - 30_000, kind: "identity-orphan", detail: "session orphaned to a fresh pfa-c911250bdddebd02 fork" },
+    ];
+    const activeText = formatConflictSection(active, now, "dsh").join("\n");
+    assert.ok(activeText.includes("bili-handled diagnostics"), activeText);
+    assert.ok(activeText.includes("already rebased onto"), activeText);
+    assert.ok(activeText.includes("identity-loss replays"), activeText);
+    assert.ok(activeText.includes("nothing to turn off"), activeText);
+    assert.ok(!activeText.includes("[suspected]"), activeText);
+    assert.ok(!activeText.includes("confirm each named plugin"), activeText);
+    assert.ok(!activeText.includes("disable"), activeText);
+    assert.ok(!activeText.includes("auto-compaction"), activeText);
+    assert.ok(!activeText.includes("Fix (dsh):"), activeText);
+    assert.ok(!activeText.endsWith(CONFLICT_DOCS_POINTER), activeText);
+
+    const stock: ConflictEvent[] = [
+        { at: now - 30 * DAY, kind: "native-compaction", detail: "compaction_trigger item" },
+        { at: now - 29 * DAY, kind: "identity-orphan", detail: "session orphaned to a fresh pfa-c911250bdddebd02 fork" },
+    ];
+    const stockText = formatConflictSection(stock, now, "dsh").join("\n");
+    assert.ok(stockText.includes("historical stock"), stockText);
+    assert.ok(stockText.includes("already rebased onto"), stockText);
+    assert.ok(stockText.includes("Clear this ledger"), stockText);
+    assert.ok(!stockText.includes("[suspected]"), stockText);
+    assert.ok(!stockText.includes("disable"), stockText);
+    assert.ok(!stockText.includes("auto-compaction"), stockText);
+    assert.ok(!stockText.includes("Fix (dsh):"), stockText);
+    assert.ok(!stockText.endsWith(CONFLICT_DOCS_POINTER), stockText);
+});
+
+test("formatConflictSection: negative rows keep [suspected] / Verify-Fix wording and neutral stand-down unchanged (#9888)", () => {
+    const now = Date.now();
+    const pureSuspected: ConflictEvent[] = [
+        { at: now - 60_000, kind: "third-party-plugin", detail: "name-only match: some-compressor [suspected]" },
+    ];
+    const suspectedText = formatConflictSection(pureSuspected, now, "dsh").join("\n");
+    assert.ok(suspectedText.includes("Every event above is [suspected]"), suspectedText);
+    assert.ok(suspectedText.includes("confirm each named plugin"), suspectedText);
+    assert.ok(!suspectedText.includes("Fix (dsh):"), suspectedText);
+
+    const neutral: ConflictEvent[] = [
+        { at: now - 60_000, kind: "third-party-plugin", detail: "dsh: billion-context-pi (native)" },
+    ];
+    const neutralText = formatConflictSection(neutral, now, "dsh").join("\n");
+    assert.ok(neutralText.includes("no second compressor is active"), neutralText);
+    assert.ok(!neutralText.includes("Fix (dsh):"), neutralText);
+    assert.ok(!neutralText.includes("[suspected]"), neutralText);
+});
