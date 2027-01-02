@@ -741,6 +741,12 @@ export interface CompressibleRange {
    *  / mergeRangesToThreshold; hand-built ranges without it fall back to the
    *  historical tokens*4 estimate for backwards compat. */
   chars?: number;
+  /** #10284: host-projected reasoning token mass (sum of thinkingTokens) inside
+   *  this range. Folding reclaims it, so the size/benefit gate counts it as
+   *  reclaimable mass ON TOP of visible chars (additive — pure visible text is
+   *  unchanged, preserving the CJK real-chars accounting #57/#70). Absent on
+   *  hand-built ranges and reasoning-free ranges. */
+  reasoningTokens?: number;
   toolPct: number;
   textPct: number;
   dangerous?: boolean;

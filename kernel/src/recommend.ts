@@ -35,7 +35,7 @@ import {
   isMessageLatestProtected,
   isMessageProtectedWithPairing,
 } from "./protected.js";
-import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { countMessageTokens, defaultCountTokens, thinkingTokenValue } from "./tokenize.js";
 import { computeIntegrityWithdrawalsWithCompensation } from "./turn-integrity.js";
 import { segmentGroups } from "./segment.js";
 import {
@@ -183,6 +183,7 @@ export function buildCompressibleRange(acc: {
   count: number;
   tokens: number;
   chars: number;
+  reasoningTokens?: number;
   toolCount: number;
   userMsgs: number;
   bridgeableGapBefore?: boolean;
@@ -201,6 +202,7 @@ export function buildCompressibleRange(acc: {
     textPct: 100 - toolPct,
     userMsgs: acc.userMsgs,
   };
+  if (acc.reasoningTokens) range.reasoningTokens = acc.reasoningTokens;
   if (acc.bridgeableGapBefore) range.bridgeableGapBefore = true;
   return range;
 }
@@ -244,6 +246,7 @@ export function buildCompressibleRanges(
     gapHard: boolean;
     tokens: number;
     chars: number;
+    reasoningTokens: number;
     isTool: boolean;
     isUser: boolean;
     index: number;
@@ -460,6 +463,7 @@ export function buildCompressibleRanges(
       gapHard: hardGapSinceCompressible,
       tokens: countMessageTokens(msg, countTokens),
       chars: (msg.text ?? "").length,
+      reasoningTokens: thinkingTokenValue(msg.thinkingTokens),
       isTool: isToolMessage(msg),
       isUser: msg.role === "user",
       index: msgIndex,
@@ -538,11 +542,13 @@ export function buildCompressibleRanges(
     const last = group[group.length - 1]!;
     let tokens = 0;
     let chars = 0;
+    let reasoningTokens = 0;
     let toolCount = 0;
     let userMsgs = 0;
     for (const info of group) {
       tokens += info.tokens;
       chars += info.chars;
+      reasoningTokens += info.reasoningTokens;
       if (info.isTool) toolCount++;
       if (info.isUser) userMsgs++;
     }
@@ -555,6 +561,7 @@ export function buildCompressibleRanges(
         count: group.length,
         tokens,
         chars,
+        reasoningTokens,
         toolCount,
         userMsgs,
         bridgeableGapBefore: first.gapBefore && !first.gapHard,
@@ -622,6 +629,8 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
     textPct: 100 - toolPct,
     userMsgs: batch.reduce((s, r) => s + (r.userMsgs ?? 0), 0),
   };
+  const reasoningTokens = batch.reduce((s, r) => s + (r.reasoningTokens ?? 0), 0);
+  if (reasoningTokens > 0) merged.reasoningTokens = reasoningTokens;
   if (first.startIndex !== undefined && last.endIndex !== undefined) {
     merged.startIndex = Math.min(...batch.map((r) => r.startIndex ?? Infinity));
     merged.endIndex = Math.max(...batch.map((r) => r.endIndex ?? -Infinity));
@@ -645,6 +654,19 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
  *  estimate only for hand-built ranges that predate the `chars` field. */
 function rangeChars(r: CompressibleRange): number {
   return r.chars ?? r.tokens * 4;
+}
+
+/** #10284: reclaimable mass for the size/benefit gate = visible chars PLUS the
+ *  reasoning sidecar (reasoningTokens*4). A reasoning-heavy range has little
+ *  visible text but a large reasoning payload that folding reclaims; gating on
+ *  visible chars alone made the recommender drop it (T1 effective 0) and the
+ *  nudge went silent while reasoning dominated the context. ADDITIVE so pure
+ *  visible text stays on the real-chars caliber (#57/#70 CJK accounting
+ *  unchanged). Same caliber as the apply-side gate and pendingByTier, so
+ *  recommend == apply (#847 invariant preserved). The displayed .chars field
+ *  stays visible-only (rangeChars). */
+function reclaimableChars(r: CompressibleRange): number {
+  return rangeChars(r) + (r.reasoningTokens ?? 0) * 4;
 }
 
 /** Merge adjacent ranges into batches that clear `minChars` of REAL text —
@@ -732,7 +754,7 @@ export function mergeRangesToThreshold(
       closeBatch();
     }
     batch.push(r);
-    batchChars += rangeChars(r);
+    batchChars += reclaimableChars(r);
     if (batchChars >= minChars) closeBatch();
   }
   if (batch.length > 0 && result.length > 0) {

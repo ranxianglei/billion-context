@@ -4,7 +4,7 @@ import { coveredRangesOf, prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
-import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { countMessageTokens, defaultCountTokens, thinkingTokenValue } from "./tokenize.js";
 import { validateConfig } from "./config.js";
 import {
   BoundaryNotFoundError,
@@ -617,7 +617,15 @@ function evaluateCompressRangeGate(ctx: {
     firstCountedSpec ??= spec;
     for (const id of resolution.resolved.messageIds) {
       const msg = messages.find((m) => m.id === id);
-      totalRangeChars += msg?.text?.length ?? 0;
+      // #10284: reclaimable mass = visible chars + reasoning sidecar
+      // (thinkingTokens*4). A reasoning-heavy message has a large reasoning
+      // payload but little visible text; the size floor must not reject it on
+      // visible chars alone. Additive keeps pure visible text on real chars
+      // (#57/#70 CJK unchanged); same caliber as pendingByTier /
+      // mergeRangesToThreshold (recommend == apply, #847 invariant preserved).
+      totalRangeChars += msg
+        ? (msg.text?.length ?? 0) + thinkingTokenValue(msg.thinkingTokens) * 4
+        : 0;
       if (!coveredIds.has(id)) allCountedCovered = false;
     }
   }
@@ -3101,9 +3109,17 @@ function pendingByTier(
     { pending: number; targetBlocks: CompressionBlock[] }
   > = {};
   const merged = recommendation?.recommendedRanges ?? [];
+  // #10284: the benefit floor measures RECLAIMABLE mass = visible chars PLUS
+  // the reasoning sidecar (reasoningTokens*4). A reasoning-heavy turn carries a
+  // large thinkingTokens payload but little visible text; `r.chars` (visible
+  // only) judged it sub-threshold and the nudge went silent while reasoning
+  // dominated the context (T1 effective 0 at usage 92–99%). Additive keeps pure
+  // visible text on the real-chars caliber (#57/#70 CJK accounting unchanged).
   const effective =
     minCompressRange > 0 && !hardOverflow
-      ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
+      ? merged.filter(
+          (r) => (r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4 >= minCompressRange,
+        )
       : merged;
   out[1] = {
     pending: effective.reduce((s, r) => s + r.tokens, 0),
