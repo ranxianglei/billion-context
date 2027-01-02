@@ -147,6 +147,16 @@ const numC = (t: Num): number | undefined => {
   return undefined;
 };
 
+/** JS String(number) for a compile-time constant (Number::toString):
+ *  negatives, decimals, -0 → "0", and the non-finite spellings. */
+function jsNumberToString(n: number): string {
+  if (Number.isNaN(n)) return "NaN";
+  if (n === Infinity) return "Infinity";
+  if (n === -Infinity) return "-Infinity";
+  if (Object.is(n, -0)) return "0";
+  return String(n);
+}
+
 function isNum(v: SymVal | undefined): v is { kind: "num"; t: Num } {
   return v !== undefined && v.kind === "num";
 }
@@ -521,30 +531,109 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
   // stability properties across turns need the function property, a fresh
   // hole per call would fake instability).
   const numStrMemo = new Map<number, { kind: "str"; t: Str }>();
-  const digitsOnly = (hole: Str): void => {
-    // String(number) holes must be digit strings (JS prints decimal digits;
-    // sign/point excluded for the integer-dominant counts we model). Without
-    // this, an uninterpreted __numstr could model as containing ANY substring
-    // and fake a contains() violation on every line embedding a count.
-    const zero = ctx.String.val("0"), nine = ctx.String.val("9");
-    const digits = ctx.app1("re.+", ctx.app2("re.range", zero, nine, "Bool"), "Bool");
-    ctx.pendingAsums.push(ctx.app2("str.in_re", hole, digits, "Bool"));
+  // String(number): JS Number::toString renders an optional leading '-', a
+  // decimal/exponent digit form, or the non-finite spellings NaN / Infinity.
+  // A digits-only constraint would reject valid renderings of negative and
+  // fractional numbers (#10122), so constrain to this SOUND superset instead
+  // (over-approximation: never excludes a real output).
+  const numStrShape = (hole: Str): void => {
+    const litRe = (s: string): Term => ctx.app1("str.to_re", ctx.String.val(s), "RegLan");
+    const cat = (...parts: Term[]): Term => parts.reduce((a, b) => ctx.app2("re.++", a, b, "RegLan"));
+    const alt = (...parts: Term[]): Term => parts.reduce((a, b) => ctx.app2("re.union", a, b, "RegLan"));
+    const digit = ctx.app2("re.range", ctx.String.val("0"), ctx.String.val("9"), "RegLan");
+    const digits = ctx.app1("re.+", digit, "RegLan");
+    const frac = cat(litRe("."), digits);
+    const exp = cat(litRe("e"), alt(litRe("+"), litRe("-")), digits);
+    const finite = cat(digits, ctx.app1("re.opt", frac, "RegLan"), ctx.app1("re.opt", exp, "RegLan"));
+    const sign = ctx.app1("re.opt", litRe("-"), "RegLan");
+    const shape = alt(litRe("NaN"), cat(sign, alt(litRe("Infinity"), finite)));
+    ctx.pendingAsums.push(ctx.app2("str.in_re", hole, shape, "Bool"));
   };
   const numToStringStrFor = (x: Num): { kind: "str"; t: Str } => {
+    const c = numC(x);
+    if (c !== undefined) return { kind: "str", t: strc(ctx, jsNumberToString(c)) };
     const key = x.hash();
     const hit = numStrMemo.get(key);
     if (hit) return hit;
     const hole = ctx.String.const("__numstr_" + numStrCounter++);
-    digitsOnly(hole);
+    numStrShape(hole);
     const v: { kind: "str"; t: Str } = { kind: "str", t: hole };
     numStrMemo.set(key, v);
     return v;
   };
   const numToStringStr = (st: RunState): { kind: "str"; t: Str } => {
     const hole = ctx.String.const("__numstr_" + numStrCounter++);
-    digitsOnly(hole);
-    pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 19))));
+    numStrShape(hole);
+    // JS Number::toString max length is 25 ("-0.0000049580805446329205").
+    pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 25))));
     return { kind: "str", t: hole };
+  };
+
+  // JS String() for values entering template interpolation / string
+  // concatenation. An operand carrying undefUnder/nullUnder presence tags
+  // renders "undefined" / "null" on those paths — the concrete scalar it
+  // was merged with must not leak through (`x: number|null` folded `${x}`
+  // to the number constant). Untagged values keep the #10122 rendering.
+  const nullishStringTags = (v: SymVal): { n?: Bool<"main">; u?: Bool<"main"> } => {
+    const u = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+    const n = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+    return u === undefined && n === undefined ? {} : { u, n };
+  };
+  const withNullishStringTags = (
+    base: SymVal,
+    tags: { n?: Bool<"main">; u?: Bool<"main"> },
+    st: RunState,
+    at: ts.Node,
+  ): SymVal => {
+    if (tags.u === undefined && tags.n === undefined) return base;
+    if (!isStr(base)) {
+      degrade(st, at, `string interpolation of tagged ${base.kind}`);
+      return { kind: "any" };
+    }
+    let out: { kind: "str"; t: Str } = base;
+    const wrap = (tag: Bool<"main"> | undefined, lit: string): void => {
+      if (tag === undefined) return;
+      const tc = constBool(tag);
+      if (tc === true) { out = { kind: "str", t: strc(ctx, lit) }; return; }
+      if (tc === false) return;
+      out = { kind: "str", t: ctx.If(tag, strc(ctx, lit), out.t) as Str };
+    };
+    wrap(tags.n, "null");
+    wrap(tags.u, "undefined");
+    return out;
+  };
+  const stringifyForConcat = (
+    v: SymVal,
+    st: RunState,
+    at: ts.Node,
+    opts?: { freshNumHole?: boolean },
+  ): SymVal => {
+    const tags = nullishStringTags(v);
+    const hasTags = tags.u !== undefined || tags.n !== undefined;
+    if (isNum(v)) {
+      const c = numC(v.t);
+      if (opts?.freshNumHole && c === undefined) {
+        // template interpolation keeps its fresh, length-bounded hole (#10122).
+        const hole = ctx.String.const("__numstr_" + numHoleCounter++);
+        numStrShape(hole);
+        pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 25))));
+        return withNullishStringTags({ kind: "str", t: hole }, tags, st, at);
+      }
+      return withNullishStringTags(numToStringStrFor(v.t), tags, st, at);
+    }
+    if (isStr(v)) return withNullishStringTags(v, tags, st, at);
+    if (isBool(v) && hasTags) {
+      const bc = boolConst.get(v.t);
+      const base: SymVal = bc !== undefined
+        ? { kind: "str", t: strc(ctx, bc ? "true" : "false") }
+        : { kind: "str", t: ctx.If(v.t, strc(ctx, "true"), strc(ctx, "false")) as Str };
+      return withNullishStringTags(base, tags, st, at);
+    }
+    if (hasTags) {
+      degrade(st, at, `string interpolation of tagged ${v.kind}`);
+      return { kind: "any" };
+    }
+    return v;
   };
 
   const decl = info.functions.get(fnName);
@@ -1646,15 +1735,10 @@ const mergeBranch = (
       const parts: SymVal[] = [{ kind: "str", t: ctx.String.val(expr.head.text) }];
       for (const span of expr.templateSpans) {
         let v = evalExpr(span.expression, frame, st, depth);
-        if (isNum(v)) {
-          // number→string interpolation: uninterpreted 1-8 digit string.
-          // Content-irrelevant for structural properties; replay lock still
-          // validates any witness end-to-end.
-          const hole = ctx.String.const("__numstr_" + numHoleCounter++);
-          digitsOnly(hole);
-          pushAsum(st, (ctx.ToReal(hole.length() as never) as Num).ge(num(ctx, 1)).and((ctx.ToReal(hole.length() as never) as Num).le(num(ctx, 8))));
-          v = { kind: "str", t: hole };
-        }
+        // number→string interpolation: fold constants per JS ToString;
+        // symbolic numbers get the sound number-string shape (#10122);
+        // nullish presence tags render "null"/"undefined".
+        v = stringifyForConcat(v, st, span.expression, { freshNumHole: true });
         parts.push(v);
         // the STATIC text following each hole is part of the string —
         // dropping it silently rewrites every template literal (bug found by
@@ -2150,8 +2234,12 @@ const mergeBranch = (
     if (isStr(l) && isStr(r)) {
       const lc = strConst.get(l.t), rc = strConst.get(r.t);
       if (op === ts.SyntaxKind.PlusToken) {
-        if (lc !== undefined && rc !== undefined) return { kind: "str", t: strc(ctx, lc + rc) };
-        return { kind: "str", t: l.t.concat(r.t) };
+        const lv = stringifyForConcat(l, st, at);
+        const rv = stringifyForConcat(r, st, at);
+        if (!isStr(lv) || !isStr(rv)) return { kind: "any" };
+        const lc2 = strConst.get(lv.t), rc2 = strConst.get(rv.t);
+        if (lc2 !== undefined && rc2 !== undefined) return { kind: "str", t: strc(ctx, lc2 + rc2) };
+        return { kind: "str", t: lv.t.concat(rv.t) };
       }
       if (lc !== undefined && rc !== undefined) {
         if (op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken) return { kind: "bool", t: bool(ctx, lc === rc) };
@@ -2167,12 +2255,16 @@ const mergeBranch = (
     // Mixed num/str `+` is JS string concatenation — route through the
     // memoized number→string rendering (same number always same string).
     if (op === ts.SyntaxKind.PlusToken && isNum(l) && isStr(r)) {
-      const ls = numToStringStrFor(l.t);
-      return { kind: "str", t: ls.t.concat(r.t) };
+      const ls = stringifyForConcat(l, st, at);
+      const rs = stringifyForConcat(r, st, at);
+      if (!isStr(ls) || !isStr(rs)) return { kind: "any" };
+      return { kind: "str", t: ls.t.concat(rs.t) };
     }
     if (op === ts.SyntaxKind.PlusToken && isStr(l) && isNum(r)) {
-      const rs = numToStringStrFor(r.t);
-      return { kind: "str", t: l.t.concat(rs.t) };
+      const ls = stringifyForConcat(l, st, at);
+      const rs = stringifyForConcat(r, st, at);
+      if (!isStr(ls) || !isStr(rs)) return { kind: "any" };
+      return { kind: "str", t: ls.t.concat(rs.t) };
     }
     // Mixed equality against null/undefined — TAGGED scalars must consult
     // their undefUnder/nullUnder tag first: the plain kind comparison below
@@ -2350,6 +2442,8 @@ const mergeBranch = (
     if (name === "Number" || name === "String") {
       const a0 = argVals[0];
       if (name === "String") {
+        const tags0 = a0 ? nullishStringTags(a0) : {};
+        if (a0 && (tags0.u !== undefined || tags0.n !== undefined)) return stringifyForConcat(a0, st, call);
         if (isStr(a0)) return a0;
         if (isNum(a0)) return numToStringStrFor(a0.t);
         return { kind: "any" };
