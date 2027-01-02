@@ -47,11 +47,12 @@ export type SymVal =
   | { kind: "num"; t: Num; undefUnder?: Bool<"main"> }
   | { kind: "bool"; t: Bool<"main">; undefUnder?: Bool<"main"> }
   | { kind: "str"; t: Str; undefUnder?: Bool<"main"> }
-  // nullUnder: set on obj/arr values that came out of a STRICT branch merge
-  // with null/undefined on the other arm — the value is the obj/arr only
-  // when nullUnder is FALSE (JS truthiness/field-access must respect it).
-  | { kind: "arr"; elems: SymVal[]; len: Num; nullUnder?: Bool<"main">; aliasEntries?: { entry: { fields: Map<string, SymVal> }; match: Bool<"main"> }[] }
-  | { kind: "obj"; fields: Map<string, SymVal>; symFields?: Map<Term, { g: Bool<"main">; v: SymVal }>; nullUnder?: Bool<"main">; presence?: Map<string, Bool<"main">> }
+  // nullUnder/undefUnder: set on obj/arr values that came out of a STRICT
+  // branch merge or conditional element read with null/undefined on the
+  // other arm — the value is the obj/arr only when that tag is FALSE (JS
+  // truthiness, field access and strict equality must respect both tags).
+  | { kind: "arr"; elems: SymVal[]; len: Num; nullUnder?: Bool<"main">; undefUnder?: Bool<"main">; aliasEntries?: { entry: { fields: Map<string, SymVal> }; match: Bool<"main"> }[] }
+  | { kind: "obj"; fields: Map<string, SymVal>; symFields?: Map<Term, { g: Bool<"main">; v: SymVal }>; nullUnder?: Bool<"main">; undefUnder?: Bool<"main">; presence?: Map<string, Bool<"main">> }
   | { kind: "fn"; node: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration; env: Frame }
   | { kind: "null" }
   | { kind: "undef" }
@@ -221,6 +222,18 @@ function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
   return truthyCore(ctx, v);
 }
 
+function combinedAbsence(ctx: Z3, v: SymVal): Bool<"main"> | undefined {
+  const nn = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+  const uu = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+  if (!nn) return uu;
+  if (!uu) return nn;
+  const nc = boolConst.get(nn), uc = boolConst.get(uu);
+  if (nc === false) return uu;
+  if (uc === false) return nn;
+  if (nc === true || uc === true) return bool(ctx, true);
+  return nn.or(uu);
+}
+
 function truthyCore(ctx: Z3, v: SymVal): Bool<"main"> | null {
   switch (v.kind) {
     case "bool": return v.t;
@@ -236,15 +249,10 @@ function truthyCore(ctx: Z3, v: SymVal): Bool<"main"> | null {
     }
     case "null":
     case "undef": return bool(ctx, false);
-    case "arr": {
-      const tag = (v as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (!tag) return bool(ctx, true); // arrays are truthy
-      const tc = boolConst.get(tag);
-      return tc === undefined ? tag.not() : bool(ctx, !tc);
-    }
+    case "arr":
     case "obj": {
-      const tag = (v as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (!tag) return bool(ctx, true);
+      const tag = combinedAbsence(ctx, v);
+      if (!tag) return bool(ctx, true); // arrays/objects are truthy
       const tc = boolConst.get(tag);
       return tc === undefined ? tag.not() : bool(ctx, !tc);
     }
@@ -633,15 +641,21 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     const nullish = b.kind === "null" || b.kind === "undef" ? b : a.kind === "null" || a.kind === "undef" ? a : null;
     if (objSide && nullish) {
       const aIsObj = a === objSide;
-      // value is the obj when nullUnder is false:
-      //   mergeValStrict(cond, obj, null) → nullUnder = ¬cond
-      //   mergeValStrict(cond, null, obj) → nullUnder = cond
+      // null and undefined arms keep SEPARATE tags: strict `=== undefined`
+      // must consult only the undefined arm, `=== null` only the null arm.
+      // The obj side is live under objLive, the nullish arm under its
+      // negation; existing tags are gated by objLive so chained merges keep
+      // the two tags mutually exclusive (obj|undefined then obj|null).
+      const objLive = aIsObj ? cond : notFold(cond);
       const side = aIsObj ? notFold(cond) : cond;
-      const prev = (objSide as { nullUnder?: Bool<"main"> }).nullUnder;
-      const tag = prev ? orFold(prev, side) : side;
+      const isNullTag = nullish.kind === "null";
+      const prevN = objSide.nullUnder ? andFold(objLive, objSide.nullUnder) : undefined;
+      const prevU = objSide.undefUnder ? andFold(objLive, objSide.undefUnder) : undefined;
+      const nTag = isNullTag ? (prevN ? orFold(prevN, side) : side) : prevN;
+      const uTag = isNullTag ? prevU : (prevU ? orFold(prevU, side) : side);
       return objSide.kind === "obj"
-        ? { kind: "obj", fields: objSide.fields, presence: objSide.presence, nullUnder: tag }
-        : { kind: "arr", elems: objSide.elems, len: objSide.len, nullUnder: tag };
+        ? { kind: "obj", fields: objSide.fields, presence: objSide.presence, ...(nTag ? { nullUnder: nTag } : {}), ...(uTag ? { undefUnder: uTag } : {}) }
+        : { kind: "arr", elems: objSide.elems, len: objSide.len, ...(nTag ? { nullUnder: nTag } : {}), ...(uTag ? { undefUnder: uTag } : {}) };
     }
     // SCALAR-vs-undef/null: TAG instead of drop. `rec[k]` fan reads are
     // ite(match, v, {undef}) — the undefined-ness IS the key-match guard
@@ -762,8 +776,20 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
           elems.push(mergeVal(cond, va, vb));
         }
         const la = numC(a.len), lb = numC(bb.len);
-        if (la !== undefined && la === lb) return { kind: "arr", elems, len: a.len }; // same length: keep const
-        return { kind: "arr", elems, len: ctx.If(cond, a.len, bb.len) };
+        const lenT = la !== undefined && la === lb ? a.len : ctx.If(cond, a.len, bb.len); // same length: keep const
+        let nullUnder: Bool<"main"> | undefined;
+        if (a.nullUnder || bb.nullUnder) {
+          const anT = a.nullUnder ? andFold(cond, a.nullUnder) : undefined;
+          const bnT = bb.nullUnder ? andFold(cond.not(), bb.nullUnder) : undefined;
+          nullUnder = orFold(anT ?? null, bnT ?? null) ?? undefined;
+        }
+        let undefUnder: Bool<"main"> | undefined;
+        if (a.undefUnder || bb.undefUnder) {
+          const auT = a.undefUnder ? andFold(cond, a.undefUnder) : undefined;
+          const buT = bb.undefUnder ? andFold(cond.not(), bb.undefUnder) : undefined;
+          undefUnder = orFold(auT ?? null, buT ?? null) ?? undefined;
+        }
+        return { kind: "arr", elems, len: lenT, ...(nullUnder ? { nullUnder } : {}), ...(undefUnder ? { undefUnder } : {}) };
       }
       case "obj": {
         const bb = b as Extract<SymVal, { kind: "obj" }>;
@@ -849,7 +875,13 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
           const buT = bu ? andFold(cond.not(), bu) : undefined;
           nullUnder = orFold(auT ?? null, buT ?? null) ?? undefined;
         }
-        return { kind: "obj", fields, ...(presence.size ? { presence } : {}), ...(symFields ? { symFields } : {}), ...(nullUnder ? { nullUnder } : {}) };
+        let undefUnder: Bool<"main"> | undefined;
+        if (a.undefUnder || bb.undefUnder) {
+          const auU = a.undefUnder ? andFold(cond, a.undefUnder) : undefined;
+          const buU = bb.undefUnder ? andFold(cond.not(), bb.undefUnder) : undefined;
+          undefUnder = orFold(auU ?? null, buU ?? null) ?? undefined;
+        }
+        return { kind: "obj", fields, ...(presence.size ? { presence } : {}), ...(symFields ? { symFields } : {}), ...(nullUnder ? { nullUnder } : {}), ...(undefUnder ? { undefUnder } : {}) };
       }
       default: {
         return { kind: "any" };
@@ -867,7 +899,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       case "str": return { kind: "str", t: ctx.If(cond, v.t, ctx.String.val("")) };
       case "num": return { kind: "num", t: ctx.If(cond, v.t, ctx.Real.val(0)) };
       case "bool": return { kind: "bool", t: ctx.If(cond, v.t, ctx.Bool.val(false)) };
-      case "obj": case "arr": return iteStrict(cond, v, { kind: "null" });
+      case "obj": case "arr": return iteStrict(cond, v, { kind: "undef" });
       default: return v;
     }
   };
@@ -981,8 +1013,16 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     return applyBinop(expr.operatorToken.kind, l, r, expr, st);
   };
 
-  const jsNullish = (a: SymVal, b: () => SymVal): SymVal =>
-    iteVal(a.kind === "null" || a.kind === "undef" ? bool(ctx, true) : bool(ctx, false), b(), a);
+  const jsNullish = (a: SymVal, b: () => SymVal): SymVal => {
+    if (a.kind === "obj" || a.kind === "arr") {
+      const absent = combinedAbsence(ctx, a);
+      if (absent) {
+        const stripped = { ...a, nullUnder: undefined, undefUnder: undefined } as SymVal;
+        return iteStrict(absent, b(), stripped);
+      }
+    }
+    return iteVal(a.kind === "null" || a.kind === "undef" ? bool(ctx, true) : bool(ctx, false), b(), a);
+  };
 
   /* ---------------- statements ---------------- */
 
@@ -1610,7 +1650,7 @@ const mergeBranch = (
     }
     if (ts.isTypeOfExpression(expr)) {
       const v = evalExpr(expr.expression, frame, st, depth);
-      const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
+      const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : (v.kind === "obj" || v.kind === "arr") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
       const base = v.kind === "str" ? "string" : v.kind === "num" ? "number" : v.kind === "bool" ? "boolean"
         : v.kind === "obj" || v.kind === "null" || v.kind === "arr" ? "object"
         : v.kind === "fn" ? "function" : "undefined";
@@ -1791,7 +1831,7 @@ const mergeBranch = (
           // when the index equals it — `in` must not report a deleted key.
           const presence = base.presence ? new Map(base.presence) : new Map<string, Bool<"main">>();
           for (const key of [...fields.keys()]) {
-            fields.set(key, iteVal(idx.t.eq(ctx.String.val(key)), { kind: "undef" }, fields.get(key)!));
+            fields.set(key, iteStrict(idx.t.eq(ctx.String.val(key)), { kind: "undef" }, fields.get(key)!));
             const g = andFold(presence.get(key), notFold(idx.t.eq(ctx.String.val(key))));
             if (g !== undefined) presence.set(key, g);
           }
@@ -1870,6 +1910,14 @@ const mergeBranch = (
   };
 
   const member = (obj: SymVal, name: string, at: ts.Node, st: RunState): SymVal => {
+    if (isArr(obj) || isObj(obj)) {
+      const absent = combinedAbsence(ctx, obj);
+      if (absent) {
+        const raw = member({ ...obj, nullUnder: undefined, undefUnder: undefined } as SymVal, name, at, st);
+        if (raw.kind === "any") return raw;
+        return iteStrict(notFold(absent), raw, { kind: "undef" });
+      }
+    }
     if (isArr(obj)) {
       if (name === "length") return { kind: "num", t: obj.len };
       return { kind: "any" }; // methods are handled at call sites
@@ -1883,14 +1931,6 @@ const mergeBranch = (
       return { kind: "any" };
     }
     if (isObj(obj)) {
-      // A merged-away object (nullUnder) must not hand out its surviving
-      // side's fields unconditionally — gate every read by ¬nullUnder.
-      const nu = (obj as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (nu) {
-        const raw = member({ ...obj, nullUnder: undefined } as SymVal, name, at, st);
-        if (raw.kind === "any") return raw;
-        return iteVal(nu.not()!, raw, { kind: "undef" });
-      }
       // Map/Set .size (property, not method)
       if (name === "size" && (obj.fields.has("__map_entries") || obj.fields.has("__set_values"))) {
         const e = obj.fields.get("__map_entries") ?? obj.fields.get("__set_values");
@@ -1908,6 +1948,14 @@ const mergeBranch = (
 
 
   const elementAccess = (obj: SymVal, idx: SymVal, at: ts.Node, st: RunState): SymVal => {
+    if (isArr(obj) || isObj(obj)) {
+      const absent = combinedAbsence(ctx, obj);
+      if (absent) {
+        const raw = elementAccess({ ...obj, nullUnder: undefined, undefUnder: undefined } as SymVal, idx, at, st);
+        if (raw.kind === "any") return raw;
+        return iteStrict(notFold(absent), raw, { kind: "undef" });
+      }
+    }
     if (isArr(obj) && isNum(idx)) {
       const ic = numC(idx.t);
       if (ic !== undefined && Number.isInteger(ic)) {
@@ -1917,7 +1965,7 @@ const mergeBranch = (
       // Chain of If(idx == k, elems[k]) for k < N.
       let acc: SymVal = { kind: "undef" };
       for (let k = obj.elems.length - 1; k >= 0; k--) {
-        acc = iteVal(numEq(ctx, idx.t, num(ctx, k)), obj.elems[k], acc);
+        acc = iteStrict(numEq(ctx, idx.t, num(ctx, k)), obj.elems[k], acc);
       }
       return acc;
     }
@@ -2038,9 +2086,9 @@ const mergeBranch = (
       const base = evalExpr(target.expression, frame, st, depth);
       const idx = evalExpr(target.argumentExpression, frame, st, depth);
       if (isArr(base) && isNum(idx)) {
-        const elems = base.elems.map((e, k) => iteVal(numEq(ctx, idx.t, num(ctx, k)), value, e));
+        const elems = base.elems.map((e, k) => iteStrict(numEq(ctx, idx.t, num(ctx, k)), value, e));
         if (base.elems.length < N) {
-          elems.push(iteVal(numEq(ctx, idx.t, num(ctx, base.elems.length)), value, { kind: "undef" }));
+          elems.push(iteStrict(numEq(ctx, idx.t, num(ctx, base.elems.length)), value, { kind: "undef" }));
         }
         // a[i] = v with i ≥ len grows the array to i+1
         const grown = iteVal(idx.t.gt(base.len), { kind: "num", t: idx.t.add(num(ctx, 1)) }, { kind: "num", t: base.len });
@@ -2061,7 +2109,7 @@ const mergeBranch = (
           p?.delete(idxC);
         } else {
           for (const key of [...fields.keys()]) {
-            fields.set(key, iteVal(strEqF(ctx, idx.t, ctx.String.val(key)), value, fields.get(key)!));
+            fields.set(key, iteStrict(strEqF(ctx, idx.t, ctx.String.val(key)), value, fields.get(key)!));
           }
           symFields = new Map(base.symFields ?? []);
           // same key-TERM: the new write replaces it (last write wins for
@@ -2203,14 +2251,27 @@ const mergeBranch = (
       const taggedSide = scalar ?? objSide;
       const other = taggedSide === l ? r : l;
       if (taggedSide && (other.kind === "undef" || other.kind === "null")) {
-        const uu = (taggedSide as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }).undefUnder
-          ?? (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
-        if (uu) {
-          const kindMatch = other.kind === "undef" ? (taggedSide as { undefUnder?: unknown }).undefUnder !== undefined : (taggedSide as { nullUnder?: unknown }).nullUnder !== undefined;
+        const vu = (taggedSide as { undefUnder?: Bool<"main"> }).undefUnder;
+        const vn = (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
+        if (vu || vn) {
+          const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+          let tag: Bool<"main"> | undefined;
+          if (loose) tag = orFold(vu, vn);
+          else if (objSide) {
+            // Select the tag matching the literal's kind; a missing selected tag
+            // or coexisting tags leave the strict compare undecidable for obj/arr.
+            const want = other.kind === "null" ? vn : vu;
+            if (!want || (vu && vn)) {
+              degrade(st, at, "ambiguous obj/arr nullish strict equality");
+              return { kind: "any" };
+            }
+            tag = want;
+          } else tag = other.kind === "null" ? vn : vu;
+          const result = tag ?? bool(ctx, false);
           if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
-            return { kind: "bool", t: kindMatch ? uu : bool(ctx, false) };
+            return { kind: "bool", t: result };
           }
-          return { kind: "bool", t: kindMatch ? notFold(uu) : bool(ctx, true) };
+          return { kind: "bool", t: notFold(result) };
         }
       }
     }
@@ -2324,7 +2385,7 @@ const mergeBranch = (
         // the whole optional chain short-circuits to undefined
         if (r0.kind === "undef" || r0.kind === "null") return { kind: "undef" };
         if (isObj(r0)) {
-          if ((r0 as { nullUnder?: unknown }).nullUnder) return { kind: "undef" };
+          if (combinedAbsence(ctx, r0)) return { kind: "undef" };
           const mv = r0.fields.get(calleeExpr.name.text);
           if (mv === undefined || mv.kind === "undef" || mv.kind === "null") return { kind: "undef" };
         }
@@ -2504,7 +2565,7 @@ const mergeBranch = (
     let out = innerState.ret;
     for (let i = innerState.pendingRets.length - 1; i >= 0; i--) {
       const pr = innerState.pendingRets[i]!;
-      out = out === null ? iteVal(pr.cond, pr.val, { kind: "undef" }) : iteVal(pr.cond, pr.val, out);
+      out = out === null ? iteStrict(pr.cond, pr.val, { kind: "undef" }) : iteStrict(pr.cond, pr.val, out);
     }
     return out ?? { kind: "undef" };
     } finally {
@@ -2528,7 +2589,7 @@ const mergeBranch = (
         if (!aelist || aelist.length === 0) return retv;
         for (const ae of aelist) {
           const cur = ae.entry.fields.get("value");
-          ae.entry.fields.set("value", iteVal(ae.match, next, cur ?? { kind: "undef" }));
+          ae.entry.fields.set("value", iteStrict(ae.match, next, cur ?? { kind: "undef" }));
         }
         return retv;
       };
@@ -2785,12 +2846,12 @@ const mergeBranch = (
                       const pushSlotLeaf = (e: SymVal, k: number): SymVal => {
                         const g = numEq(ctx, cur.len, num(ctx, k));
                         if (e.kind === "undef" || e.kind === "null") return guardedNeutral(g, v);
-                        return iteVal(g, v, e);
+                        return iteStrict(g, v, e);
                       };
                       const elems = cur.elems.map((e, k) => pushSlotLeaf(e, k));
                       elems.push(guardedNeutral(numEq(ctx, cur.len, num(ctx, cur.elems.length)), v));
                       const pushed: SymVal = { kind: "arr", elems, len: cur.len.add(num(ctx, 1)) };
-                      frame.vars.set(leaf.name, iteVal(leaf.cond, pushed, cur));
+                      frame.vars.set(leaf.name, iteStrict(leaf.cond, pushed, cur));
                     }
                   }
                   return v;
@@ -2807,7 +2868,7 @@ const mergeBranch = (
           const pushSlot = (e: SymVal, k: number, lenT: Num, arr: { elems: SymVal[] } | SymVal[]): SymVal => {
             const g = numEq(ctx, lenT, num(ctx, k));
             if (e.kind === "undef" || e.kind === "null") return guardedNeutral(g, v);
-            return iteVal(g, v, e);
+            return iteStrict(g, v, e);
           };
           if (recv.elems.length < N) {
             const elems = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
@@ -2841,7 +2902,7 @@ const mergeBranch = (
           const M = recv.elems.length - 1;
           const elems: SymVal[] = [];
           for (let j = 0; j < M; j++) {
-            elems.push(iteVal(iT.gt(num(ctx, j)), recv.elems[j]!, iteVal(recv.len.gt(num(ctx, j + 1)), recv.elems[j + 1]!, { kind: "undef" })));
+            elems.push(iteStrict(iT.gt(num(ctx, j)), recv.elems[j]!, iteStrict(recv.len.gt(num(ctx, j + 1)), recv.elems[j + 1]!, { kind: "undef" })));
           }
           const newLen = ctx.If(recv.len.gt(iT), recv.len.sub(num(ctx, 1)), recv.len);
           const removed: SymVal = { kind: "arr", elems: [guardedNeutral(recv.len.gt(iT), recv.elems[0] ?? { kind: "undef" })], len: ctx.If(recv.len.gt(iT), num(ctx, 1), num(ctx, 0)) };
@@ -2873,7 +2934,7 @@ const mergeBranch = (
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "map without function literal"); return { kind: "any" }; }
           const elems = recv.elems.map((e, k) => {
-            const guarded = iteVal(recv.len.gt(num(ctx, k)), e, { kind: "undef" });
+            const guarded = iteStrict(recv.len.gt(num(ctx, k)), e, { kind: "undef" });
             const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
             return r;
           });
@@ -2885,7 +2946,7 @@ const mergeBranch = (
           // Unrolled two-pass: keep-slot[j] via counting.
           const keep: Bool<"main">[] = recv.elems.map((e, k) => {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, e, { kind: "undef" });
+            const guarded = iteStrict(g, e, { kind: "undef" });
             const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
             const t = truthy(ctx, r);
             if (!t) return g.not(); // out-of-length slots never keep
@@ -2898,7 +2959,7 @@ const mergeBranch = (
             for (let k = recv.elems.length - 1; k >= 0; k--) {
               const before = countTrueBelow(keep, k);
               const cond = keep[k]!.and(before.eq(num(ctx, j)));
-              pick = iteVal(cond, recv.elems[k], pick);
+              pick = iteStrict(cond, recv.elems[k], pick);
             }
             outElems.push(pick);
           }
@@ -2912,7 +2973,7 @@ const mergeBranch = (
           let acc = bool(ctx, m === "every");
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
+            const guarded = iteStrict(g, recv.elems[k], { kind: "undef" });
             const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
             if (!r) { degrade(st, at, `${m} callback degraded`); return { kind: "any" }; }
             const effective = g.and(r);
@@ -2931,10 +2992,10 @@ const mergeBranch = (
           let acc: SymVal = { kind: "undef" };
           for (let k = recv.elems.length - 1; k >= 0; k--) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
+            const guarded = iteStrict(g, recv.elems[k], { kind: "undef" });
             const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
             if (!r) { degrade(st, at, "find callback degraded"); return { kind: "any" }; }
-            acc = iteVal(g.and(r), recv.elems[k], acc);
+            acc = iteStrict(g.and(r), recv.elems[k], acc);
           }
           return acc;
         }
@@ -2944,7 +3005,7 @@ const mergeBranch = (
           let acc: Num = num(ctx, -1);
           for (let k = recv.elems.length - 1; k >= 0; k--) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
+            const guarded = iteStrict(g, recv.elems[k], { kind: "undef" });
             const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
             if (!r) { degrade(st, at, "findIndex callback degraded"); return { kind: "any" }; }
             acc = ctx.If(g.and(r), num(ctx, k), acc);
@@ -2988,7 +3049,7 @@ const mergeBranch = (
             let slot: SymVal = { kind: "undef" };
             for (let i = 0; i < n; i++) {
               const hit = numEq(ctx, ranks[i]!, num(ctx, k)).and(real(i));
-              slot = iteVal(hit, recv.elems[i]!, slot);
+              slot = iteStrict(hit, recv.elems[i]!, slot);
             }
             elems.push(slot);
           }
@@ -2999,7 +3060,7 @@ const mergeBranch = (
           if (!cbNode(cb)) { degrade(st, at, "forEach without function literal"); return { kind: "any" }; }
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
+            const guarded = iteStrict(g, recv.elems[k], { kind: "undef" });
             invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
           }
           return { kind: "undef" };
@@ -3014,7 +3075,7 @@ const mergeBranch = (
             const srcIdx = start.add(num(ctx, j));
             let pick: SymVal = { kind: "undef" };
             for (let k = recv.elems.length - 1; k >= 0; k--) {
-              pick = iteVal(numEq(ctx, srcIdx, num(ctx, k)).and(end.gt(num(ctx, j))), recv.elems[k], pick);
+              pick = iteStrict(numEq(ctx, srcIdx, num(ctx, k)).and(end.gt(num(ctx, j))), recv.elems[k], pick);
             }
             elems.push(pick);
           }
@@ -3026,7 +3087,7 @@ const mergeBranch = (
           const elems = [...recv.elems];
           if (other) {
             for (let k = 0; k < other.elems.length; k++) {
-              elems.push(iteVal(other.len.gt(num(ctx, k)), other.elems[k], { kind: "undef" }));
+              elems.push(iteStrict(other.len.gt(num(ctx, k)), other.elems[k], { kind: "undef" }));
             }
           }
           return { kind: "arr", elems, len: other ? recv.len.add(other.len) : recv.len };
@@ -3358,7 +3419,7 @@ const mergeBranch = (
     let ret: SymVal | null = innerState.ret;
     for (let i = innerState.pendingRets.length - 1; i >= 0; i--) {
       const pr = innerState.pendingRets[i]!;
-      ret = ret === null ? iteVal(pr.cond, pr.val, { kind: "undef" }) : iteVal(pr.cond, pr.val, ret);
+      ret = ret === null ? iteStrict(pr.cond, pr.val, { kind: "undef" }) : iteStrict(pr.cond, pr.val, ret);
     }
     // Shared-binding write-back: closures mutate captured vars (let cells).
     // Propagate changed values back to the DECLARING frame. Sound when the
@@ -3432,9 +3493,9 @@ const mergeBranch = (
       case "get": {
         const keyOf = (e: SymVal): SymVal => {
           if (!isObj(e)) return { kind: "undef" };
-          const nu = e.nullUnder;
+          const nu = combinedAbsence(ctx, e);
           if (!nu) return e.fields.get("key") ?? { kind: "undef" };
-          return iteVal(nu.not(), e.fields.get("key") ?? { kind: "undef" }, { kind: "undef" });
+          return iteStrict(notFold(nu), e.fields.get("key") ?? { kind: "undef" }, { kind: "undef" });
         };
         const eqs = entriesArr.elems.map((e) => (isObj(e) ? valEq(keyOf(e), args[0]) : null));
         if (eqs.some((e) => e === null)) return { kind: "any" };
@@ -3450,14 +3511,15 @@ const mergeBranch = (
         // exactly the same guard.
         const aliasEntries: { entry: { fields: Map<string, SymVal> }; match: Bool<"main"> }[] = [];
         const accNull = (v: SymVal): Bool<"main"> | undefined => (v.kind === "arr" || v.kind === "obj")
-          ? (v as { nullUnder?: Bool<"main"> }).nullUnder
+          ? combinedAbsence(ctx, v)
           : (v.kind === "num" || v.kind === "str" || v.kind === "bool")
             ? (v as { undefUnder?: Bool<"main"> }).undefUnder
             : undefined;
         for (let k = eqs.length - 1; k >= 0; k--) {
           const slotVal = entriesArr.elems[k];
           const gotRaw: SymVal = isObj(slotVal) ? slotVal.fields.get("value") ?? { kind: "undef" } : { kind: "undef" };
-          const got: SymVal = isObj(slotVal) && slotVal.nullUnder ? iteVal(slotVal.nullUnder.not(), gotRaw, { kind: "undef" }) : gotRaw;
+          const slotAbsent = isObj(slotVal) ? combinedAbsence(ctx, slotVal) : undefined;
+          const got: SymVal = slotAbsent ? iteStrict(notFold(slotAbsent), gotRaw, { kind: "undef" }) : gotRaw;
           const live = entriesArr.len.gt(num(ctx, k)).and(eqs[k]!);
           if (isArr(got)) aliasEntries.push({ entry: { fields: (slotVal as { fields: Map<string, SymVal> }).fields }, match: live });
           // exact acc-chain nullness: result is nullish iff THIS slot did
@@ -3473,9 +3535,9 @@ const mergeBranch = (
             // post.get(i2)-returns-msg1 phantom (view-latch Q2).
             const mergedV = iteStrict(live, got, acc);
             acc = isArr(mergedV) && isArr(got)
-              ? { kind: "arr", elems: (mergedV as { elems: SymVal[] }).elems, len: (mergedV as { len: Term }).len, nullUnder: chainNull }
+              ? { kind: "arr", elems: (mergedV as { elems: SymVal[] }).elems, len: (mergedV as { len: Term }).len, undefUnder: chainNull }
               : isObj(mergedV) && isObj(got)
-                ? { kind: "obj", fields: (mergedV as { fields: Map<string, SymVal> }).fields, presence: (mergedV as { presence?: Map<string, Bool<"main">> }).presence, nullUnder: chainNull, ...((mergedV as { symFields?: unknown }).symFields ? { symFields: (mergedV as { symFields: Map<Term, { g: Bool<"main">; v: SymVal }> }).symFields } : {}) }
+                ? { kind: "obj", fields: (mergedV as { fields: Map<string, SymVal> }).fields, presence: (mergedV as { presence?: Map<string, Bool<"main">> }).presence, undefUnder: chainNull, ...((mergedV as { symFields?: unknown }).symFields ? { symFields: (mergedV as { symFields: Map<Term, { g: Bool<"main">; v: SymVal }> }).symFields } : {}) }
                 : (mergedV.kind === "num" || mergedV.kind === "str" || mergedV.kind === "bool")
                   ? { ...(mergedV as Extract<SymVal, { kind: "num" | "str" | "bool" }>), undefUnder: chainNull }
                   : mergedV;
@@ -3528,8 +3590,7 @@ const mergeBranch = (
           // unreachable keys). Tag with nullUnder instead: reads through
           // member()/truthy() are gated, exists-checks see undef -> false.
           const tailGuard = numEq(ctx, entriesArr.len, num(ctx, entriesArr.elems.length));
-          if (isObj(entry)) slotElems.push({ kind: "obj", fields: entry.fields, nullUnder: notFold(tailGuard) });
-          else slotElems.push(iteVal(tailGuard, entry, { kind: "undef" }));
+          slotElems.push(iteStrict(tailGuard, entry, { kind: "undef" }));
         } else {
           degrade(st, at, "map/set add beyond bounded slots");
         }
@@ -3653,7 +3714,7 @@ const mergeBranch = (
   let finalRet = st.ret;
   for (let i = st.pendingRets.length - 1; i >= 0; i--) {
     const pr = st.pendingRets[i]!;
-    finalRet = finalRet === null ? iteVal(pr.cond, pr.val, { kind: "undef" }) : iteVal(pr.cond, pr.val, finalRet);
+    finalRet = finalRet === null ? iteStrict(pr.cond, pr.val, { kind: "undef" }) : iteStrict(pr.cond, pr.val, finalRet);
   }
   return {
     exec: () => ({
