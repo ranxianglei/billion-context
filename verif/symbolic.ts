@@ -345,7 +345,12 @@ function loadModule(file: string): { sf: ts.SourceFile; info: ModuleInfo } {
     if (ts.isFunctionDeclaration(node) && node.name) {
       info.functions.set(node.name.text, node);
     }
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    const atModuleScope = (n: ts.Node): boolean =>
+      ts.isVariableDeclaration(n) &&
+      ts.isVariableDeclarationList(n.parent) &&
+      ts.isVariableStatement(n.parent.parent) &&
+      ts.isSourceFile(n.parent.parent.parent);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && atModuleScope(node)) {
       const i = node.initializer;
       if (ts.isNumericLiteral(i)) info.numbers.set(node.name.text, Number(i.text));
       else if (ts.isStringLiteral(i)) info.strings.set(node.name.text, i.text);
