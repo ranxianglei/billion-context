@@ -207,3 +207,38 @@ test("steady state: an unchanged stamped row carries its stored values forward w
         assert.equal(Buffer.isBuffer(row.summary_bytes) ? row.summary_bytes.toString("utf8") : String(row.summary_bytes), SUMMARY_TEXT, "stored inline bytes carried forward");
     } finally { close(); }
 });
+
+test("re-ingest checks inline presence without returning stored summaries to JS", () => {
+    const { store, db, close } = openStore();
+    try {
+        const input = ingestInput("sess-presence", []);
+        input.blocks = Array.from({ length: 7 }, (_, ord) => ({ ...blockRow([]), ord, blockId: "blk" + ord }));
+        assert.ok(store.ingestSession(input));
+        db.prepare(`UPDATE blocks SET summary_bytes = CASE ord
+            WHEN 0 THEN NULL WHEN 1 THEN X'' WHEN 2 THEN CAST(summary_bytes AS BLOB)
+            WHEN 3 THEN '' WHEN 4 THEN summary_bytes WHEN 5 THEN 0 WHEN 6 THEN 1.5 END`).run();
+
+        const expected = db.prepare("SELECT COALESCE(summary_bytes, ?) AS value FROM blocks ORDER BY ord").all(SUMMARY_TEXT);
+        let compared = 0;
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+            const stmt = prepare(sql);
+            if (!sql.includes("FROM blocks") || !sql.includes("summary_hash")) return stmt;
+            const all = stmt.all.bind(stmt);
+            stmt.all = (...params) => {
+                const rows = all(...params);
+                for (const row of rows as Record<string, unknown>[]) {
+                    compared++;
+                    assert.ok(!Object.values(row).some((v) => ArrayBuffer.isView(v) || v === SUMMARY_TEXT),
+                        "the comparison read must not materialize inline BLOB or TEXT");
+                }
+                return rows;
+            };
+            return stmt;
+        };
+        assert.ok(store.ingestSession(input));
+        assert.equal(compared, input.blocks.length);
+        const stored = prepare("SELECT summary_bytes AS value FROM blocks ORDER BY ord").all();
+        assert.deepEqual(stored, expected, "only NULL needs a backfill, including on a non-STRICT SQLite table");
+    } finally { close(); }
+});
