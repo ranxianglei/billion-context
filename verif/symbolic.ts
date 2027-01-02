@@ -1909,15 +1909,23 @@ const mergeBranch = (
 
   const elementAccess = (obj: SymVal, idx: SymVal, at: ts.Node, st: RunState): SymVal => {
     if (isArr(obj) && isNum(idx)) {
+      const lenC = numC(obj.len);
+      const slotCeil = lenC !== undefined ? Math.min(obj.elems.length, Math.max(0, Math.ceil(lenC))) : obj.elems.length;
       const ic = numC(idx.t);
       if (ic !== undefined && Number.isInteger(ic)) {
-        const rv = ic >= 0 && ic < obj.elems.length ? obj.elems[ic]! : { kind: "undef" as const };
-        return rv;
+        if (ic < 0 || ic >= slotCeil) return { kind: "undef" as const };
+        if (lenC !== undefined) return obj.elems[ic]!;
+        // Symbolic logical length: the slot only exists while ic < len.
+        // Keep the maybe-undefined tag instead of dropping it via iteVal.
+        const inLen = numGt(ctx, obj.len, num(ctx, ic))!;
+        return iteStrict(inLen, obj.elems[ic]!, { kind: "undef" as const });
       }
-      // Chain of If(idx == k, elems[k]) for k < N.
+      // Chain of If(idx == k, elems[k]) for k < N, bounded by the logical length.
       let acc: SymVal = { kind: "undef" };
-      for (let k = obj.elems.length - 1; k >= 0; k--) {
-        acc = iteVal(numEq(ctx, idx.t, num(ctx, k)), obj.elems[k], acc);
+      for (let k = slotCeil - 1; k >= 0; k--) {
+        const eqK = numEq(ctx, idx.t, num(ctx, k));
+        const guard = lenC !== undefined ? eqK : andFold(eqK, numGt(ctx, obj.len, num(ctx, k)) ?? undefined)!;
+        acc = iteVal(guard, obj.elems[k], acc);
       }
       return acc;
     }
