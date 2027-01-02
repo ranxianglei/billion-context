@@ -75,6 +75,12 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // tests/protocol-guard.test.ts + the issue2709/6880/5686 declared lanes.
     "x-deepseek-harness-compact",
     "x-deepseek-harness-session-id",
+    // DSH DeepSeek adapter (dsh-llm-deepseek) stamps x-deepseek-harness-user-id
+    // on EVERY provider request - the per-installation anonymous id. The client
+    // cannot drop it, so the guard must tolerate it: without this entry every
+    // dsh model request 400s under egress-on (Non-protocol header(s) rejected:
+    // x-deepseek-harness-user-id). Exact name only, no prefix tolerance.
+    "x-deepseek-harness-user-id",
     // --- client-provided conversation identity ladder (src/session-id.ts) ---
     "x-session-id",
     "x-session-affinity",
