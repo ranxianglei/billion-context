@@ -40,6 +40,8 @@ type ViolationCode =
   | "UNKNOWN_METHOD"
   | "DYNAMIC_REGEX"
   | "REGEX_STATEFUL"
+  | "UNSUPPORTED_OPERATOR"
+  | "UNSUPPORTED_STMT"
   | "EXCLUDED_FUNCTION";
 
 interface Violation {
@@ -157,6 +159,79 @@ const REFLECTION_ROOTS = new Set(["Proxy", "Reflect", "WeakMap", "WeakSet", "Sym
 
 const STATEFUL_REGEX_FLAGS = new Set(["g", "y"]);
 
+/** Binary operators verif/symbolic.ts actually translates (evalBinary /
+ * applyBinop). `=`/`+=`/`-=` route through writeLValue; `*=`/`/=`/`%=` are
+ * NOT handled there (applyBinop falls through to any/degrade), so they stay
+ * out until modeled. Everything else (instanceof, **, bitwise, comma,
+ * logical assignment) is unsupported. */
+const BINARY_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.InKeyword,
+]);
+
+/** Prefix unary operators symbolic.ts evalExpr handles: !, unary -/+ and
+ * the ++/-- updates. typeof is a separate node kind (TypeOfExpression). */
+const PREFIX_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ExclamationToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.PlusPlusToken,
+  ts.SyntaxKind.MinusMinusToken,
+]);
+
+const POSTFIX_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.PlusPlusToken,
+  ts.SyntaxKind.MinusMinusToken,
+]);
+
+/** Optional chaining is modeled by symbolic.ts (evalCall questionDotToken
+ * short-circuit; member reads of nullish yield undefined). */
+const OPTIONAL_CHAIN_TOKENS = new Set<ts.SyntaxKind>([ts.SyntaxKind.QuestionDotToken]);
+
+/** Statements verif/symbolic.ts translates: execStmt's arms plus the
+ * module-level declarations loadModule understands. DoStatement has no arm
+ * in execStmt (falls to bad() -> TranslationUnsupported) and is rejected. */
+const SUPPORTED_STATEMENTS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.Block,
+  ts.SyntaxKind.VariableStatement,
+  ts.SyntaxKind.ExpressionStatement,
+  ts.SyntaxKind.ReturnStatement,
+  ts.SyntaxKind.ThrowStatement,
+  ts.SyntaxKind.IfStatement,
+  ts.SyntaxKind.ForStatement,
+  ts.SyntaxKind.ForOfStatement,
+  ts.SyntaxKind.WhileStatement,
+  ts.SyntaxKind.BreakStatement,
+  ts.SyntaxKind.ContinueStatement,
+  ts.SyntaxKind.SwitchStatement,
+  ts.SyntaxKind.TryStatement,
+  ts.SyntaxKind.EmptyStatement,
+  ts.SyntaxKind.TypeAliasDeclaration,
+  ts.SyntaxKind.InterfaceDeclaration,
+  ts.SyntaxKind.EnumDeclaration,
+  ts.SyntaxKind.FunctionDeclaration,
+  ts.SyntaxKind.ImportDeclaration,
+  ts.SyntaxKind.ExportDeclaration,
+]);
+
 const ALL_VALUE_METHODS = new Set<string>([
   ...HOF_ARRAY_METHODS, ...PLAIN_ARRAY_METHODS, ...STRING_METHODS,
   ...MAP_SET_METHODS, ...REGEX_METHODS, ...PORT_METHODS,
@@ -164,6 +239,10 @@ const ALL_VALUE_METHODS = new Set<string>([
 ]);
 
 /* ------------------------------------------------------------------ helpers */
+
+function operatorText(kind: ts.SyntaxKind): string {
+  return ts.tokenToString(kind) ?? ts.SyntaxKind[kind];
+}
 
 function unwrap(node: ts.Node): ts.Node {
   let cur = node;
@@ -421,8 +500,40 @@ export function checkGuardedFile({ file, source, excludedFunctions }: CheckInput
       case ts.SyntaxKind.ForInStatement:
         add(node, "FOR_IN", "for-in enumeration");
         return;
+      case ts.SyntaxKind.BinaryExpression: {
+        const op = (node as ts.BinaryExpression).operatorToken.kind;
+        if (!BINARY_OPERATORS.has(op)) {
+          add(node, "UNSUPPORTED_OPERATOR", `binary operator ${operatorText(op)}`);
+        }
+        break;
+      }
+      case ts.SyntaxKind.PrefixUnaryExpression: {
+        const op = (node as ts.PrefixUnaryExpression).operator;
+        if (!PREFIX_OPERATORS.has(op)) {
+          add(node, "UNSUPPORTED_OPERATOR", `prefix operator ${operatorText(op)}`);
+        }
+        break;
+      }
+      case ts.SyntaxKind.PostfixUnaryExpression: {
+        const op = (node as ts.PostfixUnaryExpression).operator;
+        if (!POSTFIX_OPERATORS.has(op)) {
+          add(node, "UNSUPPORTED_OPERATOR", `postfix operator ${operatorText(op)}`);
+        }
+        break;
+      }
       default:
         break;
+    }
+
+    {
+      const chain = (node as { questionDotToken?: ts.Node }).questionDotToken;
+      if (chain && !OPTIONAL_CHAIN_TOKENS.has(chain.kind)) {
+        add(node, "UNSUPPORTED_OPERATOR", `optional chain ${operatorText(chain.kind)}`);
+      }
+    }
+
+    if (ts.isStatement(node) && !SUPPORTED_STATEMENTS.has(node.kind)) {
+      add(node, "UNSUPPORTED_STMT", `statement ${ts.SyntaxKind[node.kind]}`);
     }
 
     if (ts.isImportDeclaration(node)) {
