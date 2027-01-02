@@ -3319,14 +3319,24 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     // Minimum-benefit gate (#198): a sub-threshold pending can never look
     // actionable, no matter how hot the band is — otherwise every "success"
     // resets the baselines and the same EMERGENCY nudge re-injects each turn.
+    // #10215 problem 4a: at HARD overflow (usage >= 100% of the window) the
+    // min-benefit gate is bypassed. The context is already over the window, so
+    // even a sub-threshold reclaim must fire instead of letting the session
+    // explode in silence (the incident: EMERGENCY 140% with T2 3250 < 5000 was
+    // suppressed). emergencyOverride only relabels; hardOverflow is the escape.
+    const hardOverflow = usage >= 1.0;
     if (
       best !== null &&
-      bestPending >= minPressureBenefit &&
+      (bestPending >= minPressureBenefit || hardOverflow) &&
       !pressureDeferredNoSample
     ) {
       injectedTier = best;
       stallEscalated = t1HarvestStall && best !== 1;
-      const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
+      const label = hardOverflow
+        ? "HARD-OVERFLOW"
+        : emergencyOverride
+          ? "EMERGENCY"
+          : "OVER-LIMIT";
       injectedReason =
         best === 1
           ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
