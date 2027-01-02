@@ -315,10 +315,13 @@ export interface CheckpointRow {
     label: string | null;
 }
 
+/** Boot alias lookup needs only route identity and freshness, even on an
+ *  egress-only schema that never created the legacy blocks table. */
+export type SessionAliasRow = Pick<SessionSummaryRow, "sessionId" | "protocol" | "origin" | "updatedAt"> & { label: string };
+
 /** Summary row for the export/web list fast path (#2960 R2.1). Parity
  *  contract with the legacy walk in export.ts listSessions. updatedAt (#3199)
- *  = sessions.updated_at (ms epoch, last ingest time) — boot uses it as the
- *  alias savedAt when seeding label aliases from rows without decoding files. */
+ *  = sessions.updated_at (ms epoch, last ingest time). */
  export interface SessionSummaryRow {
      sessionId: string;
      title: string | undefined;
@@ -5059,6 +5062,40 @@ export class UnifiedStore {
                   .all(namespace)
         ) as { namespace: string; conversation_id: string; session_id: string; claimed_at: number }[];
         return rows.map((r) => ({ namespace: r.namespace, conversationId: r.conversation_id, sessionId: r.session_id, claimedAt: r.claimed_at }));
+    }
+
+    /** #3199: keep the alias scan on one snapshot, in table order for ties.
+     *  Session rows use SQLite-generated rowids. Keyset pages bound the
+     *  temporary result even if every historical session carries a label. */
+    forEachSessionAlias(visit: (row: SessionAliasRow) => void): void {
+        const pageSize = 256;
+        const page = this.db.prepare(
+            `SELECT rowid, session_id AS sessionId, label, protocol, origin, updated_at AS updatedAt
+               FROM sessions
+              WHERE rowid > ? AND label <> '' AND label <> session_id AND session_id NOT GLOB 'pfa-*'
+              ORDER BY rowid LIMIT ?`,
+        );
+        this.readSnapshot(() => {
+            let after = 0;
+            for (;;) {
+                const rows = page.all(after, pageSize) as {
+                    rowid: number;
+                    sessionId: string;
+                    label: string;
+                    protocol: string | null;
+                    origin: string | null;
+                    updatedAt: number;
+                }[];
+                for (const row of rows) {
+                    visit({
+                        sessionId: row.sessionId, label: row.label, updatedAt: row.updatedAt,
+                        protocol: row.protocol ?? undefined, origin: row.origin ?? undefined,
+                    });
+                    after = row.rowid;
+                }
+                if (rows.length < pageSize) return;
+            }
+        });
     }
 
     /** Summary rows for the export/web list fast path (#2960 R2.1):

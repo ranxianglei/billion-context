@@ -20,7 +20,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, getSessionAsync, markDirty, peekSession, processedEvidence, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -2331,7 +2331,38 @@ async function handleRequest(
                 loggerLog("warn", `[${baseId}] Anthropic message threads are on (anthropic-beta message-threads-*): the upstream holds the history and each request carries only the newest message(s), so bili cannot compress this session; for OMP set PI_ANTHROPIC_MESSAGE_THREADS=0 (#6088)`);
             }
         }
+        // Two separate uses of the conversation signal:
+        //  - `affinity`: a client-supplied identity value forwarded upstream
+        //    as x-session-id for sticky-routing / cache pools. Proxy-generated
+        //    identities (content fingerprints, pfa-* prefix-affinity ids) stay
+        //    internal: affinityToken() returns undefined for them, so a
+        //    header-less client (pi) adds no upstream identity (#286).
+        //  - `label`: human-readable display in the web UI / stats. We store
+        //    ONLY the client's own value (opencode x-session-affinity, codex
+        //    body.session_id), so a user can tell at a glance which client
+        //    owns a session. Pi sends nothing: prefix-affinity-resolved
+        //    sessions get the "prefix-affinity <tail8>" label — suffixed with
+        //    the MINT request's tail fragment (#2879) so N parallel anonymous
+        //    ledgers stop sharing one identical label, the shape #2847
+        //    misread as twin files of a single session. First-write-wins keeps
+        //    it stable for the session's life; pre-#2879 sessions keep the
+        //    bare label (no migration). Others stay empty ("—" in the UI).
+        const bodyIdentity = responsesIdentity ?? openaiIdentity ?? anthropicIdentity ?? googleIdentity;
+        const affinity = affinityToken(bodyIdentity ?? {
+            value: clientConv ?? conversation,
+            source: clientConv ? "header" : "generated",
+            clientProvided: !!clientConv,
+        });
+        const clientLabel = bodyIdentity?.clientProvided
+            ? bodyIdentity.value
+            : clientConversationHeader(req.headers);
+        // #4942: async seam — on network storage backends a memory miss must
+        // be able to reload from the DB instead of starting a fresh session.
+        const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+
         // #1086/#1357: content-fallback chain observation, now that identity is known.
+        // Use the exact session bound for this request. A separate synchronous
+        // probe would repeat cold reads and miss async-only ownership evidence.
         // Artifacts + processed local state ⇒ self-produced: process normally.
         // Artifacts + NO local state ⇒ ADVISORY observation (#1357 Phase 1): the
         // content may be user-authored (AGENTS.md examples, docs, pastes), so it
@@ -2362,7 +2393,7 @@ async function handleRequest(
             // compression + /acp for every resumed plugin session (the #1197
             // incident) says: process.
             const pluginAnnounced = pluginAgentHeader(req.headers) !== undefined;
-            if (artifactKind !== null && !pluginAnnounced && !hasProcessedState(sessionId, { protocol })) {
+            if (artifactKind !== null && !pluginAnnounced && !processedEvidence(session)) {
                 // #1357 Phase 1: historical ACP content is ADVISORY, never
                 // decisive. It can be user-authored (AGENTS.md / docs
                 // pastes), so judging it a foreign chain
@@ -2388,34 +2419,6 @@ async function handleRequest(
                 log("debug", `[chain] ACP artifacts (${artifactKind}) belong to this instance's own session ${sessionId} — self-produced, processing normally (#1086)`);
             }
         }
-        // Two separate uses of the conversation signal:
-        //  - `affinity`: a client-supplied identity value forwarded upstream
-        //    as x-session-id for sticky-routing / cache pools. Proxy-generated
-        //    identities (content fingerprints, pfa-* prefix-affinity ids) stay
-        //    internal: affinityToken() returns undefined for them, so a
-        //    header-less client (pi) adds no upstream identity (#286).
-        //  - `label`: human-readable display in the web UI / stats. We store
-        //    ONLY the client's own value (opencode x-session-affinity, codex
-        //    body.session_id), so a user can tell at a glance which client
-        //    owns a session. Pi sends nothing: prefix-affinity-resolved
-        //    sessions get the "prefix-affinity <tail8>" label — suffixed with
-        //    the MINT request's tail fragment (#2879) so N parallel anonymous
-        //    ledgers stop sharing one identical label, the shape #2847
-        //    misread as twin files of a single session. First-write-wins keeps
-        //    it stable for the session's life; pre-#2879 sessions keep the
-        //    bare label (no migration). Others stay empty ("—" in the UI).
-        const bodyIdentity = responsesIdentity ?? openaiIdentity ?? anthropicIdentity ?? googleIdentity;
-        const affinity = affinityToken(bodyIdentity ?? {
-            value: clientConv ?? conversation,
-            source: clientConv ? "header" : "generated",
-            clientProvided: !!clientConv,
-        });
-        const clientLabel = bodyIdentity?.clientProvided
-            ? bodyIdentity.value
-            : clientConversationHeader(req.headers);
-        // #4942: async seam — on network storage backends a memory miss must
-        // be able to reload from the DB instead of starting a fresh session.
-        const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
         if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
             try {
                 await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });

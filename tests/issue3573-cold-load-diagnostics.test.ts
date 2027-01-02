@@ -56,11 +56,13 @@ function storeIn(dir: string, logs: LogLine[]): SessionStore {
 
 test("#3573: cold load carrying refs but NO persisted blocks warns loudly (the incident signature)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-3573-coldload-"));
+    let writer: SessionStore | undefined;
+    let reader: SessionStore | undefined;
     try {
         // Persist a refs-only state: identity survived, every fold gone —
         // the on-disk end-state the incident left behind, whatever produced it.
         const writerLogs: LogLine[] = [];
-        const writer = storeIn(dir, writerLogs);
+        writer = storeIn(dir, writerLogs);
         const s = makeSession("s-ghost");
         seedRefs(s, 6);
         s.stats.lastInputTokens = 119_940;
@@ -73,7 +75,7 @@ test("#3573: cold load carrying refs but NO persisted blocks warns loudly (the i
         await writer.writeNow(s);
 
         const logs: LogLine[] = [];
-        const reader = storeIn(dir, logs);
+        reader = storeIn(dir, logs);
         const loaded = reader.loadSync("s-ghost", META);
         assert.ok(loaded, "a refs-only state still loads (nothing to quarantine)");
         assert.equal(Object.keys(loaded.state.messageRefs.byRef ?? {}).length, 6, "refs survived the round trip");
@@ -89,15 +91,19 @@ test("#3573: cold load carrying refs but NO persisted blocks warns loudly (the i
         assert.match(warn!.msg, /6 mapped ref\(s\) but NO persisted blocks \(compressions=42\)/);
         assert.match(warn!.msg, /#3573/);
     } finally {
+        reader?.closeQuietly();
+        writer?.closeQuietly();
         rmrf(dir);
     }
 });
 
 test("#3573: a healthy cold load reports its counts without warning", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-3573-coldload-"));
+    let writer: SessionStore | undefined;
+    let reader: SessionStore | undefined;
     try {
         const writerLogs: LogLine[] = [];
-        const writer = storeIn(dir, writerLogs);
+        writer = storeIn(dir, writerLogs);
         const s = makeSession("s-healthy");
         seedRefs(s, 8);
         s.stats.lastInputTokens = 119_940;
@@ -120,7 +126,7 @@ test("#3573: a healthy cold load reports its counts without warning", async () =
         await writer.writeNow(s);
 
         const logs: LogLine[] = [];
-        const reader = storeIn(dir, logs);
+        reader = storeIn(dir, logs);
         const loaded = reader.loadSync("s-healthy", META);
         assert.ok(loaded, "healthy state loads");
         assert.equal(loaded.state.blocks.length, 1, "the block survived the round trip");
@@ -130,19 +136,23 @@ test("#3573: a healthy cold load reports its counts without warning", async () =
         assert.match(info!.msg, /8 ref\(s\), 1 block\(s\) \(1 active\)/);
         assert.ok(!logs.some((l) => l.level === "warn" && l.msg.includes("s-healthy")), "no warning on a healthy load");
     } finally {
+        reader?.closeQuietly();
+        writer?.closeQuietly();
         rmrf(dir);
     }
 });
 
 test("#3573: a fresh empty state logs its counts and does not false-positive the warning", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-3573-coldload-"));
+    let writer: SessionStore | undefined;
+    let reader: SessionStore | undefined;
     try {
         const writerLogs: LogLine[] = [];
-        const writer = storeIn(dir, writerLogs);
+        writer = storeIn(dir, writerLogs);
         await writer.writeNow(makeSession("s-empty"));
 
         const logs: LogLine[] = [];
-        const reader = storeIn(dir, logs);
+        reader = storeIn(dir, logs);
         const loaded = reader.loadSync("s-empty", META);
         assert.ok(loaded, "an empty state loads");
         const info = logs.find((l) => l.level === "info" && l.msg.includes("cold-loaded s-empty"));
@@ -151,6 +161,8 @@ test("#3573: a fresh empty state logs its counts and does not false-positive the
         assert.match(info!.msg, /compressions 0/);
         assert.ok(!logs.some((l) => l.level === "warn" && l.msg.includes("s-empty")), "zero refs must NOT trigger the no-blocks warning");
     } finally {
+        reader?.closeQuietly();
+        writer?.closeQuietly();
         rmrf(dir);
     }
 });

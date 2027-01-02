@@ -9,7 +9,7 @@ import path, { join } from "node:path";
 import { defaultConfig } from "acp-kernel";
 import { startServer, _resetChainWarningsForTest, _chainWarnSetForTest, WARNED_CHAIN_SESSION_CAP } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { getSession, peekSession, _resetSessionsForTest, flushAllSessions } from "../src/session.ts";
+import { createSession, getSession, peekSession, _resetSessionsForTest, flushAllSessions } from "../src/session.ts";
 import { loadOptions, type ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
@@ -323,7 +323,7 @@ test("#1086/#1357 T3: foreign artifacts without local state are ADVISORY — pro
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -379,7 +379,7 @@ test("#1218/#1357: a content-detected conversation owns a real session; /acp sho
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -419,11 +419,10 @@ test("#1086 T4: chainContentDetection=false disables the content fallback entire
     }
 });
 
-test("#1100 T6: BILI_PERSIST=0 + restart ⇒ replayed own session is processed, not permanently passed through", async () => {
-    // Post-restart shape: store disabled (BILI_PERSIST=0) and memory cleared, so this
-    // instance cannot prove ownership of the ACP artifacts the client re-sends. Pre-#1100
-    // that read as "chain" → passthrough forever (#1086 symptom); it must be processed.
-    _setStoreForTest(new SessionStore({ enabled: true }));
+test("#1100 T6: replay after restart is processed with no ownership evidence", async () => {
+    // Full-history mode exercises the disabled-store fallback (#1100).
+    // Incremental mode needs an empty, enabled op-log to assemble the replay.
+    _setStoreForTest(new SessionStore({ enabled: egressPlaneGateOn() }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});
@@ -445,7 +444,7 @@ test("#1100 T6: BILI_PERSIST=0 + restart ⇒ replayed own session is processed, 
         assert.equal(resp.status, 200);
         await resp.text();
         assert.equal(captured.length, 1);
-        assert.notEqual(sha(captured[0]!.body), sha(raw), "#1100: persist-off own session must be rebuilt by the kernel, NOT passed through verbatim");
+        assert.notEqual(sha(captured[0]!.body), sha(raw), "#1100: replayed session must be rebuilt by the kernel");
         assert.equal(chainWarns(logs, "own-restart-1").length, 0, "ownership is unprovable (not confirmed-foreign), so no chain warning may fire");
         assert.equal(peekSession("own-restart-1")?.stats.requests, 1, "kernel must have processed the request (session created, stats advanced)");
     } finally {
@@ -511,7 +510,13 @@ test("#1086 T5 liveness: plain-client chat session keeps compressing as it grows
             const bytes = Buffer.byteLength(body);
             state.bodies.push(body);
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            const refIds = parseRefIds(body);
+            // The system prompt contains example refs and a folded range gets a
+            // new summary ref. Request folds only over this fixture's live turns.
+            const messages = JSON.parse(body).messages as Array<{ content?: string | null }>;
+            const refIds = messages.flatMap(({ content }) => {
+                if (!content || !/(?:turn [0-9]+: |reply [0-9]+ )/.test(content)) return [];
+                return parseRefIds(content);
+            });
             state.sinceDemand++;
             const noShrinkAfterDemand = state.sinceDemand <= 2 && bytes >= state.lastDemandBytes * 0.9;
             const shouldCompress = bytes > THRESHOLD && refIds.length >= 12 && !noShrinkAfterDemand;
@@ -601,12 +606,11 @@ test("#1086 T5 liveness: plain-client chat session keeps compressing as it grows
 });
 
 // #1101 (F2 of the #1090 deep review): three real paths were never exercised
-// by the tests above — the disk branch of hasProcessedState
-// (src/session.ts:342-343, "covers the auto-update restart"), the
+// by the tests above — ownership after a cold restart, the
 // BILI_CHAIN_CONTENT env parse (src/config.ts), and the warn-set FIFO
 // eviction (src/server.ts). These close those gaps.
 
-test("#1101 T7: persisted own state survives a simulated restart — disk branch of hasProcessedState", async () => {
+test("#1101 T7: persisted own state survives a simulated restart with a single routed reload", async (t) => {
     const root = path.join(tmpdir(), `bili-chain-restart-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });
     const storeA = new SessionStore({ dir: root, enabled: true, debounceMs: 0 });
@@ -636,11 +640,16 @@ test("#1101 T7: persisted own state survives a simulated restart — disk branch
         assert.equal(resp1.status, 200);
         await resp1.text();
         assert.equal(peekSession("restart-1")?.stats.requests, 1, "kernel must have processed the warmup turn");
+        // #7474: egress freezes the envelope. Read the durable flow cursor
+        // before flushAllSessions drains and closes the first SQLite handle.
+        const egress = egressPlaneGateOn();
+        const seq = egress ? storeA.egressOpLogStore()?.egressStateMaxSeq("restart-1") ?? 0 : 0;
         await flushAllSessions();
+        stores.pop(); // Already flushed and closed; only drain live stores in finally.
         // Simulated auto-update restart: a new process is a fresh store instance over the
         // same dir whose boot() walked the tree (initSessions runs inside startServer and
         // cannot re-run in-process, so boot() is called directly), with an EMPTY memory map —
-        // the >MAX_SESSIONS/evicted shape that forces the disk branch of hasProcessedState.
+        // the >MAX_SESSIONS/evicted shape that forces a cold reload.
         const storeB = new SessionStore({ dir: root, enabled: true, debounceMs: 0 });
         stores.push(storeB);
         _setStoreForTest(storeB);
@@ -648,6 +657,11 @@ test("#1101 T7: persisted own state survives a simulated restart — disk branch
         _resetSessionsForTest();
         _resetChainWarningsForTest();
         assert.equal(peekSession("restart-1"), undefined, "memory must be empty before the replay");
+        if (egress) {
+            assert.ok(seq > 0, "warmup must write to the op-log");
+            assert.equal(storeB.egressOpLogStore()?.egressStateMaxSeq("restart-1"), seq, "restart must recover the warmup flow");
+        }
+        const reload = t.mock.method(storeB, "loadSync");
         // Phase B (new process): replay the SAME artifact body — it must be processed,
         // not judged foreign and passed through (#1086's auto-update scenario).
         const resp2 = await fetch(`http://127.0.0.1:${(proxy.address() as { port: number }).port}/v1/chat/completions`, {
@@ -660,7 +674,18 @@ test("#1101 T7: persisted own state survives a simulated restart — disk branch
         assert.equal(captured.length, 2);
         assert.notEqual(sha(captured[1]!.body), sha(raw), "persisted own session must be PROCESSED after restart, not passed through");
         assert.equal(chainWarns(logs, "restart-1").length, 0, "no chain warning may fire for own persisted state");
-        assert.equal(peekSession("restart-1")?.stats.requests, 2, "session must have been RELOADED from disk (requests 1→2), not freshly created");
+        const reads = reload.mock.calls.filter(({ arguments: [id] }) => id === "restart-1");
+        assert.equal(reads.length, 1, "the chain advisory must share the request's cold reload");
+        assert.equal(reads[0]!.arguments[1]?.protocol, "openai");
+        assert.equal(reads[0]!.arguments[1]?.upstreamOrigin, `http://127.0.0.1:${(upstream.address() as { port: number }).port}`);
+        if (egress) {
+            assert.ok((storeB.egressOpLogStore()?.egressStateMaxSeq("restart-1") ?? 0) > seq, "replay must extend the recovered flow");
+            assert.ok(logs.some(({ msg }) => msg.includes("[restart-1]") && msg.includes("served from the op-log")), "replay must serve the persisted prefix");
+            assert.equal(peekSession("restart-1")?.stats.requests, 1, "the first request on the fresh egress session must be processed");
+        } else {
+            assert.equal(reads[0]!.result, peekSession("restart-1"));
+            assert.equal(peekSession("restart-1")?.stats.requests, 2, "session must have been RELOADED from disk (requests 1→2), not freshly created");
+        }
     } finally {
         setLogCapture(null);
         proxy.closeAllConnections?.();
@@ -718,7 +743,7 @@ test("#1101 T8: warn-set FIFO evicts the oldest session once past the cap", asyn
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -847,7 +872,7 @@ test("#1197 T10: system-prompt tags on a fresh plain-client session are processe
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -895,7 +920,7 @@ test("#1197 T11: plugin-announced request with history artifacts is processed, n
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -966,7 +991,7 @@ test("#1357 T12: ACP tag literals in history are advisory — processed, owned, 
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -1013,13 +1038,30 @@ test("#1357 T13: Responses wire — ACP tag literal in history is advisory, proc
         assert.equal(warns.length, 1, `exactly one advisory warn (got ${warns.length})`);
         assert.ok(warns[0]!.msg.includes("#1357"), "warn cites #1357");
         assert.ok(peekSession("resp-advisory-1") !== undefined, "Responses session establishes local ownership");
+
+        // A network backend can prove ownership only after the asynchronous bind.
+        const owned = createSession("resp-async", { protocol: "responses" });
+        owned.stats.requests = 1;
+        const sync = t.mock.method(store, "loadSync");
+        const normalLoad = store.loadAsync.bind(store);
+        store.loadAsync = async (id, meta) => id === owned.id ? owned : normalLoad(id, meta);
+        const replay = await fetch(`http://127.0.0.1:${(proxy.address() as { port: number }).port}/v1/responses`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": owned.id },
+            body: raw,
+        });
+        assert.equal(replay.status, 200);
+        await replay.text();
+        assert.equal(peekSession(owned.id), owned);
+        assert.equal(chainWarns(logs, owned.id).length, 0, "async-only state proves ownership");
+        assert.equal(sync.mock.calls.some(({ arguments: [id] }) => id === owned.id), false);
     } finally {
         setLogCapture(null);
         proxy.closeAllConnections?.();
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });
@@ -1072,7 +1114,7 @@ test("#1357 T14: Anthropic wire — ACP tag literal in history is advisory, proc
         await close(proxy);
         upstream.closeAllConnections?.();
         await close(upstream);
-        store.cancelAll();
+        await store.flushAll();
         rmrf(dir);
     }
 });

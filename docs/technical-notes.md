@@ -10,6 +10,12 @@ Context-overflow recovery distinguishes the upstream context window from the rej
 
 When a 400/413 reports a complete, consistent token split and the input fits, the relay can retry that payload once with the output budget capped at the measured remaining space. It checks the reported completion reservation against the actual output field and preserves an explicit thinking budget. The same recovery applies after a refold. Requests with an egress transform configured use the existing refold path because the transform can change the input between attempts.
 
+## Cold session routing and boot aliases
+
+The chain advisory uses the same routed session as the request. An empty binding alone provides no evidence of previous processing. This keeps the first request after a restart to one routed load, including on asynchronous backends.
+
+Boot reads alias metadata from `sessions` in pages of 256 within a single SQLite snapshot, without joining legacy message or block tables. The page size limits temporary rows, while the alias map still grows with the number of labels. An exhausted warm budget skips the pure-index id listing. A same-id file with an explicit conflicting protocol is ineligible even under the same host. A label lookup must still match the file's current label and requested protocol before re-keying. On an egress-only index, an existing id takes precedence over another file's label.
+
 ## Fork recovery after a short source view
 
 Fork adoption judges retained compression blocks against the child replay, rather than the source's last `active` flags. A short source request may temporarily deactivate a fold whose complete original span returns in the child. Fully present retained spans are copied as active blocks; explicitly expanded blocks, consumed tier children, and spans crossing the fork boundary are not independently activated. Tier children accompany an adopted ancestor as inactive records. Planning and adoption never mutate the source session.

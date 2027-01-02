@@ -40,7 +40,7 @@ import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebListProbeRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionAliasRow, type SessionSummaryRow, type WebListProbeRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -1467,6 +1467,10 @@ export class UnifiedShadow {
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
         if (this.sync === null || msgIds.length === 0) return [];
         return this.sync.messageContentByMsgIds(sessionId, msgIds);
+    }
+
+    forEachSessionAlias(visit: (row: SessionAliasRow) => void): void {
+        this.sync?.forEachSessionAlias(visit);
     }
 
     sessionSummaries(): SessionSummaryRow[] {

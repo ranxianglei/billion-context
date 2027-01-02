@@ -77,6 +77,40 @@ function assertHistory(view: LegacySessionLike | null): asserts view is LegacySe
     assert.equal((view as unknown as { tailGaps: number }).tailGaps, 2);
 }
 
+test("boot aliases page through just the sessions table, including on an egress-only database", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-boot-aliases-"));
+    const store = UnifiedStore.open(join(dir, "index.db"), undefined, { legacyTables: false });
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const db = (store as unknown as { db: SqliteDatabase }).db;
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 513)
+             INSERT INTO sessions (session_id, label, created_at, updated_at)
+             SELECT 'id-' || i, 'label-' || i, 0, i FROM n;
+             INSERT INTO sessions (session_id, label, created_at, updated_at) VALUES
+                 ('pfa-skip', 'display only', 0, 0), ('self', 'self', 0, 0), ('empty', '', 0, 0), ('unset', NULL, 0, 0);`);
+    const pages: number[] = [];
+    const prepare = db.prepare.bind(db);
+    t.mock.method(db, "prepare", (sql: string) => {
+        const statement = prepare(sql);
+        return {
+            get: statement.get.bind(statement), run: statement.run.bind(statement),
+            all(...args: unknown[]) {
+                const rows = statement.all(...args);
+                pages.push(rows.length);
+                return rows;
+            },
+        };
+    });
+    let seen = 0;
+    store.forEachSessionAlias((row) => {
+        seen++;
+        assert.deepEqual(row, {
+            sessionId: `id-${seen}`, label: `label-${seen}`, updatedAt: seen, protocol: undefined, origin: undefined,
+        });
+    });
+    assert.equal(seen, 513);
+    assert.deepEqual(pages, [256, 256, 1]);
+});
+
 test("ordinary sync cold load reads only unique tail/snapshot seqs and bounded block pages", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-bounded-load-"));
     const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" });
