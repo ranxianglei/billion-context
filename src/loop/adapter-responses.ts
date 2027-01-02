@@ -452,6 +452,37 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         async *parseStream(upstream, round, opts) {
             const pending = new Map<string, FunctionCallBuffer>();
+            // #10024: proxy calls withheld from the client's item stream are still
+            // listed in the terminal frame's response.output verbatim — that echo
+            // surfaces bili's own call to the client (KDD #7). Collect every
+            // withheld proxy identity so terminal frames drop exactly those items.
+            const withheldProxyIds = new Set<string>();
+            const withholdProxyCall = (itemId: unknown, callId: unknown): void => {
+                if (typeof itemId === "string" && itemId.length > 0) withheldProxyIds.add(itemId);
+                if (typeof callId === "string" && callId.length > 0) withheldProxyIds.add(callId);
+            };
+            const isWithheldProxyItem = (item: unknown): boolean => {
+                if (typeof item !== "object" || item === null) return false;
+                const rec = item as Record<string, unknown>;
+                if (typeof rec.id === "string" && rec.id.length > 0 && withheldProxyIds.has(rec.id)) return true;
+                if (typeof rec.call_id === "string" && rec.call_id.length > 0 && withheldProxyIds.has(rec.call_id)) return true;
+                return rec.type === "function_call"
+                    && typeof rec.name === "string"
+                    && (PROXY_TOOL_NAMES.has(rec.name) || rec.name === absorbName);
+            };
+            const dropWithheldProxyItems = (resp: Record<string, unknown> | null): Record<string, unknown> | null => {
+                if (!resp || !Array.isArray(resp.output)) return resp;
+                const kept = resp.output.filter((item) => !isWithheldProxyItem(item));
+                return kept.length === resp.output.length ? resp : { ...resp, output: kept };
+            };
+            const filterTerminalFrame = (frameType: string, frameObj: Record<string, unknown>, raw: Buffer): Buffer => {
+                const resp = frameObj.response as Record<string, unknown> | undefined;
+                if (!resp || !Array.isArray(resp.output) || !resp.output.some(isWithheldProxyItem)) return raw;
+                return rebuildResponsesEvent(frameType, {
+                    ...frameObj,
+                    response: { ...resp, output: resp.output.filter((item) => !isWithheldProxyItem(item)) },
+                });
+            };
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
             // ids across lifecycle events (added vs done) while call_id and
@@ -603,9 +634,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // without absorbName it would be raw-replayed as a real call and never executed.
                         if (PROXY_TOOL_NAMES.has(fcName) || fcName === absorbName) {
                             const itemId = typeof item.id === "string" ? item.id : "";
+                            const callId = typeof item.call_id === "string" ? item.call_id : "";
+                            withholdProxyCall(itemId, callId);
                             pending.set(itemId, {
                                 itemId,
-                                callId: typeof item.call_id === "string" ? item.call_id : "",
+                                callId,
                                 name: fcName,
                                 arguments: "",
                                 outputIndex: typeof obj.output_index === "number" ? obj.output_index : undefined,
@@ -707,6 +740,8 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // reported "Tool ... not found").
                         const fc = resolvePending(itemId, doneCallId || undefined, typeof obj.output_index === "number" ? obj.output_index : undefined);
                         if (fc) {
+                            withholdProxyCall(fc.itemId, fc.callId);
+                            withholdProxyCall(itemId, doneCallId);
                             if (typeof item.arguments === "string" && item.arguments) fc.arguments = item.arguments;
                             // Delete by the BUFFERED id, not the done event's (possibly rotated) id.
                             pending.delete(fc.itemId);
@@ -724,6 +759,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             // own surface — intercept it server-side and NEVER forward the raw
                             // done to the client dispatcher. Consistent with the tracking
                             // decision at added time, so no legitimate native tool is caught.
+                            withholdProxyCall(itemId, doneCallId);
                             toolCallsEmitted++;
                             yield {
                                 kind: "tool_call",
@@ -793,7 +829,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* flushFilter();
                     yield* settleNamelessDiag();
                     // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only.
-                    responseObj = stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText, !tagEchoStripArmed());
+                    responseObj = dropWithheldProxyItems(stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText, !tagEchoStripArmed()));
                     terminalKind = "completed";
                     terminalRaw = null;
                     const respUsage = (responseObj as Record<string, unknown> | null)?.usage as
@@ -813,7 +849,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* flushFilter();
                     yield* settleNamelessDiag();
                     terminalKind = "incomplete";
-                    terminalRaw = rawBuf;
+                    terminalRaw = filterTerminalFrame(type, obj, rawBuf);
                     // #2904: a max-output truncation that left nothing visible is
                     // degenerate too (budget spent on reasoning before any
                     // prose/tool call). The completed branch already warns; the
@@ -826,7 +862,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* flushFilter();
                     yield* settleNamelessDiag();
                     terminalKind = "failed";
-                    terminalRaw = rawBuf;
+                    terminalRaw = filterTerminalFrame(type, obj, rawBuf);
                     yield { kind: "done", finishReason: "failed" } as ParsedStreamEvent;
                 } else if (type.startsWith("response.reasoning")) {
                     // #1881: reasoning prose (summaries) streams through its own
