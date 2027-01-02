@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { defaultConfig, createInitialState } from "acp-kernel";
 import { startServer, stripLeakedBiliTools, BILI_TOOL_NAMES } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -113,11 +116,12 @@ interface Rig {
     upstreamPort: number;
     proxy: http.Server;
     upstream: http.Server;
+    storeDir: string;
     lastBody: Record<string, unknown> | null;
 }
 
 async function startRig(): Promise<Rig> {
-    const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, lastBody: null };
+    const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, storeDir: "", lastBody: null };
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
@@ -131,7 +135,8 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: true }));
+    rig.storeDir = mkdtempSync(path.join(os.tmpdir(), "fix-1897-store-"));
+    _setStoreForTest(new SessionStore({ enabled: true, dir: rig.storeDir }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({
@@ -169,6 +174,7 @@ async function closeRig(rig: Rig): Promise<void> {
     rig.upstream.close();
     rig.upstream.closeIdleConnections?.();
     await once(rig.upstream, "close");
+    rmSync(rig.storeDir, { recursive: true, force: true });
 }
 
 const TITLE_MESSAGES = [

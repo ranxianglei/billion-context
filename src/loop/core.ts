@@ -1,5 +1,6 @@
 import {
     hideConsumedCompressCalls,
+    BLOCK_OP_TOOL_NAMES,
     type CompressionCore,
     type Config,
     type CoreMessage,
@@ -22,6 +23,7 @@ import {
     parseCompressInput,
     ABSORB_TOOL_NAME,
     COMPRESS_TOOL_NAME,
+    PROXY_TOOL_NAMES,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
     RULE_TOOL_NAME,
 } from "../compress-tool.js";
@@ -83,6 +85,24 @@ export function failedCallSignature(name: string, argsJson: string): string {
         /* keep raw */
     }
     return `${name}:${norm}`;
+}
+
+// #9876: the stream adapters have no session/config, so they classify bili-owned
+// tool names statically. Must stay a superset of every name `isProxyToolFor`
+// (src/absorb.ts) accepts statically — kernel ACP names, block ops, rules,
+// read-original-image; absorb joins dynamically via the configured absorbName.
+// Legacy bili_* aliases stay for older hosts.
+export const ADAPTER_PROXY_TOOL_SET: ReadonlySet<string> = new Set([
+    ...PROXY_TOOL_NAMES,
+    ...BLOCK_OP_TOOL_NAMES,
+    RULE_TOOL_NAME,
+    READ_ORIGINAL_IMAGE_TOOL_NAME,
+    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
+]);
+
+export function isAdapterProxyTool(name: string, absorbName?: string): boolean {
+    if (name.length === 0) return false;
+    return ADAPTER_PROXY_TOOL_SET.has(name) || (absorbName !== undefined && name === absorbName);
 }
 
 export function buildVisibilityMarker(toolName: string, result: string): string {

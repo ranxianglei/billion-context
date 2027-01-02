@@ -1,7 +1,7 @@
 import type { CoreMessage } from "acp-kernel";
 import { coreToGoogle } from "acp-kernel/wire";
 import type { GooglePart } from "acp-kernel/wire";
-import { buildVisibilityMarker } from "./core.js";
+import { buildVisibilityMarker, isAdapterProxyTool } from "./core.js";
 import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
@@ -13,16 +13,6 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
-
-const PROXY_TOOL_SET = new Set([
-    "compress", "decompress", "search_context", "acp_status",
-    // #5765: function-only tools added after the original four must be listed
-    // here or their chunks raw-replay to the client as "real" calls. acp_cache
-    // had the same gap before this change.
-    "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "acp_rule", "acp_read_original_image",
-    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
-]);
 
 // Gemini's own finish vocabulary. The loop hands emitCompletion whatever the
 // round's `done` event carried, which may be another wire's word ("length"
@@ -657,10 +647,7 @@ export function createGoogleAdapter(
             const settleToolCalls = function* (): Generator<ParsedStreamEvent> {
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    // absorb joins PROXY_TOOL_SET dynamically: its name is
-                    // configurable per session, and misclassifying it as real
-                    // would raw-replay its part to the client.
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    if (tc.name.length > 0 && !isAdapterProxyTool(tc.name, absorbName)) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 if (!sawRealToolCall) {

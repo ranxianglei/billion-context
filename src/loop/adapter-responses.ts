@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
-import { buildVisibilityMarker } from "./core.js";
+import { buildVisibilityMarker, isAdapterProxyTool } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
@@ -11,7 +11,7 @@ import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
 import { prependResponsesTextTag, shiftResponsesCitation } from "../server/acp-tag-wire.js";
-import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
+import { extractResponsesTextTriggers } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
     CompressLoopAdapter,
@@ -599,9 +599,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
                         const fcName = typeof item.name === "string" ? item.name : "";
-                        // absorb is deliberately outside PROXY_TOOL_NAMES (kernel ACP_TOOL_NAMES);
-                        // without absorbName it would be raw-replayed as a real call and never executed.
-                        if (PROXY_TOOL_NAMES.has(fcName) || fcName === absorbName) {
+                        if (isAdapterProxyTool(fcName, absorbName)) {
                             const itemId = typeof item.id === "string" ? item.id : "";
                             pending.set(itemId, {
                                 itemId,
@@ -718,7 +716,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 callId: fc.callId,
                                 arguments: fc.arguments,
                             } as ParsedStreamEvent;
-                        } else if (doneName.length > 0 && (PROXY_TOOL_NAMES.has(doneName) || doneName === absorbName)) {
+                        } else if (isAdapterProxyTool(doneName, absorbName)) {
                             // #6056 safety net: an ACP-named call that was never buffered
                             // (nameless or otherwise uncorrelatable added event). It is bili's
                             // own surface — intercept it server-side and NEVER forward the raw
