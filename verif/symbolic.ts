@@ -2254,6 +2254,10 @@ const mergeBranch = (
       const ns = calleeExpr.expression.text;
       const meth = calleeExpr.name.text;
       if (ns === "Number") {
+        if (meth === "isNaN") {
+          if (argVals[0]?.kind === "any") { degrade(st, call, "Number.isNaN on degraded value"); return { kind: "any" }; }
+          return { kind: "bool", t: bool(ctx, false) }; // NaN is not representable in the Real model
+        }
         if (meth === "isInteger" && isNum(argVals[0])) {
           return { kind: "bool", t: ctx.IsInt(argVals[0].t) };
         }
@@ -3052,6 +3056,125 @@ const mergeBranch = (
 
     // ---- string methods ----
     if (isStr(recv)) {
+      const strLeI = (a: Term, b: Term): Bool<"main"> => {
+        const av = typeof a.c === "number" ? a.c : undefined;
+        const bv = typeof b.c === "number" ? b.c : undefined;
+        if (av !== undefined && bv !== undefined) return bool(ctx, av <= bv);
+        return ctx.app2("<=", a, b, "Bool") as Bool<"main">;
+      };
+      const strLtI = (a: Term, b: Term): Bool<"main"> => {
+        const av = typeof a.c === "number" ? a.c : undefined;
+        const bv = typeof b.c === "number" ? b.c : undefined;
+        if (av !== undefined && bv !== undefined) return bool(ctx, av < bv);
+        return ctx.app2("<", a, b, "Bool") as Bool<"main">;
+      };
+      const strEqI = (a: Term, b: Term): Bool<"main"> => {
+        const av = typeof a.c === "number" ? a.c : undefined;
+        const bv = typeof b.c === "number" ? b.c : undefined;
+        if (av !== undefined && bv !== undefined) return bool(ctx, av === bv);
+        return ctx.app2("=", a, b, "Bool") as Bool<"main">;
+      };
+      const strAddI = (a: Term, b: Term): Term => {
+        const av = typeof a.c === "number" ? a.c : undefined;
+        const bv = typeof b.c === "number" ? b.c : undefined;
+        if (av !== undefined && bv !== undefined) return ctx.Int.val(av + bv);
+        if (av === 0) return b;
+        if (bv === 0) return a;
+        return ctx.app2("+", a, b, "Int");
+      };
+      const strTruncI = (raw: Num): Term => {
+        const floorI = ctx.ToInt(raw) as Term;
+        const floorT = ctx.ToReal(floorI as never) as Num;
+        const ceilI = ctx.If(floorT.eq(raw), floorI, strAddI(floorI, ctx.Int.val(1)));
+        return ctx.If(raw.ge(num(ctx, 0)), floorI, ceilI);
+      };
+      const strToIntInf = (n: number): number => {
+        if (Number.isNaN(n)) return 0;
+        const tr = Math.trunc(n);
+        return tr === 0 ? 0 : tr;
+      };
+      type StrIndexArg = { kind: "const"; n: number } | { kind: "sym"; t: Num };
+      // JS ToIntegerOrInfinity(index) argument classification for at/charCodeAt:
+      // missing/undefined/null → 0, bool/string via ToNumber, symbolic numbers stay
+      // symbolic, everything else is not statically known (degrade loudly).
+      const strIndexArg = (raw: SymVal | undefined, numT: Num | null): StrIndexArg | null => {
+        if (numT !== null) {
+          const c = numC(numT);
+          return c !== undefined ? { kind: "const", n: strToIntInf(c) } : { kind: "sym", t: numT };
+        }
+        if (raw === undefined || raw.kind === "null" || raw.kind === "undef") return { kind: "const", n: 0 };
+        if (raw.kind === "bool") {
+          const b = boolConst.get(raw.t);
+          return b === undefined ? null : { kind: "const", n: b ? 1 : 0 };
+        }
+        if (raw.kind === "str") {
+          const s = strConst.get(raw.t);
+          return s === undefined ? null : { kind: "const", n: strToIntInf(Number(s)) };
+        }
+        return null;
+      };
+      const strCharCodeAt = (r: { kind: "str"; t: Str }, raw: SymVal | undefined, numT: Num | null): SymVal => {
+        // JS String.prototype.charCodeAt: out-of-range (<0 or >=len) is NaN,
+        // which the Real model cannot represent: fold the exact code unit or
+        // degrade LOUDLY — never emit str.to_code on an empty str.at.
+        const idxArg = strIndexArg(raw, numT);
+        if (idxArg === null) { degrade(st, at, "charCodeAt with non-numeric index"); return { kind: "any" }; }
+        const rc = strConst.get(r.t);
+        if (rc !== undefined && rc.length === 0) { degrade(st, at, "charCodeAt out-of-range (JS NaN)"); return { kind: "any" }; }
+        if (idxArg.kind === "const") {
+          const n = idxArg.n;
+          if (!Number.isFinite(n) || n < 0 || (rc !== undefined && n >= rc.length)) {
+            degrade(st, at, "charCodeAt out-of-range (JS NaN)");
+            return { kind: "any" };
+          }
+          if (rc !== undefined) return { kind: "num", t: num(ctx, rc.charCodeAt(n)) };
+          degrade(st, at, "charCodeAt with symbolic receiver");
+          return { kind: "any" };
+        }
+        // #10270: JS NaN (out-of-range) is unrepresentable in the Real model,
+        // and a symbolic index / symbolic receiver length cannot be proven
+        // in-range — degrade loudly instead of assuming it.
+        degrade(st, at, "charCodeAt with symbolic index");
+        return { kind: "any" };
+      };
+      const strAt = (r: { kind: "str"; t: Str }, raw: SymVal | undefined, numT: Num | null): SymVal => {
+        // JS String.prototype.at: negative index wraps (+len), out-of-range
+        // [0, len) is undefined. SMT str.at yields "" out of range, so the
+        // undefined-ness rides the undefUnder tag (`at(9) === undefined` folds
+        // true) and the string channel is an explicit ITE.
+        const idxArg = strIndexArg(raw, numT);
+        if (idxArg === null) { degrade(st, at, "at with non-numeric index"); return { kind: "any" }; }
+        const rc = strConst.get(r.t);
+        if (rc !== undefined && rc.length === 0) return { kind: "undef" };
+        if (idxArg.kind === "const") {
+          const n = idxArg.n;
+          if (!Number.isFinite(n)) return { kind: "undef" };
+          if (rc !== undefined) {
+            const k = n >= 0 ? n : rc.length + n;
+            if (k < 0 || k >= rc.length) return { kind: "undef" };
+            return { kind: "str", t: ctx.String.val(rc[k]!) };
+          }
+          const LI = r.t.length() as Term;
+          const kI = n >= 0 ? ctx.Int.val(n) : strAddI(LI, ctx.Int.val(n));
+          const inRange = andFold(strLeI(ctx.Int.val(0), kI), strLtI(kI, LI))!;
+          const ch = ctx.If(inRange, r.t.at(kI), ctx.String.val(""));
+          return iteVal(inRange, { kind: "str", t: ch }, { kind: "undef" });
+        }
+        const LI = r.t.length() as Term;
+        const truncI = strTruncI(idxArg.t);
+        const kI = ctx.If(strLtI(truncI, ctx.Int.val(0)), strAddI(LI, truncI), truncI);
+        const inRange = andFold(strLeI(ctx.Int.val(0), kI), strLtI(kI, LI))!;
+        let pick: Term;
+        if (rc !== undefined) {
+          pick = ctx.String.val("");
+          for (let i = rc.length - 1; i >= 0; i--) {
+            pick = ctx.If(strEqI(kI, ctx.Int.val(i)), ctx.String.val(rc[i]!), pick);
+          }
+        } else {
+          pick = ctx.If(inRange, r.t.at(kI), ctx.String.val(""));
+        }
+        return iteVal(inRange, { kind: "str", t: pick }, { kind: "undef" });
+      };
       switch (m) {
         case "length": return { kind: "num", t: lenR(recv.t) };
         case "includes": {
@@ -3128,14 +3251,11 @@ const mergeBranch = (
         }
         case "charCodeAt": {
           const a0 = isNum(args[0]) ? args[0].t : null;
-          if (!a0) return { kind: "any" };
-          pushAsum(st, ctx.IsInt(a0));
-          return { kind: "num", t: ctx.ToReal(recv.t.at(ctx.ToInt(a0)).toCode() as never) as Num }; // toCode is Int-sorted; numbers are Real
+          return strCharCodeAt(recv, args[0], a0);
         }
         case "at": {
-          const a0 = isNum(args[0]) ? args[0].t : num(ctx, 0);
-          const idx = ctx.If(a0.lt(num(ctx, 0)), a0.add(lenR(recv.t)), a0);
-          return { kind: "str", t: recv.t.at(ctx.ToInt(idx)) };
+          const a0 = isNum(args[0]) ? args[0].t : null;
+          return strAt(recv, args[0], a0);
         }
         case "trim": {
           // Exact on the decision our guarded files make with trim: whether

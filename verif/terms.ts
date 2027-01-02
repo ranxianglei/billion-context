@@ -412,7 +412,10 @@ function bindMethods(ctx: Context): void {
     },
     toCode() {
       const av = typeof this.c === "string" ? this.c : undefined;
-      if (av !== undefined) return lit(this.ctx ?? ctx, String(av.codePointAt(0) ?? 0), "Int", av.codePointAt(0) ?? 0);
+      if (av !== undefined) {
+        if (av.length !== 1) throw new TypeError(`str.to_code requires a single character (got length ${av.length})`);
+        return lit(this.ctx ?? ctx, String(av.codePointAt(0)!), "Int", av.codePointAt(0)!);
+      }
       return (this.ctx ?? ctx).app1("str.to_code", this, "Int");
     },
     toInt() {
