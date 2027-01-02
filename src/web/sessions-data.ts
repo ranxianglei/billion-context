@@ -826,7 +826,7 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
 }
 
 function hitPct(input: number, cached: number): number | null {
-    return input > 0 ? Math.round((cached / input) * 100) : null;
+    return input > 0 ? Math.round((cached * 1000) / input) / 10 : null;
 }
 
 function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
