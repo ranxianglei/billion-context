@@ -2952,47 +2952,95 @@ const mergeBranch = (
           return { kind: "num", t: acc };
         }
         case "sort": {
-          // Rank-based comparator sort, works for any slot count N (O(N²) comparator calls,
-          // no permutation enumeration). rank_i = #{j real: cmp(v_i,v_j)<0} + #{j<i real: cmp==0}
-          // (stable). Output slot k takes the element whose rank is k. Elements at
-          // positions ≥ len are not "real" and keep rank undefined (slot falls through to undef).
-          const cb = at.arguments[0];
-          const n = recv.elems.length;
-          if (!cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) || !args[0] || args[0].kind !== "fn") {
-            degrade(st, at, `sort (n=${n})`);
-            return { kind: "any" };
+          // JS sort mutates the receiver IN PLACE and returns it. Two models:
+          //  - all CONSTANT elements with a concrete-result comparator: compute
+          //    the stable order by running the real comparator concretely (exact,
+          //    handles arbitrary comparator shapes);
+          //  - otherwise (symbolic elements and/or symbolic length): fall back to
+          //    the rank model — rank_i = #{j real: cmp(v_i,v_j)>0} + #{j<i real:
+          //    cmp==0} (stable; cmp(v_i,v_j)>0 means v_j precedes v_i), output
+          //    slot k takes the element whose rank is k. Positions ≥ len are
+          //    phantom slots (undefined).
+          // Both paths write the sorted array back to the receiver and its frame
+          // aliases and return that same array (#10110).
+          const nC = numC(recv.len);
+          if (nC !== undefined && nC <= 1) return recv; // JS: no comparator calls, receiver unchanged
+          if (nC !== undefined && recv.elems.length < nC) { degrade(st, at, "sort with unmodeled slots"); return { kind: "any" }; }
+          const cmpVal = args[0];
+          if (!at.arguments[0] || !cmpVal || cmpVal.kind !== "fn") { degrade(st, at, "sort without function comparator"); return { kind: "any" }; }
+          const cbFn = cmpVal as { kind: "fn"; node: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration; env: Frame };
+          const isConstElem = (v: SymVal): boolean => {
+            if (v.kind === "num") return numC(v.t) !== undefined && v.undefUnder === undefined;
+            if (v.kind === "bool") return boolConst.get(v.t) !== undefined && v.undefUnder === undefined;
+            if (v.kind === "str") return strConst.get(v.t) !== undefined && v.undefUnder === undefined;
+            return v.kind === "null" || v.kind === "undef";
+          };
+          let allConst = nC !== undefined;
+          if (allConst) {
+            for (let i = 0; i < nC!; i++) if (!isConstElem(recv.elems[i]!)) { allConst = false; break; }
           }
-          const cbFn = args[0] as { kind: "fn"; node: ts.ArrowFunction; env: Frame };
-          const real = (i: number): Bool<"main"> => recv.len.gt(num(ctx, i)); // i < len
-          const ranks: Num[] = [];
-          for (let i = 0; i < n; i++) {
-            let rank = num(ctx, 0);
-            for (let j = 0; j < n; j++) {
-              if (i === j) continue;
-              const realJ = real(j);
-              if (recv.elems[i] === recv.elems[j]) {
-                // identical values: comparator returns 0 (deterministic) — tie
-                rank = rank.add(ctx.If(realJ.and(bool(ctx, j < i)), num(ctx, 1), num(ctx, 0)) as Num);
-                continue;
-              }
+          let elems: SymVal[];
+          if (allConst) {
+            const n = nC!;
+            const order = Array.from({ length: n }, (_, i) => i);
+            let cmpOk = true;
+            order.sort((i, j) => {
+              if (!cmpOk) return 0;
               const r = invokeCallback(cbFn.node, [recv.elems[i]!, recv.elems[j]!], st, depth, cbFn.env);
-              if (!isNum(r)) { degrade(st, at, "sort comparator non-numeric"); return { kind: "any" }; }
-              const less = r.t.lt(num(ctx, 0)).and(realJ);
-              const tie = r.t.eq(num(ctx, 0)).and(realJ).and(bool(ctx, j < i));
-              rank = rank.add(ctx.If(less.or(tie), num(ctx, 1), num(ctx, 0)) as Num);
-            }
-            ranks.push(rank);
-          }
-          const elems: SymVal[] = [];
-          for (let k = 0; k < n; k++) {
-            let slot: SymVal = { kind: "undef" };
+              const c = isNum(r) ? numC(r.t) : undefined;
+              if (c === undefined) { cmpOk = false; return 0; }
+              return c < 0 ? -1 : c > 0 ? 1 : 0;
+            });
+            if (!cmpOk) { degrade(st, at, "sort comparator non-constant"); return { kind: "any" }; }
+            elems = order.map((i) => recv.elems[i]!);
+            for (let k = n; k < recv.elems.length; k++) elems.push(recv.elems[k]!);
+          } else {
+            const n = recv.elems.length;
+            const real = (i: number): Bool<"main"> => recv.len.gt(num(ctx, i)); // i < len
+            const ranks: Num[] = [];
             for (let i = 0; i < n; i++) {
-              const hit = numEq(ctx, ranks[i]!, num(ctx, k)).and(real(i));
-              slot = iteVal(hit, recv.elems[i]!, slot);
+              let rank = num(ctx, 0);
+              for (let j = 0; j < n; j++) {
+                if (i === j) continue;
+                const realJ = real(j);
+                if (recv.elems[i] === recv.elems[j]) {
+                  // identical values: comparator returns 0 (deterministic) — tie
+                  rank = rank.add(ctx.If(realJ.and(bool(ctx, j < i)), num(ctx, 1), num(ctx, 0)) as Num);
+                  continue;
+                }
+                const r = invokeCallback(cbFn.node, [recv.elems[i]!, recv.elems[j]!], st, depth, cbFn.env);
+                if (!isNum(r)) { degrade(st, at, "sort comparator non-numeric"); return { kind: "any" }; }
+                const precedes = r.t.gt(num(ctx, 0)).and(realJ); // cmp(v_i,v_j)>0 ⇒ v_j precedes v_i
+                const tie = r.t.eq(num(ctx, 0)).and(realJ).and(bool(ctx, j < i));
+                rank = rank.add(ctx.If(precedes.or(tie), num(ctx, 1), num(ctx, 0)) as Num);
+              }
+              ranks.push(rank);
             }
-            elems.push(slot);
+            elems = [];
+            for (let k = 0; k < n; k++) {
+              let slot: SymVal = { kind: "undef" };
+              for (let i = 0; i < n; i++) {
+                const hit = numEq(ctx, ranks[i]!, num(ctx, k)).and(real(i));
+                slot = iteVal(hit, recv.elems[i]!, slot);
+              }
+              elems.push(slot);
+            }
           }
-          return { kind: "arr", elems, len: recv.len };
+          const next: Extract<SymVal, { kind: "arr" }> = { kind: "arr", elems, len: recv.len };
+          let root: ts.Expression = at.expression;
+          while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = root.expression;
+          while (ts.isParenthesizedExpression(root) || ts.isAsExpression(root) || ts.isNonNullExpression(root)) root = root.expression;
+          if (ts.isIdentifier(root) && frame.vars.has(root.text)) {
+            const before = frame.vars.get(root.text);
+            const rebuilt = rebindArray(recv, next, at, st, frame);
+            if (frame.vars.get(root.text) === before) { degrade(st, at, "sort receiver chain not rebuildable"); return { kind: "any" }; }
+            for (const [vn, vv] of frame.vars) if (vv === recv) frame.vars.set(vn, next);
+            replaceAliasInFrame(frame, recv, next);
+            writeArrayAlias(recv, next, rebuilt); return next;
+          }
+          if (ts.isArrayLiteralExpression(root)) return next; // fresh literal: nothing to mutate in place
+          degrade(st, at, "sort receiver not a bound identifier chain");
+          return { kind: "any" };
         }
         case "forEach": {
           const cb = at.arguments[0];
