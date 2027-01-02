@@ -3146,13 +3146,20 @@ const mergeBranch = (
           const inWs = ctx.app2("str.in_re", recv.t, wsStar, "Bool") as Bool<"main">;
           return iteVal(inWs, { kind: "str", t: ctx.String.val("") }, recv);
         }
-        case "toLowerCase": return recv; // approximation: same, see README
+        case "toLowerCase":
         case "toUpperCase": {
-          // Concrete fold only: the ci() helper builds `[${ch}${ch.toUpperCase()}]`
-          // over literal chars — ASCII case map is exact there.
+          // JS case mapping is full-Unicode ("ß".toUpperCase() === "SS",
+          // "İ".toLowerCase() === "i\u0307") and SMT-LIB has no case-mapping
+          // op. Constant receivers fold through the host's exact JS mapping
+          // (verified against node); a symbolic receiver degrades LOUDLY —
+          // the old identity fold silently claimed "ABC".toLowerCase() ===
+          // "ABC" and zeroed scoreRelevance (kernel/src/compress.ts:3604).
           const c = strConst.get(recv.t);
-          if (c !== undefined && /^[ -~]*$/.test(c)) return { kind: "str", t: ctx.String.val(c.toUpperCase()) };
-          return recv;
+          if (c !== undefined) {
+            return { kind: "str", t: ctx.String.val(m === "toLowerCase" ? c.toLowerCase() : c.toUpperCase()) };
+          }
+          degrade(st, at, `symbolic receiver .${m}() (Unicode case mapping)`);
+          return { kind: "any" };
         }
         case "charAt": {
           const c = strConst.get(recv.t);
