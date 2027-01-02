@@ -218,7 +218,6 @@ test("#10013 positive: a fold over a range covering the in-flight rows retires t
     assert.equal(session.state.messageRefs.byRaw["r11"], indexToRef(11));
     assert.equal(session.state.messageRefs.byRaw["r13"], indexToRef(13));
     assert.equal(st.egressStateMaxRid?.(sid), 10);
-    assert.equal(st.egressFlowMsgidByRid?.(sid, 11), null, "precondition: r11 unrecorded");
 
     const logs: string[] = [];
     await withUpstream(

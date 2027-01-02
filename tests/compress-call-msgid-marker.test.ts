@@ -104,7 +104,7 @@ test("the marker is inside the reserved namespace but never a block carrier id",
     const msgid = rows[0].msgid;
     assert.ok(msgid.startsWith("acp_summary_"), "reserved namespace (excluded from host-id proof)");
     // A block carrier id is acp_summary_<blockId> (e.g. acp_summary_b1); the
-    // call marker must never collide with one (resolveAnchorIndex matches it).
+    // call marker must never collide with one.
     assert.notEqual(msgid, "acp_summary_b1");
     assert.ok(!/^acp_summary_b\d+$/.test(msgid));
 });
