@@ -1064,8 +1064,19 @@ function clearNoCeilingDegraded(session: { metadata: Record<string, unknown> }, 
  *  (they are collapse evidence, not proven health). With NO known ceiling the
  *  lane cannot judge collapse from intent: the value forwards verbatim but
  *  warns once per SESSION+model so the operator can declare the model's output
- *  cap to arm the rescue. Non-dsh lanes keep the old behavior byte-exact — a
- *  deliberately small budget elsewhere is intent, not collapse. */
+ *  cap to arm the rescue.
+ *  #2904 follow-up: the opencode plugin lane (`opencodeLane`) collapses the same
+ *  way — its V2 host stamps limit.output (= the ceiling) on a healthy turn and
+ *  decays the budget only via a window-minus-raw-history subtraction down to a
+ *  1024 floor. But the decay is GRADUAL, so a below-ceiling value is collapse
+ *  ONLY once it has ALSO fallen under OUTPUT_HIGH_WATER_TRUST_MIN; above that
+ *  line a deliberate cap (opencode V1's static 32000) is intent and passes
+ *  through. A thinking model handed the 1024 floor spends it all on reasoning,
+ *  emits zero visible text / tool calls, ends length, and the degenerate-turn
+ *  retry (#732/#821) inherits the same starved budget and loops forever — so the
+ *  collapse must be restored to a usable budget here, letting the model emit a
+ *  compress call or visible text. Other lanes keep the old behavior byte-exact —
+ *  a deliberately small budget elsewhere is intent, not collapse. */
 export function restoreOutputBudget(
     parsed: unknown,
     session: { id: string; metadata: Record<string, unknown> },
@@ -1073,6 +1084,8 @@ export function restoreOutputBudget(
     outputCeiling?: number,
     /** #3438: true when this lane's host stamps the model-declared maxTokens onto every main turn by contract (dsh/pi-ai buildBaseOptions default) — see the doc above. */
     dshLane?: boolean,
+    /** #2904 follow-up: true when this is the opencode plugin lane (x-bili-plugin: opencode). Its V2 host stamps limit.output when healthy and decays the budget only via a window-minus-raw-history subtraction, so a below-ceiling budget that has ALSO fallen under the trust line is a raw-history collapse, not intent — see the doc above. */
+    opencodeLane?: boolean,
 ): void {
     const field = outputBudgetField(parsed);
     if (!field) return;
@@ -1086,7 +1099,17 @@ export function restoreOutputBudget(
     // #3438: on the dsh lane a below-ceiling tool-carrying budget IS the collapse
     // signature (see the doc above) — it must not pass through as "healthy", and
     // it must not seed the high-water as if it were proven health.
-    const collapsed = dshLane === true && ceiling !== undefined && value < ceiling;
+    // #2904 follow-up: the opencode plugin lane collapses the same way, but its
+    // budget decays GRADUALLY (window − raw-history estimate) down to a 1024 floor
+    // instead of snapping straight below the ceiling. A healthy opencode turn
+    // stamps limit.output (= the ceiling); only the raw-history subtraction pulls
+    // it down. So a below-ceiling budget is collapse ONLY once it has also fallen
+    // under the trust line (OUTPUT_HIGH_WATER_TRUST_MIN) — above that line a
+    // deliberate cap (e.g. opencode V1's static 32000) must still pass through.
+    const collapsed = ceiling !== undefined && value < ceiling && (
+        dshLane === true ||
+        (opencodeLane === true && value < OUTPUT_HIGH_WATER_TRUST_MIN)
+    );
     if (value > SIDE_REQUEST_MAX_TOKENS && !collapsed) {
         session.metadata.outputBudgetHighWater = value;
         // #2904: a healthy (non-starved) budget means the client's own estimate
@@ -1151,7 +1174,9 @@ export function restoreOutputBudget(
         // #3438: the <=200 starve keeps its original wording; a mid-band
         // collapse names itself so the incident log distinguishes the two entries.
         const origin = collapsed && value > SIDE_REQUEST_MAX_TOKENS
-            ? "#3438: dsh-lane mid-band collapse above the <=200 starve gate"
+            ? (opencodeLane === true && dshLane !== true
+                ? "#2904: opencode-lane raw-history collapse below the trust line"
+                : "#3438: dsh-lane mid-band collapse above the <=200 starve gate")
             : "#546: client shrank it from its raw-history estimate";
         log("info", `[${session.id}] output budget restored ${value} -> ${target} (${origin}${note})`);
     }

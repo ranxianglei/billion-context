@@ -3144,7 +3144,12 @@ async function handleRequest(
             // The plugin-stamped lane is the live path; the clientHint arm is defensive —
             // it matches only if some dsh build's wire identity is literally "dsh".
             const dshRestoreLane = pluginAgent === "dsh" || session.metadata.clientHint === "dsh";
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane);
+            // #2904 follow-up: the opencode plugin lane decays its output budget
+            // via a window-minus-raw-history subtraction down to a 1024 floor; a
+            // below-trust-line budget is that collapse, not intent — arm the same
+            // rescue so a thinking model is not starved into a degenerate-turn loop.
+            const opencodeRestoreLane = pluginAgent === "opencode";
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane, opencodeRestoreLane);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).
