@@ -388,7 +388,7 @@ function bindMethods(ctx: Context): void {
       const c = this.ctx ?? ctx;
       const av = typeof this.c === "string" ? this.c : undefined;
       const bv = typeof s.c === "string" ? s.c : undefined;
-      if (av !== undefined && bv !== undefined) return lit(c, String(bv.startsWith(av)), "Bool", bv.startsWith(av));
+      if (av !== undefined && bv !== undefined) return lit(c, String(av.startsWith(bv)), "Bool", av.startsWith(bv));
       // SMT-LIB (str.prefixof s t) = "s is a prefix of t" — the RECEIVER (this)
       // is the string being tested, the ARG is the prefix, so arg goes FIRST.
       return c.app2("str.prefixof", s, this, "Bool");
@@ -397,7 +397,7 @@ function bindMethods(ctx: Context): void {
       const c = this.ctx ?? ctx;
       const av = typeof this.c === "string" ? this.c : undefined;
       const bv = typeof s.c === "string" ? s.c : undefined;
-      if (av !== undefined && bv !== undefined) return lit(c, String(bv.endsWith(av)), "Bool", bv.endsWith(av));
+      if (av !== undefined && bv !== undefined) return lit(c, String(av.endsWith(bv)), "Bool", av.endsWith(bv));
       // (str.suffixof s t) = "s is a suffix of t" — arg (the suffix) goes FIRST.
       return c.app2("str.suffixof", s, this, "Bool");
     },
