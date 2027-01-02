@@ -8040,8 +8040,14 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
 
     const ca = resolveCaCertPath(process.env);
     const env = buildPiEnv(handle.origin, ca, stripInheritedProxy(process.env));
-    const sessionDir = path.join(os.tmpdir(), `bili-pi-test-${Date.now()}`);
-    fs.mkdirSync(sessionDir, { recursive: true });
+    let sessionDir: string;
+    try {
+        sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-pi-test-"));
+    } catch (err) {
+        console.error(`bili: failed to create pi test session dir: ${err instanceof Error ? err.message : String(err)}`);
+        await stopProxyGuarded(handle, deps.fetchHealthInfo ?? fetchHealthInfoDefault);
+        throw err;
+    }
     const args = [
         "-p",
         "--no-session",
@@ -8063,6 +8069,9 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
         console.error(`bili: pi test failed: ${err instanceof Error ? err.message : String(err)}`);
         code = 1;
     } finally {
+        try {
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+        } catch {}
         await stopProxyGuarded(handle, deps.fetchHealthInfo ?? fetchHealthInfoDefault);
     }
     process.exit(code ?? 0);
