@@ -1,5 +1,5 @@
 /**
- * #3133: per-session ingest watermark — O(new messages) per save.
+ * #3133: per-session ingest watermark — bounded old payload work per save.
  *
  * The full-log ingest cost (JSON.stringify + sha256 per message + a scan of
  * every existing row) made each shadow/full save O(full log): ~25-40ms per
@@ -15,7 +15,7 @@
  * watermark can only ever cost one redundant full write, never wrong rows.
  */
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -97,6 +97,25 @@ function stats(shadow: UnifiedShadow): StatsView {
     return (shadow as unknown as { stats: StatsView }).stats;
 }
 
+function openFixture(t: TestContext) {
+    const dir = tmpdir("bili-wm-prefix-");
+    const { shadow, store } = openShadow(dir);
+    const writer = shadow["sync"];
+    assert.ok(writer);
+    let closed = false;
+    function close() {
+        if (closed) return;
+        shadow.close();
+        store.close();
+        closed = true;
+    }
+    t.after(() => {
+        close();
+        rmBestEffort(dir);
+    });
+    return { shadow, store, writer, db: writer["db"], dir, close };
+}
+
 function view(store: UnifiedStore, id: string): ReturnType<typeof loadLegacyView> {
     const session = store.getSessionRow(id);
     assert.ok(session, `session row must exist: ${id}`);
@@ -118,7 +137,488 @@ function assertDeltaMatchesFull(store: UnifiedStore, legacy: LegacySessionLike):
     assert.deepEqual(view(store, legacy.id), before, "delta-written rows must equal a full re-ingest's");
 }
 
-test("watermark: steady-state saves cost O(new messages), not O(full log)", () => {
+function response(i: number, text: string) {
+    return {
+        ...msg(i, text), role: "assistant" as const,
+        rawResponsesItem: { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+    };
+}
+
+function beforeSample(t: TestContext, first: CoreMessage = response(0, "before"), second: CoreMessage = msg(1)) {
+    const fixture = openFixture(t);
+    const messages = Array.from({ length: 12 }, (_, i) => msg(i));
+    messages[0] = first;
+    messages[1] = second;
+    const legacy = mkLegacy("wm-sample", messages);
+    function save(raw = true) {
+        const tail = { lastMessages: messages, lastMessagesFolded: legacy.lastMessagesFolded };
+        fixture.shadow.record(legacy, raw ? tail : undefined);
+    }
+    for (let i = 0; i < 20; i++) save();
+    assert.equal(fixture.shadow.stats.verifyOk, 1);
+    assert.equal(fixture.shadow.stats.deltaIngests, 19);
+    messages[0] = response(0, "edited");
+    messages.push(msg(12));
+    return { ...fixture, legacy, messages, save };
+}
+
+test("watermark: five predecessors reject same-id, same-length edits before writing any delta rows", (t) => {
+    const { shadow, store, db } = openFixture(t);
+    for (let index = 4; index < 9; index++) {
+        const messages = Array.from({ length: 10 }, (_, i) => msg(i));
+        messages[index] = response(index, "A".repeat(233));
+        const legacy = mkLegacy("wm-same-" + index, messages);
+        shadow.record(legacy);
+        const mark = store.ingestWatermark(legacy.id);
+        messages[index] = response(index, "B".repeat(233));
+        if (index % 2) messages.push(msg(10));
+        const changes = () => db.prepare("SELECT total_changes() AS n").get();
+        const before = changes();
+        assert.equal(shadow["ingestDelta"](legacy, true), false);
+        assert.deepEqual(changes(), before);
+        assert.deepEqual(store.ingestWatermark(legacy.id), mark);
+        shadow.record(legacy, index % 2 ? { lastMessages: messages } : undefined);
+        assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+        messages.push(msg(11));
+        assert.equal(shadow["ingestDelta"](legacy, true), true);
+    }
+});
+
+test("watermark: detect moved and repeated ids below the probes, then accept sparse repeated seqs", (t) => {
+    const { shadow, store } = openFixture(t);
+    const messages = Array.from({ length: 24 }, (_, i) => msg(i));
+    const legacy = mkLegacy("wm-ordered-ids", messages);
+    shadow.record(legacy);
+    [messages[2], messages[4]] = [messages[4], messages[2]];
+    messages[3] = messages[5];
+    messages.push(msg(24));
+    shadow.record(legacy, { lastMessages: messages });
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+    assert.equal(shadow.stats.deltaIngests, 0);
+    messages.push(msg(25));
+    shadow.record(legacy, { lastMessages: messages });
+    assert.equal(shadow.stats.deltaIngests, 1);
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+});
+
+test("watermark: another session observing a foreign commit cannot revalidate a stale prefix or ref cache", (t) => {
+    const { shadow, store } = openFixture(t);
+    const messages = Array.from({ length: 12 }, (_, i) => msg(i));
+    const legacy = mkLegacy("wm-version", messages);
+    legacy.state.messageRefs = { byRaw: { h_msg1: "m00001" }, byRef: { m00001: "h_msg1" } };
+    legacy.state.lastPassIds = ["h_msg1"];
+    const raw = { lastMessages: messages };
+    shadow.record(legacy, raw);
+    const foreign = structuredClone(legacy);
+    assert.ok(foreign.lastMessages);
+    foreign.lastMessages[1] = msg(1, "external");
+    foreign.state.messageRefs = { byRaw: { h_msg1: "m00002" }, byRef: { m00002: "h_msg1" } };
+    foreign.state.lastPassIds = ["h_msg2"];
+    assert.ok(store.ingestSession(planIngest(foreign), undefined, { completeLog: true }));
+    shadow.record(mkLegacy("wm-other", [msg(1)]));
+    messages.push(msg(12));
+    shadow.record(legacy, raw);
+    assert.equal(shadow.stats.deltaIngests, 0);
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+    assert.deepEqual(view(store, legacy.id).state.messageRefs, legacy.state.messageRefs);
+    assert.equal(store.getStateFields(legacy.id)?.lastPassIds, JSON.stringify(legacy.state.lastPassIds));
+    shadow.record(legacy, raw);
+    assert.equal(shadow.stats.deltaIngests, 1);
+});
+
+for (const sameSession of [true, false]) {
+    test("watermark: racing delta fallback with a commit to " + (sameSession ? "the same session" : "another session"), (t) => {
+        const { shadow, store, writer } = openFixture(t);
+        const base = [msg(0), msg(1)];
+        const legacy = mkLegacy("wm-fallback", base);
+        shadow.record(legacy, { lastMessages: base });
+        const foreign = mkLegacy(sameSession ? legacy.id : "wm-peer", [...base, msg(20)]);
+        const ingest = writer.ingestSession.bind(writer);
+        let raced = false;
+        writer.ingestSession = (...args) => {
+            if (args[1] && !raced) {
+                raced = true;
+                store.ingestSession(planIngest(foreign), undefined, { completeLog: true });
+            }
+            return ingest(...args);
+        };
+        const local = [...base, msg(30)];
+        shadow.record(legacy, { lastMessages: local });
+        assert.ok(raced);
+        assert.deepEqual(view(store, foreign.id).lastMessages, foreign.lastMessages);
+        assert.deepEqual(store.ingestWatermark(foreign.id), { seq: 2, tailSeqs: [0, 1, 2] });
+        assert.equal(shadow.stats.deltaIngests, 0);
+        assert.equal(shadow.stats.ingests, sameSession ? 1 : 2);
+        assert.equal(shadow.ingestFailures, sameSession ? 1 : 0);
+        if (!sameSession) assert.deepEqual(view(store, legacy.id).lastMessages, local);
+    });
+}
+
+test("watermark: racing sampled repair must preserve a peer's committed watermark", (t) => {
+    const { shadow, store, writer, save, messages, legacy } = beforeSample(t);
+    const foreign = mkLegacy(legacy.id, [...messages, msg(20)]);
+    const ingest = writer.ingestSession.bind(writer);
+    let committed: ReturnType<UnifiedStore["ingestWatermark"]> = null;
+    writer.ingestSession = (...args) => {
+        if (!args[1] && args[2]?.expectedDataVersion !== undefined && !committed) {
+            store.ingestSession(planIngest(foreign), undefined, { completeLog: true });
+            committed = store.ingestWatermark(legacy.id);
+        }
+        return ingest(...args);
+    };
+    save();
+    assert.ok(committed);
+    assert.deepEqual(view(store, legacy.id).lastMessages, foreign.lastMessages);
+    assert.deepEqual(store.ingestWatermark(legacy.id), committed);
+    assert.equal(shadow.stats.verifyDrift, 0);
+    assert.equal(shadow.stats.verifyOk, 1);
+    assert.equal(shadow.driftedSessions.has(legacy.id), false);
+});
+
+test("watermark: racing commit before sampled read wins over the older local view", (t) => {
+    const { shadow, store, writer, save, messages, legacy } = beforeSample(t);
+    const foreign = mkLegacy(legacy.id, [...messages, msg(20)]);
+    const read = writer.getSessionRow.bind(writer);
+    writer.getSessionRow = (...args) => {
+        writer.getSessionRow = read;
+        assert.ok(store.ingestSession(planIngest(foreign), undefined, { completeLog: true }));
+        return read(...args);
+    };
+    save();
+    assert.deepEqual(view(store, legacy.id).lastMessages, foreign.lastMessages);
+    assert.ok(store.ingestWatermark(legacy.id));
+    assert.equal(shadow.stats.verifyDrift, 0);
+    assert.equal(shadow.stats.verifyOk, 1);
+    assert.equal(shadow.ingestFailures, 0);
+});
+
+test("watermark: malformed pointers still recover through full ingest", (t) => {
+    const { shadow, store, db } = openFixture(t);
+    const messages = [msg(0), msg(1)];
+    const legacy = mkLegacy("wm-malformed", messages);
+    shadow.record(legacy);
+    db.prepare("UPDATE sessions SET tail_json = '{' WHERE session_id = ?").run(legacy.id);
+    messages.push(msg(2));
+    shadow.record(legacy);
+    assert.equal(shadow.ingestFailures, 0);
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+});
+
+for (const field of ["requests", "nextBlockId"] as const) {
+    test("watermark: racing peer advanced " + field + " without changing the tail", (t) => {
+        const { shadow, store, writer } = openFixture(t);
+        const base = [msg(0), msg(1)];
+        const legacy = mkLegacy("wm-counters", base);
+        shadow.record(legacy, { lastMessages: base });
+        const foreign = structuredClone(legacy);
+        if (field === "requests") foreign.stats.requests = 2;
+        else foreign.state.nextBlockId = 2;
+        const ingest = writer.ingestSession.bind(writer);
+        writer.ingestSession = (...args) => {
+            writer.ingestSession = ingest;
+            store.ingestSession(planIngest(foreign));
+            return ingest(...args);
+        };
+        shadow.record(legacy, { lastMessages: [...base, msg(30)] });
+        assert.equal(store.sessionCounters(legacy.id)?.[field], 2);
+        assert.deepEqual(view(store, legacy.id).lastMessages, base);
+        assert.equal(shadow.ingestFailures, 1);
+    });
+}
+
+test("watermark: a versioned delta cannot roll back counters on the same connection", (t) => {
+    const { shadow, writer } = openFixture(t);
+    const messages = [msg(0), msg(1)];
+    const legacy = mkLegacy("wm-counter-reuse", messages);
+    shadow.record(legacy, { lastMessages: messages });
+    const fresh = structuredClone(legacy);
+    fresh.stats.requests = 3;
+    assert.ok(writer.ingestSession(planIngest(fresh)));
+    shadow.record(legacy, { lastMessages: [...messages, msg(2)] });
+    assert.equal(writer.sessionCounters(legacy.id)?.requests, 3);
+    assert.deepEqual(view(writer, legacy.id).lastMessages, messages);
+    assert.equal(shadow.stats.deltaIngests, 0);
+    assert.equal(shadow.ingestFailures, 1);
+});
+
+test("watermark: only a direct empty delta can narrow the view to a matching suffix", (t) => {
+    const { writer } = openFixture(t);
+    const id = "wm-suffix";
+    const messages = [msg(0), msg(1), msg(2), msg(3)];
+    assert.ok(writer.ingestSession(planIngest(mkLegacy(id, messages))));
+    const boundary = writer.probeIngestBoundary(id, 3);
+    assert.ok(boundary);
+    const version = writer.lastIngestDataVersion;
+    assert.ok(version !== undefined);
+    const attempt = (pointers: number[], extra: CoreMessage[], expectedDataVersion?: number) => {
+        const tail = [...pointers.map(i => messages[i]), ...extra];
+        const plan = planIngestDelta(mkLegacy(id, tail), 3, pointers, boundary, true);
+        assert.ok(plan);
+        return writer.ingestSession(plan, {
+            trustedSeq: 3, trustedTailSeqs: pointers, boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash,
+        }, { expectedDataVersion });
+    };
+    assert.equal(attempt([0, 3], []), false);
+    assert.equal(attempt([2, 1, 3], []), false);
+    assert.equal(attempt([2, 3], [msg(4)]), false);
+    assert.equal(attempt([2, 3], [], version), false);
+    assert.deepEqual(writer.tailSeqs(id), [0, 1, 2, 3]);
+    assert.equal(attempt([2, 3], []), true);
+    assert.deepEqual(writer.tailSeqs(id), [2, 3]);
+    assert.equal(writer.getMessages(id).length, 4);
+});
+
+test("watermark: racing old delta cannot hide a newer same-connection append", (t) => {
+    const { writer } = openFixture(t);
+    const id = "wm-old-plan";
+    const base = [msg(0), msg(1)];
+    assert.ok(writer.ingestSession(planIngest(mkLegacy(id, base))));
+    const boundary = writer.probeIngestBoundary(id, 1);
+    assert.ok(boundary);
+    const old = planIngestDelta(mkLegacy(id, [...base, msg(30)]), 1, [0, 1], boundary, true);
+    assert.ok(old);
+    const current = mkLegacy(id, [...base, msg(20)]);
+    assert.ok(writer.ingestSession(planIngest(current)));
+    assert.equal(writer.ingestSession(old, {
+        trustedSeq: 1, trustedTailSeqs: [0, 1], boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash,
+    }), false);
+    assert.deepEqual(view(writer, id).lastMessages, current.lastMessages);
+});
+
+test("watermark: a sample repairs all older raw text edits, including the matching Responses wire item", (t) => {
+    const { shadow, store, messages, legacy, save, dir, close } = beforeSample(t);
+    messages[5] = msg(5, "second edit");
+    save();
+    assert.equal(shadow.stats.verifySamples, 2);
+    assert.equal(shadow.stats.verifyOk, 2);
+    assert.equal(shadow.stats.verifyDrift, 0);
+    assert.equal(shadow.driftedSessions.has(legacy.id), false);
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+    assert.ok(store.ingestWatermark(legacy.id));
+    messages.push(msg(13));
+    save();
+    assert.equal(shadow.stats.deltaIngests, 21);
+    close();
+    const reopened = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        assert.deepEqual(view(reopened, legacy.id).lastMessages, messages);
+        assert.deepEqual(reopened["db"].prepare("PRAGMA foreign_key_check").all(), []);
+        const orphaned = reopened["db"].prepare(
+            "SELECT hash FROM content c WHERE refcount <> " +
+            "(SELECT COUNT(*) FROM messages WHERE content_hash = c.hash) + " +
+            "(SELECT COUNT(*) FROM message_media WHERE media_hash = c.hash)",
+        ).all();
+        assert.deepEqual(orphaned, []);
+    } finally {
+        reopened.close();
+    }
+});
+
+test("watermark: compare carried first-sight stamps against the column during sampled text repair", (t) => {
+    const first = 1_700_000_000_000;
+    const { shadow, store, db, legacy, messages, save } = beforeSample(t,
+        { ...response(0, "before"), ts: first }, { ...msg(1), ts: 0 });
+    // A rendered prefix can carry the batch stamp back, while raw messages
+    // omit it. Pre-v10 rows have no stamp to render or backfill.
+    db.prepare("UPDATE messages SET ts = NULL WHERE session_id = ? AND seq = 4").run(legacy.id);
+    const before = store.getMessages(legacy.id);
+    const batch = before[2].ts;
+    assert.ok(typeof batch === "number");
+    messages[0].ts = first;
+    messages[1] = { ...msg(1, "another edit"), ts: 0 };
+    messages[2].ts = batch;
+    save();
+    assert.equal(shadow.stats.verifyOk, 2);
+    assert.equal(shadow.stats.verifyDrift, 0);
+    const rows = new Map(store.getMessages(legacy.id).map(row => [row.msgId, row]));
+    assert.equal(view(store, legacy.id).lastMessages?.[0].text, "edited");
+    assert.equal(view(store, legacy.id).lastMessages?.[1].text, "another edit");
+    assert.deepEqual(messages.slice(0, 5).map(m => rows.get(m.id)?.ts), [first, 0, batch, before[3].ts, null]);
+    assert.equal(messages[0].ts, first);
+});
+
+for (const stamp of [1_700_000_000_000, null]) {
+    test("watermark: a conflicting stamp vetoes sampled repair and preserves the first stamp " + stamp, (t) => {
+        const { shadow, store, db, legacy, messages, save } = beforeSample(t, response(0, "before"),
+            stamp === null ? msg(1) : { ...msg(1), ts: stamp });
+        if (stamp === null) db.prepare("UPDATE messages SET ts = NULL WHERE session_id = ? AND seq = 1").run(legacy.id);
+        messages[1].ts = 1_700_000_000_001;
+        save();
+        assert.equal(shadow.stats.verifyDrift, 1);
+        assert.equal(store.ingestWatermark(legacy.id), null);
+        assert.equal(view(store, legacy.id).lastMessages?.[0].text, "before");
+        assert.equal(store.getMessages(legacy.id)[1].ts, stamp);
+    });
+}
+
+const uuidA = "10000000-0000-4000-8000-00000000000a";
+const uuidB = "10000000-0000-4000-8000-00000000000b";
+
+test("watermark: a UUID-shaped text edit survives sampling and a second connection reads the new bytes", (t) => {
+    const { shadow, store, messages, legacy, save } = beforeSample(t, msg(0, uuidA));
+    messages[0] = msg(0, uuidB);
+    save();
+    assert.equal(shadow.stats.verifyOk, 2);
+    assert.equal(shadow.stats.verifyDrift, 0);
+    assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+});
+
+function annotatedResponse(text: string, itemId: string, annotationId: string) {
+    const message = response(1, text);
+    return {
+        ...message,
+        rawResponsesItem: {
+            ...message.rawResponsesItem, id: itemId,
+            content: [{ ...message.rawResponsesItem.content[0], annotations: [{ id: annotationId }] }],
+        },
+    };
+}
+
+for (const field of ["rawResponsesItem.id", "annotations", "another slot"]) {
+    test("watermark: a masked UUID change in " + field + " vetoes repair of every slot", (t) => {
+        const before = annotatedResponse("old", uuidA, uuidA);
+        const { shadow, store, messages, legacy, save } = beforeSample(t, response(0, "before"), before);
+        messages[1] = annotatedResponse(
+            field === "another slot" ? "old" : "edited",
+            field === "annotations" ? uuidA : uuidB,
+            field === "annotations" ? uuidB : uuidA,
+        );
+        save();
+        assert.equal(shadow.stats.verifyOk, 1);
+        assert.equal(shadow.stats.verifyDrift, 1);
+        assert.ok(shadow.driftedSessions.has(legacy.id));
+        assert.equal(store.ingestWatermark(legacy.id), null);
+        assert.deepEqual(view(store, legacy.id).lastMessages?.slice(0, 2), [response(0, "before"), before]);
+    });
+}
+
+test("watermark: JSON key order and omitted undefined fields do not veto a mirrored text edit", (t) => {
+    const before = annotatedResponse("old", uuidA, uuidA);
+    const { shadow, store, messages, legacy, save } = beforeSample(t, response(0, "before"), before);
+    const edited = annotatedResponse("edited", uuidA, uuidA);
+    const reordered = { ...edited, rawResponsesItem: { id: uuidA, extra: undefined, type: "message", role: "assistant", content: edited.rawResponsesItem.content } };
+    messages[1] = reordered;
+    save();
+    assert.equal(shadow.stats.verifyOk, 2);
+    assert.deepEqual(view(store, legacy.id).lastMessages?.[1], edited);
+});
+
+for (const cause of ["timestamp", "role", "wire", "stale mirror", "folded", "no raw", "state", "concurrent commit", "rollback"]) {
+    test("watermark: sampled repair fails closed on " + cause, (t) => {
+        const { shadow, writer, store, db, messages, legacy, save } = beforeSample(t);
+        if (cause === "timestamp") messages[1].ts = 1_800_000_000_000;
+        if (cause === "role") messages[1].role = "user";
+        if (cause === "wire") {
+            const changed = response(0, "edited");
+            changed.rawResponsesItem.content[0].text = "unrelated";
+            messages[0] = changed;
+        }
+        if (cause === "stale mirror") messages[0] = { ...response(0, "before"), text: "edited" };
+        if (cause === "folded") legacy.lastMessagesFolded = true;
+        if (cause === "state") legacy.state.messageRefs = { byRaw: { h_msg0: "m00001" }, byRef: { m00001: "wrong" } };
+        if (cause === "concurrent commit") {
+            const read = writer.getMessages.bind(writer);
+            writer.getMessages = (...args) => {
+                const rows = read(...args);
+                writer.getMessages = read;
+                store["db"].prepare("UPDATE sessions SET updated_at = 888 WHERE session_id = ?").run(legacy.id);
+                return rows;
+            };
+        }
+        if (cause === "rollback") db.exec("CREATE TEMP TRIGGER fail_repair BEFORE INSERT ON messages WHEN NEW.msg_id = 'h_msg0' BEGIN SELECT RAISE(ABORT, 'injected repair failure'); END");
+        save(cause !== "no raw");
+        assert.equal(shadow.stats.verifyDrift, 1);
+        assert.ok(shadow.driftedSessions.has(legacy.id));
+        assert.equal(store.ingestWatermark(legacy.id), null);
+        assert.equal(view(store, legacy.id).lastMessages?.[0].text, "before");
+        if (cause === "concurrent commit") assert.equal(store.getSessionRow(legacy.id)?.updatedAt, 888);
+        if (cause === "rollback") {
+            db.exec("DROP TRIGGER fail_repair");
+            save();
+            assert.deepEqual(view(store, legacy.id).lastMessages, messages);
+        }
+    });
+}
+
+test("watermark: active egress retains its own verifier and empty block reconciliation", (t) => {
+    const { shadow, writer, messages, legacy, save } = beforeSample(t);
+    legacy.metadata.egressAuthority = true;
+    const blockView = writer.egressBlockView.bind(writer);
+    let reads = 0;
+    writer.egressBlockView = (...args) => {
+        reads++;
+        return blockView(...args);
+    };
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    try {
+        save();
+    } finally {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    }
+    assert.equal(shadow.stats.ingests, 21);
+    assert.equal(shadow.stats.verifySamples, 1);
+    assert.equal(shadow.stats.verifyDrift, 0);
+    assert.equal(reads, 1);
+    assert.equal(writer.getMessages(legacy.id).length, messages.length);
+});
+
+test("watermark: reuse one upsert when refreshing dead refs against a trusted prefix", (t) => {
+    const { shadow, db, store } = openFixture(t);
+    const legacy = mkLegacy("wm-dead", [msg(0), msg(1)]);
+    legacy.state.deadRefs = ["m00001", "m00002", "m00003"];
+    shadow.record(legacy);
+    legacy.lastSeen++;
+    legacy.state.deadRefs = ["m00001", "m00002"];
+    const prepare = db.prepare.bind(db);
+    let upserts = 0;
+    db.prepare = sql => {
+        if (sql.startsWith("INSERT INTO dead_refs ")) upserts++;
+        return prepare(sql);
+    };
+    shadow.record(legacy);
+    assert.equal(shadow.stats.deltaIngests, 1);
+    assert.deepEqual(store.getDeadRefs(legacy.id), [
+        { ord: 0, ref: "m00001", refNum: 1, recordedAt: legacy.lastSeen },
+        { ord: 1, ref: "m00002", refNum: 2, recordedAt: legacy.lastSeen },
+    ]);
+    assert.equal(upserts, 1);
+});
+
+test("watermark: a failed dead-ref update rolls back the tail and invalidates cached block bounds", (t) => {
+    const { shadow, db, store } = openFixture(t);
+    const messages = [msg(0), msg(1), msg(2)];
+    const legacy = mkLegacy("wm-retry", messages);
+    const ids = messages.map(m => m.id);
+    legacy.state.blocks = [{
+        blockId: "b1", runId: "r1", tier: 1, active: true, createdAt: 100, summary: "summary",
+        directMessageIds: ids, effectiveMessageIds: ids, directBlockIds: [],
+        compressedTokens: 1, survivedCount: 0, generation: "young",
+    }];
+    legacy.state.nextBlockId = 2;
+    legacy.blockContents.set("b1", { one: null, full: { text: "summary", count: 3 } });
+    legacy.state.deadRefs = ["m00001", "m00002", "m00003"];
+    shadow.record(legacy, { lastMessages: messages });
+    messages.push(msg(3));
+    assert.equal(shadow["ingestDelta"](legacy, true), true);
+    const bounds = () => db.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ?").get(legacy.id);
+    const before = bounds();
+    const refs = store.getDeadRefs(legacy.id);
+    db.prepare("UPDATE messages SET retired_at = 103 WHERE session_id = ? AND seq = 0").run(legacy.id);
+    db.exec("CREATE TEMP TRIGGER fail_dead BEFORE UPDATE ON dead_refs WHEN NEW.ord = 1 BEGIN SELECT RAISE(ABORT, 'injected dead-ref failure'); END");
+    legacy.state.deadRefs = ["m00007", "m00008"];
+    messages.push(msg(4));
+    assert.equal(shadow["ingestDelta"](legacy, true), false);
+    assert.deepEqual(store.getDeadRefs(legacy.id), refs);
+    assert.deepEqual(store.ingestWatermark(legacy.id)?.tailSeqs, [0, 1, 2, 3]);
+    assert.deepEqual(bounds(), before);
+    db.exec("DROP TRIGGER fail_dead");
+    assert.equal(shadow["ingestDelta"](legacy, true), true);
+    assert.deepEqual(store.ingestWatermark(legacy.id)?.tailSeqs, [0, 1, 2, 3, 4]);
+    assert.deepEqual(store.getDeadRefs(legacy.id).map(row => row.ref), legacy.state.deadRefs);
+    assert.deepEqual({ ...bounds() as Record<string, number> }, { start_seq: 1, end_seq: 2 });
+});
+
+test("watermark: steady-state payload work covers at most six trusted slots plus new messages", () => {
     const dir = tmpdir("bili-wm-steady-");
     try {
         const { shadow, store } = openShadow(dir);
@@ -132,21 +632,23 @@ test("watermark: steady-state saves cost O(new messages), not O(full log)", () =
             assert.equal(ingestSerializations.count, n, "full ingest serializes every message once");
             assert.deepEqual(store.ingestWatermark("wm-steady"), { seq: n - 1, tailSeqs: Array.from({ length: n }, (_, i) => i) });
 
-            // +1 message: probe(1) + new(1) — 2 serializations, not 13.
+            // The prefix digest covers ids only. The payload check is bounded.
             legacy = mkLegacy("wm-steady", Array.from({ length: n + 1 }, (_, i) => msg(i)));
             ingestSerializations.count = 0;
             shadow.record(legacy);
             assert.equal(stats(shadow).deltaIngests, 1, "second save must take the delta path");
-            assert.equal(ingestSerializations.count, 2, "delta serializes only the boundary probe + the new message");
+            assert.equal(ingestSerializations.count, 7, "six probes + one new message");
             assert.equal(store.getMessages("wm-steady").length, n + 1, "row count tracks the tail");
-            assertDeltaMatchesFull(store, legacy);
+            // Keep the oracle on the same connection so it does not invalidate the next delta.
+            assert.ok(shadow["sync"]);
+            assertDeltaMatchesFull(shadow["sync"], legacy);
 
-            // +3 messages: probe(1) + new(3) — cost scales with NEW, not total.
+            // +3 messages: six probes + three new messages.
             legacy = mkLegacy("wm-steady", Array.from({ length: n + 4 }, (_, i) => msg(i)));
             ingestSerializations.count = 0;
             shadow.record(legacy);
             assert.equal(stats(shadow).deltaIngests, 2);
-            assert.equal(ingestSerializations.count, 4);
+            assert.equal(ingestSerializations.count, 9);
             const mark = store.ingestWatermark("wm-steady");
             assert.ok(mark, "watermark re-established after each delta");
             assert.equal(mark.seq, n + 3, "watermark names the last tail message's seq");
@@ -171,8 +673,7 @@ test("watermark: zero-new-message save stays on the delta path", () => {
             assert.equal(stats(shadow).deltaIngests, 0, "first save is a full ingest");
 
             // Same tail, changed metadata only (stats bump): the delta path
-            // must commit an EMPTY delta — sessions-row write, zero message
-            // serializations, not a full re-ingest.
+            // must commit an empty delta after probing the existing window.
             const tailNow = legacy.lastMessages ?? [];
             legacy = mkLegacy("wm-idle", tailNow);
             legacy.stats = { requests: 2 };
@@ -181,7 +682,7 @@ test("watermark: zero-new-message save stays on the delta path", () => {
             // passes it whenever lastMessages is non-empty).
             shadow.record(legacy, { lastMessages: tailNow });
             assert.equal(stats(shadow).deltaIngests, 1, "metadata-only save must not fall back to full");
-            assert.equal(ingestSerializations.count, 1, "only the boundary probe serializes");
+            assert.equal(ingestSerializations.count, 6, "only the six most recent slots serialize");
             assert.equal(store.getMessages("wm-idle").length, n, "no message rows change");
             assert.deepEqual(store.ingestWatermark("wm-idle"), { seq: n - 1, tailSeqs: Array.from({ length: n }, (_, i) => i) });
             assertDeltaMatchesFull(store, legacy);
@@ -260,7 +761,7 @@ test("watermark: delta survives a fold (holes above the trusted tip)", () => {
             ingestSerializations.count = 0;
             shadow.record(mkLegacy("wm-fold", tail2));
             assert.equal(stats(shadow).deltaIngests, 2, "post-fold append takes the delta path (fold + append)");
-            assert.equal(ingestSerializations.count, 3, "probe + 2 new messages");
+            assert.equal(ingestSerializations.count, 7, "five trusted slots + two new messages");
             const mark2 = store.ingestWatermark("wm-fold");
             assert.ok(mark2);
             assert.deepEqual(mark2.tailSeqs, [0, 1, 8, 6, 7, 9, 10], "appends continue after the max, not the watermark");
@@ -318,7 +819,8 @@ test("watermark: boundary tamper falls back to full ingest and re-establishes", 
             shadow.record(at(n + 2));
             assert.equal(stats(shadow).deltaIngests, 0, "missing boundary row must force the full path");
             assert.deepEqual(view(store, "wm-tamper").lastMessages, at(n + 2).lastMessages);
-            assertDeltaMatchesFull(store, at(n + 2));
+            assert.ok(shadow["sync"]);
+            assertDeltaMatchesFull(shadow["sync"], at(n + 2));
 
             // Recovery: with the boundary intact again, the next save deltas.
             shadow.record(at(n + 3));
@@ -344,9 +846,8 @@ test("watermark: foreign rows above the watermark do not corrupt the delta", () 
             const wm = store.ingestWatermark("wm-foreign");
             assert.ok(wm);
 
-            // A non-bili writer drops a junk row above the trusted tip. The
-            // boundary identity is intact, so the delta still runs — but its
-            // appends anchor at max(seq)+1, never colliding with the junk.
+            // A second connection inserts a row above the intact boundary.
+            // Its commit invalidates trust. The rebuild still appends above max(seq).
             const conn = openSqliteDatabase(path.join(dir, "index.db")).db;
             try {
                 const junk = Buffer.from(JSON.stringify({ id: "h_junk", role: "user", contentType: "text", text: "foreign" }), "utf8");
@@ -358,7 +859,7 @@ test("watermark: foreign rows above the watermark do not corrupt the delta", () 
                 conn.close();
             }
             shadow.record(at(n + 1));
-            assert.equal(stats(shadow).deltaIngests, 1, "intact boundary still deltas");
+            assert.equal(stats(shadow).deltaIngests, 0, "a foreign commit forces one full ingest");
             const mark = store.ingestWatermark("wm-foreign");
             assert.ok(mark);
             assert.equal(mark.seq, wm.seq + 6, "append lands above the foreign row, watermark advances to it");
@@ -425,6 +926,27 @@ test("watermark: remove() clears it; importRecord re-establishes it", () => {
     } finally {
         rmBestEffort(dir);
     }
+});
+
+test("watermark: re-importing a long envelope invalidates a touched session's raw prefix", (t) => {
+    const { shadow, store } = openFixture(t);
+    const messages = Array.from({ length: 12 }, (_, i) => msg(i));
+    const legacy = mkLegacy("wm-reimport", messages);
+    shadow.record(legacy, { lastMessages: messages });
+    assert.ok(shadow.importRecord(structuredClone(legacy)));
+
+    // Save two is unsampled. The same-id edit sits just before the six probes.
+    const raw = messages.slice();
+    raw[5] = msg(5, "changed");
+    shadow.record(legacy, { lastMessages: raw });
+    assert.equal(shadow.stats.ingests, 2);
+    assert.equal(shadow.stats.verifySamples, 1);
+    assert.deepEqual({ deltas: shadow.stats.deltaIngests, tail: view(store, legacy.id).lastMessages }, { deltas: 0, tail: raw });
+
+    raw.push(msg(12));
+    shadow.record(legacy, { lastMessages: raw });
+    assert.equal(shadow.stats.deltaIngests, 1, "the full raw save restores delta eligibility");
+    assert.deepEqual(view(store, legacy.id).lastMessages, raw);
 });
 
 test("watermark: rewound/re-derived tail falls back to full (no silent drops)", () => {
@@ -542,7 +1064,7 @@ test("watermark: sampled verification still catches drift through the delta path
     try {
         const { shadow, store } = openShadow(dir);
         try {
-            // 21 appends: save 1 full (watermark set), saves 2..21 all delta.
+            // Save 2 re-establishes trust after tampering, then 19 saves delta.
             let k = 5;
             shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, i) => msg(i))));
             const s0 = stats(shadow);
@@ -567,7 +1089,7 @@ test("watermark: sampled verification still catches drift through the delta path
                 shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, j) => msg(j))));
             }
             const s1 = stats(shadow);
-            assert.equal(s1.deltaIngests, 20, "every post-watermark save took the delta path");
+            assert.equal(s1.deltaIngests, 19, "deltas resume after one revalidation");
             assert.equal(s1.verifySamples, 2, "verify runs on ingest 1 and 21 only");
             assert.equal(s1.verifyOk, 1, "only the pre-tamper sample may pass");
             assert.equal(s1.verifyDrift, 1, "the sampled save at n=21 must catch the CAS drift");
@@ -585,7 +1107,7 @@ test("watermark: sampled verification still catches drift through the delta path
             k += 1;
             shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, j) => msg(j))));
             const s2 = stats(shadow);
-            assert.equal(s2.deltaIngests, 20, "post-drift save takes the full path");
+            assert.equal(s2.deltaIngests, 19, "post-drift save takes the full path");
             assert.equal(store.getMessages("wm-verify").length, k, "full re-ingest appended the new row");
         } finally {
             shadow.close();

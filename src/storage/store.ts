@@ -1692,15 +1692,46 @@ export class UnifiedStore {
      *  committed. */
     private stateFieldCache = new Map<string, Record<string, string>>();
 
-    /** Retired-row count per session, recorded by the last ingest —
-     *  a change means a covered id's live span may have moved, so the
-     *  steady-state shortcut must not apply. */
-    private retiredCountMemo = new Map<string, number>();
+    /** Bounds depend on the live spans and on which ledger owns them.
+     *  A switch to egress must reconcile even an empty incoming block list. */
+    private retiredCountMemo = new Map<string, { count: number; egressOn: boolean }>();
+
+    private readIngestVersion?: ReturnType<SqliteDatabase["prepare"]>;
+    private ingestDataVersion?: number;
+
+    /** The version observed under the writer lock, never a post-commit read. */
+    get lastIngestDataVersion(): number | undefined {
+        return this.ingestDataVersion;
+    }
+
+    // The immediately following sampled read must still point at our write.
+    // Keep one pointer list, never a log or a per-session message payload.
+    private lastIngestRow?: Pick<SessionRow, "sessionId" | "tailJson" | "statsJson" | "nextBlockId">;
+
+    matchesLastIngest(row: SessionRow): boolean {
+        const written = this.lastIngestRow;
+        return !written || (written.sessionId === row.sessionId && written.tailJson === row.tailJson &&
+            written.statsJson === row.statsJson && written.nextBlockId === row.nextBlockId);
+    }
+
+    private matchesIngestTail(sessionId: string, expected: number[], allowSuffix = false): boolean {
+        const mark = this.ingestWatermark(sessionId);
+        if (!mark || !expected.length) return false;
+        const offset = mark.tailSeqs.length - expected.length;
+        if (offset < 0 || (offset > 0 && !allowSuffix)) return false;
+        return expected.every((seq, i) => mark.tailSeqs[offset + i] === seq);
+    }
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean },
+        delta?: {
+            trustedSeq: number;
+            boundaryMsgId: string;
+            boundaryHash: string;
+            trustedTailSeqs: number[];
+            recent?: { seq: number; msgId: string; hash: string }[];
+        },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean; expectedDataVersion?: number; fallbackTailSeqs?: number[] },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1723,6 +1754,28 @@ export class UnifiedStore {
             return this.ingestCoreSessionOnly(s, input, opts);
         }
         const runIngest = (): boolean => this.db.transaction((): boolean => {
+            // BEGIN IMMEDIATE excludes new writers. data_version changes for commits
+            // by other connections, including edits that preserve counts and ords.
+            this.readIngestVersion ??= this.db.prepare("PRAGMA data_version");
+            const { data_version: version } = this.readIngestVersion.get() as { data_version: number };
+            if (this.ingestDataVersion !== version) {
+                this.refsSyncMemo.clear();
+                this.stateFieldCache.clear();
+                this.retiredCountMemo.clear();
+                this.ingestDataVersion = version;
+            }
+            if (opts?.expectedDataVersion !== undefined && opts.expectedDataVersion !== version) return false;
+            // Another session can also advance data_version. Permit a fallback
+            // only over the pointers observed before planning, before any sweep.
+            if (opts?.fallbackTailSeqs && !this.matchesIngestTail(s.sessionId, opts.fallbackTailSeqs)) return false;
+            if (opts?.expectedDataVersion !== undefined || opts?.fallbackTailSeqs) {
+                // Reusing this connection can advance the counters without
+                // changing data_version or the tail. Check both write paths.
+                const current = this.sessionCounters(s.sessionId);
+                const requests = (JSON.parse(s.statsJson) as { requests?: number }).requests ?? 0;
+                // Same newest-wins ordering as persist.staleDiskPayload.
+                if (current && (current.requests > requests || (current.requests === requests && current.nextBlockId > s.nextBlockId))) return false;
+            }
             let messages: MessageRow[];
             let watermark: number | null;
             if (reanchor) {
@@ -1801,9 +1854,23 @@ export class UnifiedStore {
                 s.tailJson = JSON.stringify({ ...planTail, tailSeqs: mapped.map((x) => x.abs) });
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
+                // A later save on this connection leaves data_version unchanged.
+                // #4739: a direct empty delta may narrow the persisted view to
+                // an exact suffix. Appends and versioned saves own the whole tail.
+                const allowSuffix = input.messages.length === 0 && opts?.expectedDataVersion === undefined;
+                if (delta.trustedTailSeqs.at(-1) !== delta.trustedSeq ||
+                    !this.matchesIngestTail(s.sessionId, delta.trustedTailSeqs, allowSuffix)) return false;
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
                 if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
                     return false;
+                }
+                if (delta.recent?.length) {
+                    const matches = this.db.prepare(
+                        "SELECT 1 FROM messages WHERE session_id = ? AND seq = ? AND msg_id = ? AND content_hash = ?",
+                    );
+                    for (const row of delta.recent) {
+                        if (!matches.get(s.sessionId, row.seq, row.msgId, row.hash)) return false;
+                    }
                 }
                 // Strictly-append guard: a delta message whose identity
                 // already has a row (rewound/re-derived tail) must not be
@@ -2192,9 +2259,12 @@ export class UnifiedStore {
                 const retiredRow = this.db
                     .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
                     .get(s.sessionId) as { c: number };
-                const retiredCount = Number(retiredRow.c);
-                if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
-                this.retiredCountMemo.set(s.sessionId, retiredCount);
+                const count = Number(retiredRow.c);
+                const previous = this.retiredCountMemo.get(s.sessionId);
+                if (previous?.count !== count || previous.egressOn !== egressOn) blocksUnchanged = false;
+                this.retiredCountMemo.set(s.sessionId, { count, egressOn });
+            } else {
+                this.retiredCountMemo.delete(s.sessionId);
             }
             // The span map is read ONLY by boundsForCovered — the
             // non-egress path. An egress-on session binds its bounds to the
@@ -2482,12 +2552,11 @@ export class UnifiedStore {
             // reappears) — the array is authoritative, so rows at ords the
             // incoming set no longer covers are stale and must go.
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?").run(s.sessionId, input.deadRefs.length);
-            for (const d of input.deadRefs) {
-                this.db
-                    .prepare(
-                        "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
-                    )
-                    .run(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
+            if (input.deadRefs.length > 0) {
+                const upsert = this.db.prepare(
+                    "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
+                );
+                for (const d of input.deadRefs) upsert.run(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
             }
 
             // refs: the incoming array is AUTHORITATIVE — native compaction
@@ -2599,9 +2668,16 @@ export class UnifiedStore {
             // `ok === false` cleanup, leaving the cache holding values the
             // database no longer has; the next successful save would then
             // skip writing them.
-            if (!ok) this.stateFieldCache.delete(s.sessionId);
+            if (!ok) {
+                this.refsSyncMemo.delete(s.sessionId);
+                this.stateFieldCache.delete(s.sessionId);
+                this.retiredCountMemo.delete(s.sessionId);
+            }
         }
-        if (ok) this.maybeCheckpointWal();
+        if (ok) {
+            this.lastIngestRow = { sessionId: s.sessionId, tailJson: s.tailJson, statsJson: s.statsJson, nextBlockId: s.nextBlockId };
+            this.maybeCheckpointWal();
+        }
         return ok;
     }
 
@@ -3597,6 +3673,14 @@ export class UnifiedStore {
      *  against a stale watermark and the divergence would be permanent. */
     clearIngestWatermark(sessionId: string): void {
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
+    }
+
+    /** A delayed drift verdict cannot revoke another writer's newer tail. */
+    clearSampledWatermark(row: SessionRow): boolean {
+        const result = this.db.prepare(
+            "UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ? AND last_ingested_seq IS ? AND tail_json = ? AND stats_json = ? AND next_block_id = ?",
+        ).run(row.sessionId, row.lastIngestedSeq ?? null, row.tailJson, row.statsJson, row.nextBlockId);
+        return result.changes > 0;
     }
 
     /** #8753 ①: read the session's egress base (last acked non-system view

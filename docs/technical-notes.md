@@ -330,6 +330,12 @@ bili's compression/prefix-cache accounting cannot see it. The real fix
 (materialize lineage before compression) is tracked as feature #1973. Official
 migration guide: https://developers.openai.com/api/docs/guides/migrate-to-responses
 
+## SQLite ingest watermarks and edited history
+
+The synchronous writer remembers the ordered message ID digest, pointer count and SQLite `data_version` for up to 2,048 committed tails. An append checks the ID order and hashes the last six trusted messages plus new messages. Repeated pointers keep their positions. If a session loses its cached entry, the next save rebuilds the view.
+
+Under the writer lock the store rechecks the pointers and rejects stale request or block counters. Only a direct empty delta can shorten the pointer list to an exact suffix (#4739). The first save and every twentieth save thereafter sample the replay. Earlier same-ID edits can remain stale until that sample. For a complete raw prefix, a sample proving only text edits, including a matching Responses mirror when present, permits one full repair followed by a fresh read. Other drift follows the existing diagnostic path. Active egress sessions use their own verifier.
+
 ## Single-writer: who owns which copy (#991)
 
 Every bili presence on a machine has exactly **one writer** — the thing

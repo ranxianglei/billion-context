@@ -167,6 +167,13 @@ function serializeForStore(m: CoreMessage): string {
     return stringifyForStore(copy);
 }
 
+/** Watermark probes use the same timestamp-free, media-split bytes as the log. */
+export function probeContentHash(m: CoreMessage): string {
+    const raw = serializeForStore(m);
+    ingestSerializations.count++;
+    return splitMediaContent(raw).hash;
+}
+
 /** #5627: V8's serializer recurses into arbitrarily nested data, so a
  *  pathologically nested message dies as the generic "Maximum call stack
  *  size exceeded" naming nothing. Re-throw naming the OFFENDING MESSAGE so
@@ -282,8 +289,8 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
  *  every one of them was part of the tail that set the watermark (rows
  *  written by that save), and the probe pins slot L-1 to row `watermark`
  *  with nothing above it — so this save only has to append tail[L..] at
- *  watermark+1, watermark+2, … Only messages PAST the trusted prefix pay
- *  stringify+hash; given the same log, finishPlan() emits every row family
+ *  watermark+1, watermark+2, … The planner hashes the tip and new rows.
+ *  Given the same log, finishPlan() emits every row family
  *  byte-identical to planIngest's. The store-state equivalence holds under
  *  a strict-append precondition (#4182): no message in tail[L..] may
  *  carry an ALREADY-STORED identity (msg_id + content_hash). The planner
@@ -313,17 +320,9 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
  *
  *  Returns null (→ full ingest) when: a pluginSnapshot is present (its
  *  entries may dedup against the trusted prefix and renumber the log),
- *  the tail is absent or not longer than the trusted prefix (shrunk /
- *  rewound / folded-in-place), or the boundary identity disagrees with the
- *  tail slot at L-1 (edited/deleted/re-minted history). Interior edits
- *  BELOW the boundary are the watermark design's accepted trade-off — they
- *  never mis-attribute, only leave stale rows, and the sampled verify
- *  digest is the backstop. Exception (#3919): the HEAD slot (index 0) is
- *  additionally probed via `head` (id-only, zero serialization cost — core
- *  ids are content-derived, so a rewrite changes the id) so prefix rewrites
- *  fail the delta immediately instead of riding it for ≤ VERIFY_EVERY_
- *  INGESTS saves; deeper same-id byte drift below the boundary stays the
- *  sampled backstop's job. */
+ *  the tail shrank, an envelope render has equal length, or the tip or head
+ *  (#3919) changed identity. SQLite also checks the ordered ids and five
+ *  payloads before the tip. Older same-id edits rely on sampled verification. */
 export function planIngestDelta(
     session: LegacySessionLike,
     watermark: number,
@@ -362,20 +361,9 @@ export function planIngestDelta(
     // at the trusted prefix's end. Identities are content-derived and
     // unique within one conversion pass, so a match proves this tail slot
     // IS the message the watermark was set from.
-    const probe = serializeForStore(tail[trustedLen - 1]);
-    ingestSerializations.count++;
-    // #3762: the stored boundary hash covers the MEDIA-SPLIT serialization;
-    // split the probe the same way so image messages verify identically.
-    if (tail[trustedLen - 1].id !== boundary.msgId || splitMediaContent(probe).hash !== boundary.contentHash) return null;
-    // #3919 head probe: the positional assumption covers the whole trusted
-    // prefix, but historically only its LAST slot was vouched for — a
-    // rewrite of an older message below the boundary rode the delta until
-    // the sampled verify cleared the watermark ≤ VERIFY_EVERY_INGESTS saves
-    // later (in full mode those stale bytes could even be served from the
-    // index). Id-only compare: core ids are content-derived, so a rewrite
-    // changes the id at zero serialization cost per save; mismatch fails
-    // soft to the exact full path. Deeper same-id byte drift below the
-    // boundary stays the sampled backstop's job (trade-off unchanged).
+    const tip = tail[trustedLen - 1];
+    if (tip.id !== boundary.msgId || probeContentHash(tip) !== boundary.contentHash) return null;
+    // #3919: compare the head to its stored row before planning the append.
     if (head !== undefined && head !== null && trustedLen > 1 && tail[0].id !== head.msgId) return null;
     const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];

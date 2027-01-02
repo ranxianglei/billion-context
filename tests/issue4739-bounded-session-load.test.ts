@@ -83,6 +83,7 @@ test("full mode: viewFor decodes only pointer rows and matches the full-log deco
     process.env.BILI_STORAGE_UNIFIED = "full";
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4739-view-"));
     const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
+    let direct: UnifiedStore | undefined;
     try {
         const s = makeSession("big-1");
         s.metadata.foldAnchors = { m00001: { c: "text", frags: ["a", "b"] } };
@@ -93,7 +94,7 @@ test("full mode: viewFor decodes only pointer rows and matches the full-log deco
         const sh = (store as unknown as { shadow?: UnifiedShadow }).shadow;
         assert.ok(sh && sh.readsUnified, "full-mode sidecar live");
 
-        const direct = UnifiedStore.open(path.join(dir, "index.db"));
+        direct = UnifiedStore.open(path.join(dir, "index.db"));
         // Generation 2 — the production shape after an idle fold (#3050 R3):
         // the table keeps every row, tail_json points at the bounded raw
         // suffix only (an equal-length raw tail is a valid empty delta).
@@ -116,7 +117,10 @@ test("full mode: viewFor decodes only pointer rows and matches the full-log deco
         };
         const plan = planIngestDelta(deltaLegacy, maxSeq, suffixSeqs, { msgId: boundaryRow.msgId, contentHash: boundaryRow.contentHash }, true);
         assert.ok(plan, "empty delta accepted for the shrunken raw tail");
-        direct.ingestSession(plan, { trustedSeq: maxSeq, boundaryMsgId: boundaryRow.msgId, boundaryHash: boundaryRow.contentHash, trustedTailSeqs: suffixSeqs });
+        assert.ok(direct.ingestSession(plan, {
+            trustedSeq: maxSeq, boundaryMsgId: boundaryRow.msgId,
+            boundaryHash: boundaryRow.contentHash, trustedTailSeqs: suffixSeqs,
+        }), "an exact, empty suffix delta commits");
 
         // Reference decode: the OLD algorithm — every message row through
         // loadLegacyView on the second handle of the same database.
@@ -139,12 +143,12 @@ test("full mode: viewFor decodes only pointer rows and matches the full-log deco
         const before = messageRowReads.count;
         const via = sh.viewFor("big-1");
         const delta = messageRowReads.count - before;
-        direct.close();
 
         assert.ok(via, "viewFor resolved");
         assert.deepEqual(via, reference, "bounded decode byte-equal to the full-log decode");
         assert.equal(delta, expectedPointers, `viewFor read ${delta} message rows for ${expectedPointers} pointer seqs (full log = ${liveSeqs.size})`);
     } finally {
+        direct?.close();
         store.closeQuietly();
         if (prev === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prev;
