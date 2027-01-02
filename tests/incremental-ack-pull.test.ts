@@ -1,3 +1,10 @@
+// #9882 toolset-drift pin: the hosts skip local ACP tool registration when
+// the proxy advertises the compression channel (DEFAULT-ON since #9882), so
+// this harness — which pins ack-pull semantics on the locally-registered
+// toolset — keeps the legacy registration path via the documented escape
+// hatch. The server-served toolset default is pinned by
+// tests/plugin-compression-proxy-egress-arm.test.ts.
+process.env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
 // #4352: the ack channel must not depend on the response-header transport.
 //
 // The 2026-10-22 incident: pi's after_provider_response exposes response

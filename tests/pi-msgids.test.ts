@@ -1,3 +1,10 @@
+// #9882 toolset-drift pin: the hosts skip local ACP tool registration when
+// the proxy advertises the compression channel (DEFAULT-ON since #9882), so
+// this harness — which pins wire msgid semantics on the locally-registered
+// toolset — keeps the legacy registration path via the documented escape
+// hatch. The server-served toolset default is pinned by
+// tests/plugin-compression-proxy-egress-arm.test.ts.
+process.env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
 // #4491 pi host wiring: the pi extension carries the session's stable message
 // ids on incremental lane turns (`msgIds`, parallel to the lane body's
 // messages) so the server canonical (and the unified rows) carry the CLIENT's
