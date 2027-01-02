@@ -570,6 +570,64 @@ test("plugin tool API error paths: bad JSON, unknown tool, unknown conversation"
     }
 });
 
+test("#8959: native caller with an unrecorded conversation id binds via the unique outbound witness", async () => {
+    const h = await startHarness([compressToolScript()]);
+    try {
+        // Model traffic lands under a session key the host tool caller does
+        // not know (dsh server lane: traffic reaches the proxy without the
+        // plugin headers that record the host conversation id). The model
+        // streams a native compress call, which the proxy witnesses.
+        const headFiller = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ".repeat(28);
+        const tailFiller = "enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat duis aute irure dolor in reprehenderit in voluptate. ".repeat(28);
+        const history: AnthropicMessage[] = [];
+        for (let i = 1; i <= 2; i++) {
+            history.push({ role: "user", content: `turn-${i}-marker question: ${headFiller}` });
+            history.push({ role: "assistant", content: `turn-${i}-marker answer: ${headFiller}` });
+        }
+        for (let i = 3; i <= 5; i++) {
+            history.push({ role: "user", content: `turn-${i} padding question: ${tailFiller}` });
+            history.push({ role: "assistant", content: `turn-${i} padding answer: ${tailFiller}` });
+        }
+        await callPluginAnthropic(h, "plug-conv-server-lane", history);
+
+        // The exact args the upstream script streamed (compressToolScript
+        // defaults), so the outbound witness hash matches this POST.
+        const args = {
+            startId: "m00001",
+            endId: "m00002",
+            topic: "plugin-e2e-topic",
+            summary: "plugin e2e compress summary with enough context about the folded range",
+        };
+        const post = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${h.proxyPort}/__bili/plugin/tool`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+        });
+
+        // Non-native caller: an explicit unknown id stays fail-closed even
+        // with a unique witness (#4168 stale-shim discipline).
+        const stale = await post({ conversationId: "dsh-host-sid-8959", tool: "compress", args });
+        assert.equal(stale.status, 404, "non-native unknown id must not follow the witness");
+
+        // Host-stamped native caller: the unique witness proves which
+        // session minted the call, so it executes instead of 404ing.
+        const bound = await post({ conversationId: "dsh-host-sid-8959", tool: "compress", args, nativeCaller: true });
+        assert.equal(bound.status, 200, "native caller binds via the unique witness");
+        const boundJson = (await bound.json()) as { ok: boolean; result: string };
+        assert.equal(boundJson.ok, true);
+        assert.ok(!/FAILED/i.test(boundJson.result), `compress tool reported failure: ${boundJson.result}`);
+
+        // The binding is recorded: a later host-initiated call with no
+        // witness of its own (acp_status) resolves under the host id.
+        const status = await post({ conversationId: "dsh-host-sid-8959", tool: "acp_status", args: {}, nativeCaller: true });
+        assert.equal(status.status, 200, "recorded binding serves later acp_status");
+        const statusJson = (await status.json()) as { ok: boolean };
+        assert.equal(statusJson.ok, true);
+    } finally {
+        await h.close();
+    }
+});
+
 test("#656: status fallback=latest resolves the active conversation for a stale shim id, and the adopted id then works for tool calls", async () => {
     const h = await startHarness([textScript()]);
     try {
