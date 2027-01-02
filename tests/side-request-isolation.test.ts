@@ -456,6 +456,87 @@ test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#
     assert.equal(starved.max_tokens, 393_216, "starve target logic is untouched by the lane flag");
 });
 
+test("restoreOutputBudget: opencode-lane raw-history collapse to the 1024 floor is rescued (#2904 follow-up)", () => {
+    // Incident replay (v0.1.219, opencode V2 plugin lane, openai wire): a THINKING
+    // model (qwen4-35b-a3b) whose turn input legitimately exceeded the declared
+    // window. The host computes maxTokens = window − raw-history estimate and
+    // floors it at 1024; the proxy forwarded that 1024 verbatim (1024 > the <=200
+    // starve gate and the lane was not dsh), the model spent all 1024 on reasoning,
+    // emitted zero visible text / tool calls, ended length, and the degenerate-turn
+    // retry (#732/#821) inherited the same starved budget -> infinite loop. The
+    // budget timeline decayed 49152 -> 48229 -> ... -> 1194 -> 1024 (34 turns pinned).
+    const lines: string[] = [];
+    const log = (_lvl: string, msg: string): void => { lines.push(msg); };
+    const tools = [{ type: "function", function: { name: "bash" } }];
+    const M = "qwen4-35b-a3b";
+    const CEIL = 49_152; // x-bili-plugin-max-output / limit.output
+    const s = metaSession("opencode-degenerate");
+    // A healthy turn stamps limit.output (= the ceiling) and seeds the high-water.
+    const healthy = { max_completion_tokens: CEIL, tools, model: M };
+    restoreOutputBudget(healthy, s, noopLog, CEIL, false, true);
+    assert.equal(healthy.max_completion_tokens, CEIL, "at-ceiling value passes untouched");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "the healthy value seeds the high-water");
+    // The host floor that produced the infinite degenerate loop must be restored.
+    const floor = { max_completion_tokens: 1024, tools, model: M };
+    restoreOutputBudget(floor, s, log, CEIL, false, true);
+    assert.equal(floor.max_completion_tokens, CEIL, "the 1024 host floor is restored to the known ceiling, not forwarded into the loop");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
+    assert.ok(lines.some((l) => l.includes("output budget restored 1024 -> 49152")), "the restore is logged");
+    assert.ok(lines.some((l) => l.includes("#2904: opencode-lane raw-history collapse")), "the opencode collapse origin names itself in the log");
+    // The gradual decay passes through the mid-band; every value under the trust
+    // line is the same collapse signature and is rescued.
+    for (const v of [4095, 2048, 1194]) {
+        const body = { max_completion_tokens: v, tools, model: M };
+        restoreOutputBudget(body, s, log, CEIL, false, true);
+        assert.equal(body.max_completion_tokens, CEIL, `${v} (< trust line) restored to the known ceiling`);
+        assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
+    }
+    // GRADUAL-decay boundary: a deliberate cap AT/ABOVE the trust line is intent,
+    // not collapse — opencode V1's static 32000 cap must pass through untouched.
+    const v1cap = { max_completion_tokens: 32_000, tools, model: M };
+    restoreOutputBudget(v1cap, s, noopLog, CEIL, false, true);
+    assert.equal(v1cap.max_completion_tokens, 32_000, "opencode V1's deliberate 32000 cap (>= trust line) is intent, forwarded verbatim");
+    const trustBoundary = { max_completion_tokens: 4096, tools, model: M };
+    restoreOutputBudget(trustBoundary, s, noopLog, CEIL, false, true);
+    assert.equal(trustBoundary.max_completion_tokens, 4096, "a value AT the trust line is not below it -> intent, forwarded verbatim");
+    // A tool-less side request on the same lane is NEVER touched (restoring it
+    // would break its side status) and must not poison the high-water. The two
+    // verbatim intent values above legitimately re-seeded the water to 4096; the
+    // side request must leave that recorded budget exactly as it was.
+    const waterBeforeSide = s.metadata.outputBudgetHighWater;
+    const side = { max_completion_tokens: 1024, model: M };
+    restoreOutputBudget(side, s, log, CEIL, false, true);
+    assert.equal(side.max_completion_tokens, 1024, "tool-less mid-band passes verbatim");
+    assert.equal(s.metadata.outputBudgetHighWater, waterBeforeSide, "the side request did not poison the high-water");
+    // Below the starve gate the pre-existing rescue entry point still applies.
+    const starved = { max_completion_tokens: 150, tools, model: M };
+    restoreOutputBudget(starved, s, log, CEIL, false, true);
+    assert.equal(starved.max_completion_tokens, CEIL, "the <=200 entry point still rescues on the opencode lane");
+});
+
+test("restoreOutputBudget: opencode-lane rescue is scoped — plain clients and absent flag keep trusting below-ceiling budgets (#2904 scope guard)", () => {
+    const tools = [{ name: "t" }];
+    const CEIL = 49_152;
+    // No lane flag: even a below-trust-line value is intent (a plain client that
+    // deliberately asked for a small budget), forwarded verbatim.
+    const s = metaSession("opencode-scope");
+    const body = { max_completion_tokens: 1024, tools, model: "prov/model" };
+    restoreOutputBudget(body, s, noopLog, CEIL);
+    assert.equal(body.max_completion_tokens, 1024, "no lane flag: a below-ceiling value is intent, forwarded verbatim");
+    assert.equal(s.metadata.outputBudgetHighWater, 1024, "recorded as the session's own proven budget");
+    // An explicit false behaves like absent.
+    const explicit = { max_completion_tokens: 1024, tools, model: "prov/model" };
+    const s2 = metaSession("opencode-scope-false");
+    restoreOutputBudget(explicit, s2, noopLog, CEIL, false, false);
+    assert.equal(explicit.max_completion_tokens, 1024, "an explicit false opencode flag behaves like absent");
+    // The dsh lane is unchanged: its mid-band rescue does NOT require the trust line.
+    const dsh = { max_completion_tokens: 8000, tools, model: "prov/model" };
+    const s3 = metaSession("dsh-unchanged");
+    restoreOutputBudget(dsh, s3, noopLog, 393_216, true);
+    assert.equal(dsh.max_completion_tokens, 393_216, "dsh mid-band rescue still fires above the trust line (unchanged by the opencode arm)");
+});
+
+
 test("restoreOutputBudget: dsh-lane mid-band WITHOUT a ceiling forwards verbatim and warns once per session+model (#3438)", () => {
     _resetDshMidBandWarningsForTest();
     const warns: string[] = [];
@@ -1132,6 +1213,61 @@ test("e2e: dsh-lane mid-band budget is restored to the declared output ceiling o
         await closeRig(rig);
     }
 });
+
+test("e2e: opencode-lane budget collapsed to the 1024 host floor is restored to the ceiling on the wire (#2904 follow-up)", async () => {
+    // Server-level wiring proof for the degenerate-turn incident: an opencode
+    // plugin-stamped THINKING-model main turn whose host budget decayed to the
+    // 1024 floor (window − raw-history estimate) must leave the proxy at a usable
+    // budget, not 1024 — otherwise the model spends it all on reasoning, emits
+    // zero visible text / tool calls, ends length, and the #732/#821 retry loops.
+    // 16K stays well inside the default 200K rig window so the downstream clamp
+    // cannot touch the restored value.
+    const CEIL = 16_384;
+    const rig = await startRig({ routeModels: { [MODEL]: { output: CEIL } } });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/messages`;
+        const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "x-acp-session": SESSION,
+            "x-bili-plugin": "opencode",
+            "x-bili-plugin-conversation": SESSION,
+        };
+        const tools = [
+            { name: "bash", description: "run a command", input_schema: { type: "object", properties: { command: { type: "string" } } } },
+            { name: "read", description: "read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+        ];
+        // Healthy turn at the declared cap first (seeds the water mark, like the
+        // incident session before its estimate decayed toward the window).
+        const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: CEIL, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(r1.status, 200);
+        await r1.text();
+        assert.equal(rig.lastBody && rig.lastBody.max_tokens, CEIL, "at-ceiling value forwarded untouched");
+        // The host floor that produced the infinite degenerate loop, plus the
+        // mid-band decay values, one by one through the real pipeline.
+        for (const v of [1024, 2048, 4095]) {
+            const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: v, stream: true, tools, messages: mainConversation(9) }) });
+            assert.equal(r.status, 200);
+            await r.text();
+            assert.equal(rig.lastBody && rig.lastBody.max_tokens, CEIL, `${v} (< trust line) restored to the declared ceiling on the wire (#2904)`);
+            assert.equal(getSession(SESSION).metadata.outputBudgetHighWater, CEIL, "the collapsed value did not re-seed the high-water");
+        }
+        // GRADUAL-decay boundary on the wire: a deliberate cap AT/ABOVE the trust
+        // line is intent on this lane and forwards verbatim (opencode V1's 32000).
+        const rIntent = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 8000, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(rIntent.status, 200);
+        await rIntent.text();
+        assert.equal(rig.lastBody && rig.lastBody.max_tokens, 8000, "opencode lane: a >= trust-line cap is intent, forwarded verbatim");
+        // A plain client (no plugin header) on the SAME route keeps the old
+        // behavior: even a below-trust-line value is intent there (scope guard).
+        const rPlain = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": SESSION + "-plain" }, body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(rPlain.status, 200);
+        await rPlain.text();
+        assert.equal(rig.lastBody && rig.lastBody.max_tokens, 1024, "non-opencode lane: below-ceiling trusted verbatim (#2904 scope guard)");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
 
 test("e2e: oversized side request is blocked locally (413), never reaches the upstream (#554)", async () => {
     const rig = await startRig({ modelContextLimit: 4_000, compressModelContextLimit: 4_000 });
