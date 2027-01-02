@@ -50,7 +50,19 @@ export function normalizeRegistryBase(raw: string | undefined): string {
     if (!v) return "https://registry.npmjs.org";
     return v.replace(/\/+$/, "");
 }
-const REGISTRY_BASE = normalizeRegistryBase(knobUpdateRegistryBase());
+// The registry base is resolved at CALL time, not import time. update.ts can
+// be evaluated early through import chains the test preloads pull in (e.g.
+// persist → storage/runtime-status → storage/engine-bootstrap → update), long
+// before a suite sets BILI_UPDATE_REGISTRY / update.registry — a frozen
+// module-level constant made the override unobservable for every such early
+// evaluation (update-policy.test.ts H-scenarios fetched the production
+// registry instead of their hermetic fixture). Sibling knobs read live per
+// call too (policy URL, stagger); CHECK_INTERVAL_MS is the deliberate
+// exception — it arms a process-lifetime timer, so it stays import-time.
+/** The configured registry base URL, resolved live per call. */
+function registryBaseUrl(): string {
+    return normalizeRegistryBase(knobUpdateRegistryBase());
+}
 
 /** Normalize a configured dist-tag channel: absent/blank → "latest". */
 export function normalizeUpdateTag(tag: string | undefined): string {
@@ -59,7 +71,7 @@ export function normalizeUpdateTag(tag: string | undefined): string {
 
 /** Registry URL for a package's dist-tag document (exported for tests). */
 export function registryUrlFor(packageName: string, tag: string): string {
-    return `${REGISTRY_BASE}/${packageName}/${encodeURIComponent(tag)}`;
+    return `${registryBaseUrl()}/${packageName}/${encodeURIComponent(tag)}`;
 }
 // update.checkIntervalMs / BILI_UPDATE_CHECK_INTERVAL_MS override the check
 // period in ms (must be > 0) so the hermetic e2e suite need not wait 3 minutes
@@ -1494,7 +1506,7 @@ async function passUpdatePolicyGate(args: {
                 currentVersion: args.currentVersion,
                 latest: args.latest,
                 doc,
-                packumentUrl: `${REGISTRY_BASE}/${encodeURIComponent(args.packageName)}`,
+                packumentUrl: `${registryBaseUrl()}/${encodeURIComponent(args.packageName)}`,
                 resolveProxy: args.resolveProxy,
             });
             if (res.kind === "deferred") {
@@ -2302,7 +2314,7 @@ async function fetchVersionDoc(
     packageName: string,
     version: string,
 ): Promise<{ tarball?: string; integrity?: string; shasum?: string } | undefined> {
-    const url = `${REGISTRY_BASE}/${encodeURIComponent(packageName)}/${encodeURIComponent(version)}`;
+    const url = `${registryBaseUrl()}/${encodeURIComponent(packageName)}/${encodeURIComponent(version)}`;
     const dispatcher = egressDispatcher(opts, url);
     try {
         const res = await fetchWithEgress(url, {
