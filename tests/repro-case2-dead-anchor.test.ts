@@ -147,9 +147,11 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         // keep the anchor AT ITS RID POSITION and continue — NOT hard-500. The old
         // behavior was a permanent deadlock: the client keeps re-citing the dead rid,
         // every retry 500s, the session can never continue. The seed is the live rows
-        // that PRECEDE the anchor's rid (here r1..r9); the anchor element and
-        // everything after it re-enter through the client's re-sent tail (offset 0),
-        // so the end-of-view fold carrier is NOT dragged into the seed.
+        // that PRECEDE the anchor's rid (here r1..r9). The anchor element itself is NOT
+        // re-admitted through the tail (tailStartOffset stays 1 — a dead row was folded
+        // away on purpose; re-admitting it would be dead-resurrection / duplicate data);
+        // only the rows AFTER the anchor re-enter through the client's re-sent tail. So
+        // the end-of-view fold carrier is NOT dragged into the seed either.
         const hit = {
             anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
             elementSpans: [], body: {} as never, imageProbeHit: true,
@@ -175,7 +177,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         console.log("");
         console.log("=== #9963 FIX VERIFIED ===");
         console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead-but-legitimate anchor is KEPT AT ITS RID POSITION:");
-        console.log("  seed = live rows preceding the anchor (no end-of-view carrier); the anchor element re-enters via the tail (offset 0); no IncrementalResendError (no HTTP 500 deadlock).");
+        console.log("  seed = live rows preceding the anchor (no end-of-view carrier); the anchor element is NOT re-admitted via the tail (offset stays 1 — no dead-resurrection); no IncrementalResendError (no HTTP 500 deadlock).");
 
         // ---- CONTRAST: what save() would do — issue a FRESH anchor to a LIVE res row ----
         // In the real flow the compress fold happens mid-turn; the turn then completes and

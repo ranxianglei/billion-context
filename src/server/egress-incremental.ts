@@ -1390,15 +1390,14 @@ export function assembleIncrementalView(opts: {
             // every retry 500s, the session can never continue).
             //
             // The anchor STAYS AT ITS RID POSITION — it is NOT moved to the end of the
-            // view. The seed is the live rows that PRECEDE the anchor's rid, and the
-            // anchor element itself re-enters through the tail (tailStartOffset = 0),
-            // exactly like #9496's dead-fork case: a dead row is unrepresented in the
-            // seed, so its element MUST re-enter or its content is lost from BOTH seed
-            // and tail. The client re-sends the anchor element + everything after it,
-            // so nothing is lost even though the anchored row is gone. (Cutting at the
-            // end instead would drag in the rows AFTER the anchor — the client already
-            // re-sends them — and still drop the anchor element itself, which offset 1
-            // skips and the folded seed does not hold.)
+            // view. The seed is the live rows that PRECEDE the anchor's rid. The anchor
+            // element itself is NOT re-admitted through the tail: whether the anchored
+            // row is dead or alive, the tail starts AFTER the anchor element
+            // (tailStartOffset stays 1, the same as the live path). A dead row was
+            // retired on purpose (a fold D-retired it); pulling its element back through
+            // the tail would resurrect content that was intentionally folded away. The
+            // client keeps re-sending everything AFTER the anchor, so the conversation
+            // continues from the seed without re-admitting the retired element.
             const legitimate = st.egressFlowHasRid?.(sessionId, hit.anchorRid) ?? false;
             if (!legitimate) {
                 log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row and never issued in the flow — hard fail`);
@@ -1414,8 +1413,8 @@ export function assembleIncrementalView(opts: {
             // strictly below the anchor's. (The view is op_seq ASC and rids increase with
             // op_seq, so this is the index just before the first live row at/above the
             // anchor rid; if every live row precedes the anchor, the seed is the whole
-            // view.) The anchor element itself is NOT in the seed — it re-enters via the
-            // tail (offset 0 below).
+            // view.) The anchor element itself is NOT in the seed, and the tail starts
+            // AFTER it — the retired element is not re-admitted.
             let cutIdx = -1;
             for (let i = 0; i < view.length; i++) {
                 const r = view[i];
@@ -1423,12 +1422,11 @@ export function assembleIncrementalView(opts: {
             }
             if (cutIdx < 0) cutIdx = view.length - 1;
             anchorRowIdx = cutIdx;
-            // The anchor row is dead, so its element is unrepresented in the seed and
-            // MUST re-enter through the tail (#9496 IMPORTANT-1): offset 0 — the tail
-            // starts AT the anchor element. The client supplies it + everything after.
-            tailStartOffset = 0;
+            // tailStartOffset stays 1 (the live path's default): the anchor element is
+            // NOT re-admitted through the tail, dead or alive — re-admitting a dead
+            // anchor's element would resurrect content that was intentionally folded.
             reanchored = true;
-            log("warn", `[incr] anchor rid ${hit.anchorRid} is not a live ledger row but was legitimately issued (birth row in egress_flow) — keeping it at its rid position (seed cut before rid ${hit.anchorRid}; the anchor element re-enters via the tail at offset 0) and continuing instead of hard-failing (#9963)`);
+            log("warn", `[incr] anchor rid ${hit.anchorRid} is not a live ledger row but was legitimately issued (birth row in egress_flow) — keeping it at its rid position (seed cut before rid ${hit.anchorRid}) and continuing instead of hard-failing (#9963)`);
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
