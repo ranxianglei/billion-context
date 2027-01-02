@@ -245,10 +245,12 @@ test("assemble: #9496 anchor-lost — a FOLD-RETIRED fork stamp cuts at its flow
     assert.match(seedText, /fold-one carrier/, "the covering carrier is in the seed");
 });
 
-test("assemble: #9496 anchor-lost — a FORGED fork stamp with an unresolvable issued anchor still hard-fails (rule 0)", () => {
-    // Neither candidate resolves: the fork stamp was never issued AND the issued
-    // anchor is also unresolvable (no live row, no D-range) → loud failure,
-    // never a silent full parse.
+test("assemble: #9496 anchor-lost — a FORGED fork stamp and a never-issued anchor both hard-fail (rule 0)", () => {
+    // Neither candidate resolves: the fork stamp (77) was never issued, and the
+    // anchor (55) was never issued either — both fail the flow LEGITIMACY check
+    // (forged) → loud failure, never a silent full parse. (The divergence
+    // variant — issued in the flow but unlocatable — is pinned by the next
+    // test.)
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "row1text", "req")];
     const st = mockStore(rows, new Set(), []);
     assert.throws(
@@ -258,5 +260,22 @@ test("assemble: #9496 anchor-lost — a FORGED fork stamp with an unresolvable i
         }),
         IncrementalResendError,
         "no usable cut rid → hard fail (rule 0: no silent full parse)",
+    );
+});
+
+test("assemble: #9496 anchor-lost — an ISSUED-but-unlocatable cut rid (no D-range, not live) also hard-fails (divergence, rule 0)", () => {
+    // The fork stamp (3) and the anchor (5) were BOTH booked in the flow, but
+    // NO D-range retired either and neither is live — a state/flow divergence
+    // on the anchor-lost path too: the resolver refuses to guess a position →
+    // loud failure, never a silent full parse.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "row1text", "req")];
+    const st = mockStore(rows, new Set([1, 2, 3, 4, 5]), []);
+    assert.throws(
+        () => assembleIncrementalView({
+            hit: manualHit(-1, { anchorLost: true, anchorLostRid: 3 }),
+            st, sessionId: "s", log: LOG(), lastAnchorRid: 5,
+        }),
+        IncrementalResendError,
+        "an issued-but-unlocatable cut rid must hard-fail on the anchor-lost path too (#10137)",
     );
 });
