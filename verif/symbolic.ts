@@ -455,6 +455,13 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     if (ab === false) return bool(ctx, true);
     return a.not();
   };
+  /** Conditional absence tags carried by a scalar (const-false tags dropped). */
+  const scalarTags = (v: SymVal): { u?: Bool<"main">; n?: Bool<"main"> } => {
+    const raw = v as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> };
+    const u = raw.undefUnder !== undefined && constBool(raw.undefUnder) !== false ? raw.undefUnder : undefined;
+    const n = raw.nullUnder !== undefined && constBool(raw.nullUnder) !== false ? raw.nullUnder : undefined;
+    return { ...(u !== undefined ? { u } : {}), ...(n !== undefined ? { n } : {}) };
+  };
   const MAXINLINE = input.options?.maxInlineDepth ?? 12;
   const modules = loadImportGraph(file);
   const info = modules.get(file)!;
@@ -1626,7 +1633,13 @@ const mergeBranch = (
       }
       if (expr.operator === ts.SyntaxKind.MinusToken) {
         const v = evalExpr(expr.operand, frame, st, depth);
-        return isNum(v) ? { kind: "num", t: v.t.neg() } : { kind: "any" };
+        if (!isNum(v)) return { kind: "any" };
+        const tags = scalarTags(v);
+        if (tags.u) {
+          degrade(st, expr, "unary - on conditionally undefined number (JS NaN)");
+          return { kind: "num", t: ctx.Real.const(ctx.fresh("tonum")) };
+        }
+        return { kind: "num", t: tags.n ? ctx.If(tags.n, num(ctx, 0), v.t.neg()) : v.t.neg() };
       }
       if (expr.operator === ts.SyntaxKind.PlusToken) return evalExpr(expr.operand, frame, st, depth);
       bad(expr, `prefix ${ts.SyntaxKind[expr.operator]}`);
@@ -1769,12 +1782,23 @@ const mergeBranch = (
       const one = num(ctx, 1);
       const v = evalExpr(u.operand, frame, st, depth);
       if (isNum(v) && ts.isIdentifier(u.operand)) {
-        const cv0 = isNum(v) ? numC(v.t) : undefined;
-        const nv = cv0 !== undefined
-          ? { kind: "num" as const, t: num(ctx, u.operator === ts.SyntaxKind.PlusPlusToken ? cv0 + 1 : cv0 - 1) }
+        const tags = scalarTags(v);
+        if (tags.u) {
+          degrade(st, expr, "update expression on conditionally undefined number (JS NaN)");
+          const nan = (): SymVal => ({ kind: "num" as const, t: ctx.Real.const(ctx.fresh("tonum")) });
+          const nv = nan();
+          frame.vars.set(u.operand.text, nv);
+          return nan();
+        }
+        const delta = u.operator === ts.SyntaxKind.PlusPlusToken ? 1 : -1;
+        const cv0 = numC(v.t);
+        const presentNew = cv0 !== undefined
+          ? { kind: "num" as const, t: num(ctx, cv0 + delta) }
           : { kind: "num" as const, t: u.operator === ts.SyntaxKind.PlusPlusToken ? v.t.add(one) : v.t.sub(one) };
+        const nv = tags.n ? { kind: "num" as const, t: ctx.If(tags.n, num(ctx, delta), presentNew.t) } : presentNew;
         frame.vars.set(u.operand.text, nv);
-        return u.kind === ts.SyntaxKind.PrefixUnaryExpression ? nv : v;
+        if (u.kind === ts.SyntaxKind.PrefixUnaryExpression) return nv;
+        return tags.n ? { kind: "num" as const, t: ctx.If(tags.n, num(ctx, 0), v.t) } : v;
       }
       bad(expr, "update expression on non-number");
     }
@@ -2103,6 +2127,64 @@ const mergeBranch = (
       }
     }
     if (isNum(l) && isNum(r)) {
+      const lTags = scalarTags(l), rTags = scalarTags(r);
+      if (lTags.u || lTags.n || rTags.u || rTags.n) {
+        // Conditional absence: JS ToNumber(null) = 0, ToNumber(undefined) = NaN.
+        // null arms fold into the term; NaN (and unrepresentable division /
+        // remainder shapes) degrade loudly instead of folding a wrong constant.
+        const eff = (t: Num, tags: { u?: Bool<"main">; n?: Bool<"main"> }): Num =>
+          tags.n !== undefined ? (ctx.If(tags.n, num(ctx, 0), t) as Num) : t;
+        const a = eff(l.t, lTags), b = eff(r.t, rTags);
+        const isArith = op === ts.SyntaxKind.PlusToken || op === ts.SyntaxKind.MinusToken
+          || op === ts.SyntaxKind.AsteriskToken || op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken;
+        if (isArith) {
+          if (lTags.u || rTags.u) {
+            degrade(st, at, "numeric operator on conditionally undefined operand (JS NaN)");
+            return { kind: "num", t: ctx.Real.const(ctx.fresh("tonum")) };
+          }
+          if (op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken) {
+            degrade(st, at, "division/remainder with conditionally null operand (JS zero divisor / integer-gated)");
+            return { kind: "num", t: ctx.Real.const(ctx.fresh("tonum")) };
+          }
+          if (op === ts.SyntaxKind.PlusToken) return { kind: "num", t: a.add(b) };
+          if (op === ts.SyntaxKind.MinusToken) return { kind: "num", t: a.sub(b) };
+          return { kind: "num", t: a.mul(b) };
+        }
+        const base = op === ts.SyntaxKind.LessThanToken ? a.lt(b)
+          : op === ts.SyntaxKind.LessThanEqualsToken ? a.le(b)
+          : op === ts.SyntaxKind.GreaterThanToken ? a.gt(b)
+          : op === ts.SyntaxKind.GreaterThanEqualsToken ? a.ge(b)
+          : op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken ? a.eq(b)
+          : op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken ? a.neq(b)
+          : null;
+        if (base === null) {
+          degrade(st, at, `numeric comparison ${ts.SyntaxKind[op]} on conditionally nullish operand`);
+          return { kind: "bool", t: ctx.Bool.const(ctx.fresh("cmp")) };
+        }
+        const isNe = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+        const isStrict = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+        const isRel = op === ts.SyntaxKind.LessThanToken || op === ts.SyntaxKind.LessThanEqualsToken
+          || op === ts.SyntaxKind.GreaterThanToken || op === ts.SyntaxKind.GreaterThanEqualsToken;
+        let eq: Bool<"main">;
+        if (isRel) {
+          let g: Bool<"main"> | undefined = base;
+          if (lTags.u) g = andFold(g, notFold(lTags.u));
+          if (rTags.u) g = andFold(g, notFold(rTags.u));
+          eq = g!;
+        } else {
+          const absA = orFold(lTags.u, lTags.n);
+          const absB = orFold(rTags.u, rTags.n);
+          const presentEq = andFold(
+            andFold(absA ? notFold(absA) : undefined, absB ? notFold(absB) : undefined),
+            base,
+          );
+          const absentEq = isStrict
+            ? orFold(andFold(lTags.n, rTags.n), andFold(lTags.u, rTags.u))
+            : andFold(absA, absB);
+          eq = orFold(absentEq, presentEq) ?? bool(ctx, false);
+        }
+        return { kind: "bool", t: isNe ? notFold(eq) : eq };
+      }
       const a = l.t, b = r.t;
       const ac = numC(a), bc = numC(b);
       if (ac !== undefined && bc !== undefined) {
@@ -2167,10 +2249,20 @@ const mergeBranch = (
     // Mixed num/str `+` is JS string concatenation — route through the
     // memoized number→string rendering (same number always same string).
     if (op === ts.SyntaxKind.PlusToken && isNum(l) && isStr(r)) {
+      const tags = scalarTags(l);
+      if (tags.u || tags.n) {
+        degrade(st, at, "string concatenation with conditionally nullish number");
+        return { kind: "str", t: ctx.String.const(ctx.fresh("concat")) };
+      }
       const ls = numToStringStrFor(l.t);
       return { kind: "str", t: ls.t.concat(r.t) };
     }
     if (op === ts.SyntaxKind.PlusToken && isStr(l) && isNum(r)) {
+      const tags = scalarTags(r);
+      if (tags.u || tags.n) {
+        degrade(st, at, "string concatenation with conditionally nullish number");
+        return { kind: "str", t: ctx.String.const(ctx.fresh("concat")) };
+      }
       const rs = numToStringStrFor(r.t);
       return { kind: "str", t: l.t.concat(rs.t) };
     }
@@ -3600,7 +3692,20 @@ const mergeBranch = (
   };
 
   const mathCall = (meth: string, args: SymVal[], at: ts.Node, st: RunState): SymVal => {
-    const nums = args.map((a) => (isNum(a) ? a.t : null));
+    // Numeric args with conditional absence tags: null → ToNumber 0 folds
+    // into the term; undefined → NaN is unrepresentable and degrades loudly.
+    let undefArg = false;
+    const effArgs = args.map((arg) => {
+      if (!isNum(arg)) return arg;
+      const tags = scalarTags(arg);
+      if (tags.u) { undefArg = true; return arg; }
+      return tags.n ? { kind: "num" as const, t: ctx.If(tags.n, num(ctx, 0), arg.t) } : arg;
+    });
+    if (undefArg) {
+      degrade(st, at, `Math.${meth} on conditionally undefined argument (JS NaN)`);
+      return { kind: "any" };
+    }
+    const nums = effArgs.map((a) => (isNum(a) ? a.t : null));
     if (nums.some((n) => n === null)) {
       if (meth === "min" || meth === "max") {
         // Math.min(x, y ?? inf) patterns: treat nulls as identity (skip)
