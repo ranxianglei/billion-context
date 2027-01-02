@@ -152,6 +152,28 @@ function irSseTool(model, usage, name, callId, argsJson) {
     e("response.completed", { type: "response.completed", response: { id, object: "response", model, status: "completed", output: [{ ...item, arguments: argsJson, status: "completed" }], usage } })
   );
 }
+
+/** Extract {id, output} from an IR response payload — the JSON body or the
+ *  terminal response.completed SSE event (both shapes carry the full object
+ *  incl. the output items). Used by the #9882 delta-chain store: the stored
+ *  conversation must carry the assistant items the response produced, so a
+ *  later delta request rebuilds the same view a store=true upstream has. */
+function irResponseMeta(s) {
+  for (const line of String(s).split("\n")) {
+    if (!line.startsWith("data: ")) continue;
+    try {
+      const d = JSON.parse(line.slice(6));
+      if (d?.type === "response.completed" && d.response && typeof d.response.id === "string") {
+        return { id: d.response.id, output: Array.isArray(d.response.output) ? d.response.output : [] };
+      }
+    } catch {}
+  }
+  try {
+    const d = JSON.parse(s);
+    if (d?.object === "response" && typeof d.id === "string") return { id: d.id, output: Array.isArray(d.output) ? d.output : [] };
+  } catch {}
+  return null;
+}
 /** AM SSE. When sig is given, the stream carries a thinking block
  *  {type:"thinking", thinking, signature} BEFORE the text block — the shape
  *  bili's egress must later replay byte-identically (#1320/#2432/#5998). */
@@ -559,6 +581,16 @@ export function startStubUpstream(opts = {}) {
     turnReads: 0,           // read tool calls issued since the current turn's prompt (or last fold)
   };
   const seq = { ic: 0, ir: 0, am: 0, ga: 0 };
+  // #9882 delta-chain store (IR/responses wire only): response id -> the full
+  // conversation items (effective input + this response's output items) known
+  // to upstream when that response was produced. With the egress plane on,
+  // bili forwards the host's previous_response_id chain upstream and the host
+  // sends ONLY the delta items (src/responses-ws.ts deltaLane); a real
+  // store=true upstream answers from its stored conversation. Keyed by
+  // response id (not one cumulative slot) so parallel mini-conversations —
+  // the session-title request, kernel-internal summary calls — each build
+  // their own chain without polluting the main session's.
+  const irRespStore = new Map();
   // prefix-cache simulation bookkeeping: the cacheable prefix of request N is
   // the leading message sequence shared with request N-1 (a growing
   // conversation shares its whole previous array; a fold rewrites the prefix
@@ -637,7 +669,7 @@ export function startStubUpstream(opts = {}) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8") || "{}";
+      let raw = Buffer.concat(chunks).toString("utf8") || "{}";
       let body = {};
       try { body = JSON.parse(raw); } catch {}
       const u = new URL(req.url, base);
@@ -657,6 +689,43 @@ export function startStubUpstream(opts = {}) {
       const n = seq[lane]++;
       state.reqs[lane].push({ seq: n, path: u.pathname, body, headers: req.headers });
       recordReplays(lane, body);
+
+      // #9882 delta-chain fidelity (IR/responses wire): with the egress plane
+      // on, bili forwards the host's previous_response_id chain upstream
+      // (src/responses-ws.ts deltaLane) and the host sends ONLY the delta
+      // items. A real store=true upstream answers from its stored
+      // conversation — without that view the read plan / head refs / turn
+      // fingerprint are invisible in delta requests and the S0 read loop
+      // stalls after the first full request (IR-CB calls=10 folds=0; healthy
+      // full-history baseline calls=69 folds=2). Rebuild the same effective
+      // input from the response-id store BEFORE any decision logic. Unknown
+      // prev ids fall through as full requests (recovery resends full input
+      // without the id — src/storage/egress-state.ts).
+      if (lane === "ir" && typeof body.previous_response_id === "string") {
+        const stored = irRespStore.get(body.previous_response_id);
+        if (stored) {
+          const delta = Array.isArray(body.input) ? body.input : [];
+          body = { ...body, input: [...stored, ...delta] };
+          raw = JSON.stringify(body);
+        }
+      }
+      // Store the conversation each IR response extends: on send, record
+      // response id -> effective input + this response's output items, so
+      // the NEXT delta chained from it rebuilds byte-faithfully (including
+      // the assistant items — the tail-scoped hasCompressInHistory guard
+      // must see the compress call the stub itself issued).
+      if (lane === "ir") {
+        const origEnd = res.end.bind(res);
+        res.end = (chunk, ...rest) => {
+          try {
+            if (typeof chunk === "string" && chunk) {
+              const meta = irResponseMeta(chunk);
+              if (meta) irRespStore.set(meta.id, [...(Array.isArray(body.input) ? body.input : []), ...(meta.output ?? [])]);
+            }
+          } catch {}
+          return origEnd(chunk, ...rest);
+        };
+      }
 
       const model = body?.model ?? "stub-model";
       const promptTok = lane === "am" ? estimateAmTokens(body) : estimateTokens(body);
