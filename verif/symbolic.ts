@@ -2348,12 +2348,55 @@ const mergeBranch = (
       return { kind: "bool", t: bool(ctx, false) }; // undefined/null/non-number
     }
     if (name === "Number" || name === "String") {
-      const a0 = argVals[0];
       if (name === "String") {
-        if (isStr(a0)) return a0;
-        if (isNum(a0)) return numToStringStrFor(a0.t);
-        return { kind: "any" };
+        if (argVals.length === 0) return { kind: "str", t: strc(ctx, "") };
+        const a0 = argVals[0]!;
+        const nullTag = (a0 as { nullUnder?: unknown }).nullUnder;
+        const undefTag = (a0 as { undefUnder?: unknown }).undefUnder;
+        const isBoolTerm = (t: unknown): t is Bool<"main"> =>
+          typeof t === "object" && t !== null && typeof (t as { not?: unknown }).not === "function";
+        if ((nullTag !== undefined && !isBoolTerm(nullTag)) || (undefTag !== undefined && !isBoolTerm(undefTag))) {
+          degrade(st, call, "String() unreadable nullish absence tag");
+          return { kind: "any" };
+        }
+        // #10241 — String() must honor conditional null/undefined absence tags:
+        // `c ? "a" : undefined` renders "undefined" on the absent path, so the
+        // payload constant must not leak through. Model the JS ToString of the
+        // payload, then wrap each tag as an ite; unsupported tagged payloads
+        // degrade loudly.
+        let base: { kind: "str"; t: Str } | null = null;
+        if (isStr(a0)) base = { kind: "str", t: a0.t };
+        else if (isNum(a0)) {
+          const nc = numC(a0.t);
+          base = nc !== undefined ? { kind: "str", t: strc(ctx, String(nc)) } : numToStringStrFor(a0.t);
+        } else if (isBool(a0)) {
+          const bc = boolConst.get(a0.t);
+          base = bc !== undefined
+            ? { kind: "str", t: strc(ctx, bc ? "true" : "false") }
+            : { kind: "str", t: ctx.If(a0.t, strc(ctx, "true"), strc(ctx, "false")) as Str };
+        } else if (a0.kind === "null") base = { kind: "str", t: strc(ctx, "null") };
+        else if (a0.kind === "undef") base = { kind: "str", t: strc(ctx, "undefined") };
+        if (base === null) {
+          if (nullTag !== undefined || undefTag !== undefined) {
+            degrade(st, call, `String() of tagged ${a0.kind}`);
+            return { kind: "any" };
+          }
+          degrade(st, call, `String() on ${a0.kind} argument`);
+          return { kind: "any" };
+        }
+        let out = base;
+        const wrap = (tag: Bool<"main"> | undefined, lit: string): void => {
+          if (tag === undefined) return;
+          const tc = constBool(tag);
+          if (tc === true) { out = { kind: "str", t: strc(ctx, lit) }; return; }
+          if (tc === false) return;
+          out = { kind: "str", t: ctx.If(tag, strc(ctx, lit), out.t) as Str };
+        };
+        wrap(nullTag as Bool<"main"> | undefined, "null");
+        wrap(undefTag as Bool<"main"> | undefined, "undefined");
+        return out;
       }
+      const a0 = argVals[0];
       if (isNum(a0)) return a0;
       // Number(constString) folds faithfully — refNum() and friends parse
       // digit strings; without this fold Number.isFinite(any) collapses to
