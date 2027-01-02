@@ -2678,10 +2678,13 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
+    // #9879: protectedUserPatterns was parseable but missing here, so a misplaced
+    // top-level key got no compress-placement hint.
+    "protectedUserPatterns",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "passiveCompress", "injectTool", "injectNudge",
     "acknowledgePromptsRisk", "absorb", "blockOps", "search",
-    "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
+    "prompts", "promptPack", "reasoning", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
     "maxSummaryLength", "minSummaryLength",
@@ -3758,6 +3761,39 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("promptPack" in obj && obj.promptPack !== undefined) {
         if (typeof obj.promptPack !== "string" || obj.promptPack.trim().length === 0) ok = false;
         else out.promptPack = obj.promptPack.trim();
+    }
+    // #9864: `reasoning` became drop-in via parseCompressSettings only after the
+    // structured web PUT silently discarded it; sub-fields follow the `absorb`
+    // nested-object style (merge deepest-wins at resolution time).
+    if ("reasoning" in obj && obj.reasoning !== undefined) {
+        const r = obj.reasoning;
+        if (!r || typeof r !== "object" || Array.isArray(r)) {
+            ok = false;
+        } else {
+            const ro = r as Record<string, unknown>;
+            const cleaned: NonNullable<CompressSettings["reasoning"]> = {};
+            for (const key of ["drop", "tail"] as const) {
+                if (!(key in ro)) continue;
+                const v = ro[key];
+                if (typeof v !== "boolean") { ok = false; continue; }
+                cleaned[key] = v;
+            }
+            if ("threshold" in ro) {
+                const v = ro.threshold;
+                if (typeof v !== "number" || !Number.isFinite(v) || v < 0) ok = false;
+                else cleaned.threshold = v;
+            }
+            if (ok) out.reasoning = cleaned;
+        }
+    }
+    // #9864: fold-state reconcile mode — a closed enum; an invalid value is a
+    // config error (whole-block rejection → HTTP 400 on structured PUT, the
+    // same contract as recommendStrategy #9753), never a silent drop. Runtime
+    // resolution (resolveFoldReconcileMode) still falls back to "repair" for
+    // hand-edited files that bypass this parser.
+    if ("reconcile" in obj) {
+        if (obj.reconcile !== "off" && obj.reconcile !== "warn" && obj.reconcile !== "repair") ok = false;
+        else out.reconcile = obj.reconcile;
     }
     if ("reasoningGuard" in obj && obj.reasoningGuard !== undefined) {
         const rg = obj.reasoningGuard;

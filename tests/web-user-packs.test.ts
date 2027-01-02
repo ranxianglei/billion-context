@@ -18,6 +18,8 @@ import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
 import { rmrf } from "./tmp-rm.js";
 import { CHAT_COMPRESS_PHILOSOPHY, CHAT_HOW_TO_COMPRESS } from "../src/chat-pack.js";
+import { WEB_CLIENT } from "../src/web/client.js";
+import { isUserPackFile } from "../src/server/admin.js";
 
 async function waitReady(port: number): Promise<void> {
     for (let i = 0; i < 200; i++) {
@@ -105,9 +107,15 @@ test("#5328: user-dir pack management endpoints", async (t) => {
         assert.ok(existsSync(file), "file written to user packs dir");
         const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         assert.equal(onDisk.customExtra, "kept", "unknown top-level keys are preserved for host adapters");
-        const inv2 = JSON.parse((await request("GET", port, "/__bili/packs")).body) as { packs: Array<{ name: string; source: string }> };
+        const inv2 = JSON.parse((await request("GET", port, "/__bili/packs")).body) as { packs: Array<{ name: string; source: string; user: boolean }> };
         const listed = inv2.packs.find((p) => p.name === "my-pack");
         assert.ok(listed && listed.source.startsWith("file:"), "created pack appears in inventory with file: provenance");
+        assert.equal(listed.user, true, "#9866 created user pack is flagged editable/deletable");
+        for (const name of ["default", "lean", "chat"]) {
+            const p = inv2.packs.find((x) => x.name === name);
+            assert.ok(p, `${name} in inventory`);
+            assert.equal(p.user, false, `#9866 builtin/shipped ${name} stays read-only`);
+        }
 
         // Read back the raw text.
         const got = JSON.parse((await request("GET", port, "/__bili/packs/user/my-pack")).body) as { name: string; json: string };
@@ -156,4 +164,44 @@ test("#5328: user-dir pack management endpoints", async (t) => {
     } finally {
         proxy.close();
     }
+});
+
+// #9866: the panel's browser script lives inside the WEB_CLIENT template and
+// cannot be imported; extract the predicate by brace-counting to pin its logic.
+function extractFn(src: string, name: string): string {
+    const marker = `function ${name}(`;
+    const start = src.indexOf(marker);
+    assert.ok(start !== -1, `${name} not found in WEB_CLIENT`);
+    const open = src.indexOf("{", start);
+    assert.ok(open !== -1, `${name}: no body brace found`);
+    let depth = 0;
+    let end = -1;
+    for (let i = open; i < src.length; i++) {
+        if (src[i] === "{") depth++;
+        else if (src[i] === "}") { depth--; if (depth === 0) { end = i + 1; break; } }
+    }
+    assert.ok(end !== -1, `${name}: unbalanced braces`);
+    return src.slice(start, end);
+}
+
+test("#9866: panel edit/delete gate trusts the server's per-pack user flag", () => {
+    const factory = new Function("packUserFlags", `${extractFn(WEB_CLIENT, "selectedIsUserPack")}; return selectedIsUserPack;`);
+    const selectedIsUserPack = factory({ "my-pack": true, "default": false, "project-pack": false }) as (name: string) => boolean;
+    assert.equal(selectedIsUserPack("my-pack"), true, "user pack editable/deletable");
+    assert.equal(selectedIsUserPack("default"), false, "builtin pack read-only");
+    assert.equal(selectedIsUserPack("project-pack"), false, "project pack read-only");
+    assert.equal(selectedIsUserPack("missing"), false, "unknown pack read-only");
+    assert.match(WEB_CLIENT, /packUserFlags\[String\(x\.name\)\]\s*=\s*x\.user === true/, "inventory maps the server user flag into the predicate map");
+});
+
+test("#9866: isUserPackFile requires exact <userDir>/<name>.json provenance", () => {
+    const root = path.resolve(tmpdir(), `bili-user-pack-path-${process.pid}`);
+    const userDir = path.join(root, "billion-context", "packs");
+    assert.equal(isUserPackFile("my-pack", `file:${path.join(userDir, "my-pack.json")}`, userDir), true);
+    assert.equal(isUserPackFile("my-pack", `file:${path.join(root, "billion-context", "packs2", "my-pack.json")}`, userDir), false, "prefix-sharing sibling dir rejected");
+    assert.equal(isUserPackFile("my-pack", `file:${path.join(userDir, "my-pack2.json")}`, userDir), false, "name boundary enforced");
+    assert.equal(isUserPackFile("my-pack", `file:${path.join(userDir, "nested", "my-pack.json")}`, userDir), false, "nested file rejected");
+    assert.equal(isUserPackFile("my-pack", `file:${path.join(root, ".billion-context", "packs", "my-pack.json")}`, userDir), false, "project pack rejected");
+    assert.equal(isUserPackFile("default", "builtin:default", userDir), false, "builtin pack rejected");
+    assert.equal(isUserPackFile("chat", "shipped:chat", userDir), false, "shipped pack rejected");
 });

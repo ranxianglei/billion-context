@@ -399,6 +399,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                 if (rt.length > 0) yield { kind: "reasoning", delta: rt, raw: buildReasoning(rt) } as ParsedStreamEvent;
             };
             let sawReasoning = false;
+            let doneEmitted = false;
             let toolCallsEmitted = 0;
             let degenerateWarned = false;
             const maybeWarnDegenerate = (reason: string | undefined) => {
@@ -572,7 +573,12 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                     // #9036: done BEFORE the [DONE] frame — the core holds the
                     // terminal bytes until save() has run and the anchor frame is
                     // minted (see the finish-chunk branch above).
-                    yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
+                    // #9877: only fall back to "stop" when no finish chunk already
+                    // produced the done event — a second done would overwrite the
+                    // upstream finish_reason in core (length / content_filter).
+                    if (!doneEmitted) {
+                        yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
+                    }
                     if (sawRealToolCall) {
                         yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                     }
@@ -712,6 +718,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
                         yield { kind: "done", finishReason, suppressCompletion: true, thinking: sawReasoning } as ParsedStreamEvent;
+                        doneEmitted = true;
                         yield { kind: "meta", chunk: cleanRaw } as ParsedStreamEvent;
                         continue;
                     }
@@ -722,6 +729,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                         finishReason: hadToolCalls && finishReason === "stop" ? "tool_calls" : finishReason,
                         thinking: sawReasoning,
                     } as ParsedStreamEvent;
+                    doneEmitted = true;
                     // #9943: proxy-only round — forward the sanitized finish frame's
                     // prose (finish_reason stripped, completion comes from the done
                     // event / emitCompletion) instead of losing it to the never-replayed

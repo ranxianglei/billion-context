@@ -218,13 +218,6 @@ export const LIVE_FILES = [
     // The child binds no ports, starts no servers — registered for the SPAWN_RE
     // tripwire alone, like the rows above.
     "tests/gate-eg-mode-assert.test.ts",
-    // #9368: gate egress-db-assert detail-cap e2e — spawnSync a one-shot
-    // `node scripts/gate/egress-db-assert.mjs` child against mkdtemp synthetic
-    // index.db planes (raw SQL, precedent 9327/9361); the child binds no ports,
-    // starts no servers — registered for the SPAWN_RE tripwire alone, like the
-    // rows above. Late addition: #9431 merged without this row, leaving the CI
-    // test-leg tripwire red on master; registered under #9435.
-    "tests/gate-egress-db-assert-9368.test.ts",
     // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
     // no ports); zone band is belt-and-braces — the entry is for the tripwire
     "tests/egress-dupwrite-guard.test.ts",

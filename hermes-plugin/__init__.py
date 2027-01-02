@@ -338,6 +338,99 @@ def config_file_path() -> Path:
     return base / "billion-context" / "billion-context.json"
 
 
+def _strip_jsonc_comments(text: str) -> str:
+    """Blank out // and /* */ comments outside JSON string literals (newlines kept)."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        c = text[i]
+        d = text[i + 1] if i + 1 < n else ""
+        if in_string:
+            out.append(c)
+            if c == "\\":
+                if d:
+                    out.append(d)
+                    i += 2
+                    continue
+            elif c == '"':
+                in_string = False
+            i += 1
+            continue
+        if c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and d == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == "/" and d == "*":
+            out.append("  ")
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _strip_jsonc_trailing_commas(text: str) -> str:
+    """Drop commas that directly precede a closing } or ] outside string literals."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        c = text[i]
+        if in_string:
+            out.append(c)
+            if c == "\\":
+                d = text[i + 1] if i + 1 < n else ""
+                if d:
+                    out.append(d)
+                    i += 2
+                    continue
+            elif c == '"':
+                in_string = False
+            i += 1
+            continue
+        if c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+            continue
+        if c == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _parse_bili_config_json(text: str) -> Any:
+    """Parse the bili config as JSONC (#9968): strict JSON first (unchanged behavior),
+    then comments + trailing commas stripped outside string literals."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        return json.loads(_strip_jsonc_trailing_commas(_strip_jsonc_comments(text)))
+
+
 def resolve_attach_external() -> bool:
     """#1335/#1338 escape hatch: env BILI_NATIVE_ATTACH_EXTERNAL > bili config
     native.attachExternal > False — mirrors resolveNativeAttachExternal (src/config.ts)."""
@@ -347,7 +440,7 @@ def resolve_attach_external() -> bool:
     if val in ("0", "false"):
         return False
     try:
-        data = json.loads(config_file_path().read_text(encoding="utf-8"))
+        data = _parse_bili_config_json(config_file_path().read_text(encoding="utf-8"))
     except Exception:
         return False
     native = data.get("native") if isinstance(data, dict) else None
@@ -360,7 +453,7 @@ def resolve_attach_lane_priority() -> List[str]:
     first; user-zone daemons (manual `bili start`, the 8787 global) are ALWAYS last; unlisted
     lanes stay non-attachable (#1225/#1232). Default [] = own lane → user zone → spawn."""
     try:
-        data = json.loads(config_file_path().read_text(encoding="utf-8"))
+        data = _parse_bili_config_json(config_file_path().read_text(encoding="utf-8"))
     except Exception:
         return []
     native = data.get("native") if isinstance(data, dict) else None

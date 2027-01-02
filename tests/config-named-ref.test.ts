@@ -79,6 +79,20 @@ test("checkNamedConfigRef: missing name fails with the sibling list (gate off)",
     assert.match(err as string, /dsh-test/);
     assert.match(err as string, /billion-context/);
     assert.ok(!(err as string).includes("summary-credentials"), "auxiliary *.json.*.json sidecars are not named configs");
+    assert.match(err as string, /\(looked for .+\)\. Available: .+ \(in .+\)\.$/);
+});
+
+test("checkNamedConfigRef: missing name without siblings closes the paren", () => {
+    const emptyXdg = path.join(root, "empty-xdg");
+    fs.mkdirSync(emptyXdg, { recursive: true });
+    const prev = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = emptyXdg;
+    try {
+        const err = checkNamedConfigRef("no-such-model");
+        assert.equal(err, `bili: named config "no-such-model" not found (looked for ${path.join(emptyXdg, "billion-context", "no-such-model.json")}).`);
+    } finally {
+        process.env.XDG_CONFIG_HOME = prev;
+    }
 });
 
 test("a CWD DIRECTORY named like a bare ref is not a config file (PR#6793 review M1)", () => {

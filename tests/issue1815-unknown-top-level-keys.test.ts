@@ -87,6 +87,30 @@ test("#3876: bare top-level externalSummary gets the compress-placement hint", (
     }
 });
 
+test("#9879: bare top-level protectedUserPatterns gets the compress-placement hint", () => {
+    const { captured, stop } = captureLogs();
+    try {
+        warnUnknownTopLevelKeys({ protectedUserPatterns: ["x"] });
+        const warns = unknownKeyWarns(captured);
+        assert.equal(warns.length, 1, `expected 1 warning, got: ${captured.map((e) => e.msg).join(" | ")}`);
+        assert.ok(warns[0].msg.includes('"protectedUserPatterns" belongs under "compress" (did you mean "compress.protectedUserPatterns"?)'), warns[0].msg);
+    } finally {
+        stop();
+    }
+});
+
+test("#9879: compress.protectedUserPatterns in the right place produces no warning", () => {
+    const { captured, stop } = captureLogs();
+    try {
+        withConfigFile(JSON.stringify({ providers: {}, compress: { protectedUserPatterns: ["x"] } }), () => {
+            loadRoutes();
+            assert.equal(unknownKeyWarns(captured).length, 0, `no warning expected: ${captured.map((e) => e.msg).join(" | ")}`);
+        });
+    } finally {
+        stop();
+    }
+});
+
 test("#1815: multiple unknown keys list together; fixing some re-warns about the rest", () => {
     const { captured, stop } = captureLogs();
     try {

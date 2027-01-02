@@ -27,11 +27,19 @@ export interface El {
     style: Record<string, string>;
     dataset: Record<string, string>;
     children: El[];
+    options: El[];
+    disabled: boolean;
+    checked: boolean;
+    lastChild: El | undefined;
+    parentElement: El | null;
     classList: { add(c: string): void; remove(c: string): void; contains(c: string): boolean; toggle(c: string): void };
     addEventListener(type: string, fn: Listener): void;
     removeEventListener(type: string, fn: Listener): void;
     dispatch(type: string, ev?: EventInit): void;
     appendChild(c: El): El;
+    removeChild(c: El): El;
+    append(...nodes: El[]): void;
+    replaceChildren(...nodes: El[]): void;
     remove(): void;
     getAttribute(name: string): string | null;
     setAttribute(name: string, value: string): void;
@@ -61,6 +69,11 @@ function makeEl(tag: string, chartRect: Rect): El {
         style: {},
         dataset: {},
         children: [],
+        options: [],
+        disabled: false,
+        checked: false,
+        get lastChild() { return el.children[el.children.length - 1]; },
+        get parentElement() { return el._parent ?? null; },
         classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
         addEventListener(type, fn) { const a = listeners.get(type) ?? []; a.push(fn); listeners.set(type, a); },
         removeEventListener(type, fn) { const a = listeners.get(type) ?? []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); },
@@ -68,8 +81,11 @@ function makeEl(tag: string, chartRect: Rect): El {
             const e: EventStub = { clientX: 0, clientY: 0, button: 0, key: "", preventDefault() {}, stopPropagation() {}, ...ev };
             for (const fn of [...(listeners.get(type) ?? [])]) fn(e);
         },
-        appendChild(c) { c._parent = el; el.children.push(c); return c; },
-        remove() { const p = el._parent; if (p) { const i = p.children.indexOf(el); if (i >= 0) p.children.splice(i, 1); el._parent = undefined; } },
+        appendChild(c) { c._parent = el; el.children.push(c); if (el.tagName === "SELECT") el.options.push(c); return c; },
+        removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); const j = el.options.indexOf(c); if (j >= 0) el.options.splice(j, 1); return c; },
+        append(...nodes) { for (const n of nodes) { n._parent = el; el.children.push(n); } },
+        replaceChildren(...nodes) { el.children = []; el.options = []; for (const n of nodes) { n._parent = el; el.children.push(n); if (el.tagName === "SELECT") el.options.push(n); } },
+        remove() { const p = el._parent; if (p) { const i = p.children.indexOf(el); if (i >= 0) p.children.splice(i, 1); const j = p.options.indexOf(el); if (j >= 0) p.options.splice(j, 1); el._parent = undefined; } },
         getAttribute(name) { return name === "id" && el.id ? el.id : null; },
         setAttribute(name, value) { if (name === "id") el.id = value; },
         querySelector() { return null; },
@@ -89,6 +105,7 @@ interface Doc {
     getElementById(id: string): El;
     createElement(tag: string): El;
     createElementNS(ns: string, tag: string): El;
+    createTextNode(text: string): El;
     querySelector(sel: string): null;
     querySelectorAll(sel: string): El[];
     addEventListener(type: string, fn: Listener): void;
@@ -111,6 +128,7 @@ function makeDoc(els: Map<string, El>, chartRect: Rect): Doc {
         },
         createElement(tag) { return makeEl(tag, chartRect); },
         createElementNS(_ns, tag) { return makeEl(tag, chartRect); },
+        createTextNode(text) { const e = makeEl("text", chartRect); e.textContent = text; return e; },
         querySelector() { return null; },
         querySelectorAll() { return []; },
         addEventListener(type, fn) { const a = listeners.get(type) ?? []; a.push(fn); listeners.set(type, a); },

@@ -250,4 +250,15 @@ test("conflict-watch J2 replay: banner tiering on the #3806/#2709/#2545 ledger s
   const neutral = adviceOf([ev("third-party-plugin", D_SIBLING, NOW)]);
   assert.ok(!neutral.includes("Keep exactly ONE compressor"));
   assert.ok(neutral.includes("no second compressor is active"), "sibling ledger stands down");
+
+  // #9888: mixed handled ledger (native-compaction + identity-orphan) — handled framing,
+  // never the [suspected] bucket or the auto-compaction remediation footer.
+  const handledMix = adviceOf([
+    ev("native-compaction", "compaction_trigger item", NOW - 1000),
+    ev("identity-orphan", "session orphaned to a fresh pfa-c911250bdddebd02 fork", NOW - 500),
+  ]);
+  assert.ok(!handledMix.includes("[suspected]"), handledMix);
+  assert.ok(!handledMix.includes("disable"), handledMix);
+  assert.ok(!handledMix.includes("Fix (dsh):"), handledMix);
+  assert.ok(handledMix.includes("bili-handled diagnostics"), handledMix);
 });

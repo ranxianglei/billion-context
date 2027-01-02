@@ -379,15 +379,22 @@ export interface EgressOpLogStore {
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
     egressStateMaxRid?(sessionId: string): number;
-    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
-     *  and the flow is append-only (never physically deleted), so the mapping
-     *  is durable even after a fold retires the row from the live view. Lets
-     *  the envelope's rid anchor resolve through a fold: rid → msgid → the
-     *  block's summary carrier. Returns null when the rid was never issued.
-     *  Optional: a shim without it keeps the rid anchor resolving against the
-     *  live view only (a retired rid then re-anchors — safe, never a false
-     *  resolution); the production UnifiedStore implements it. */
-    egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
+    /** #10013: the rids this session's flow RETIRED — the union of every D
+     *  row's payload range. Rids are never reused, so a rid covered by a past
+     *  D row is landed-then-deleted: its absence from the live view is the
+     *  DESIGNED post-fold shape (a fold's delta can retire rows beyond its own
+     *  block claim — prune's orphan/pair stripping — and those must not be
+     *  mistaken for the stamped-but-never-landed leak class). Optional: a shim
+     *  without it reports no retirements (callers then treat every missing
+     *  stamped row as suspect — the pre-exclusion stance, fail-closed). */
+    egressRetiredRids?(sessionId: string): Set<string>;
+    /** #9963: was this rid EVER issued in the append-only flow (an I birth row)?
+     *  The state view forgets fold-retired rows; the flow never does. Used by the
+     *  incremental assembler to tell a LEGITIMATE fold-retired anchor (continue
+     *  from the current live view, retire nothing) from a forged/stale rid (hard
+     *  fail). Optional: a shim without it keeps the pre-fix hard fail on a dead
+     *  anchor (fail-closed — no silent recovery without flow validation). */
+    egressFlowRidIssued?(sessionId: string, rid: number): boolean;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
