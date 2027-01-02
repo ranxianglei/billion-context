@@ -1564,7 +1564,12 @@ export async function* runCompressLoop(
                         rawArgs = call.arguments;
                         parsedArgs = {};
                     }
-                    const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
+                    const result = await withSessionLock(ctx.session, () => {
+                        // The downstream can leave while an earlier turn holds the lock.
+                        if (signal?.aborted) return;
+                        return executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal);
+                    });
+                    if (!result || signal?.aborted) return;
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;

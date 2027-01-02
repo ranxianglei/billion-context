@@ -49,6 +49,7 @@ interface OutputItem {
     finalItem?: WireObject;
     clientIndex?: number;
     clientId?: string;
+    clientCallId?: string;
     parts?: Map<number, { text: string; started?: boolean; textDone?: boolean; done?: boolean }>;
 }
 
@@ -92,7 +93,7 @@ function createOutputTracker() {
     const byItem = new Map<string, OutputItem>();
     const byCall = new Map<string, OutputItem>();
     const bySlot = new Map<number, OutputItem>();
-    return (obj: WireObject): OutputItem => {
+    return (obj: WireObject, anonymous?: Set<OutputItem>): OutputItem => {
         const item = obj.item as WireObject | undefined;
         const id = item?.id ?? obj.item_id;
         const callId = item?.call_id;
@@ -101,6 +102,17 @@ function createOutputTracker() {
             !(item?.type && candidate.type && item.type !== candidate.type) &&
             !(item?.name && candidate.name && item.name !== candidate.name);
         let state = hasId(id) ? byItem.get(id) : undefined;
+        // A terminal snapshot may insert reasoning ahead of live calls and
+        // assign their first item IDs. Match closed anonymous calls once,
+        // before a shifted slot can select a sibling with the same call ID.
+        if (!state && anonymous && hasId(callId)) {
+            for (const prior of anonymous) {
+                if (compatible(prior) && prior.callId === callId && prior.finalItem?.arguments === item?.arguments) {
+                    state = prior;
+                    break;
+                }
+            }
+        }
         if (!compatible(state) && slot !== undefined) {
             state = bySlot.get(slot);
             if (item && state && ((hasId(id) && state.id && id !== state.id && (!hasId(callId) || callId !== state.callId)) ||
@@ -645,8 +657,8 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             textReasoning = [];
             const track = createOutputTracker();
             const items = new Set<OutputItem>();
-            const stateOf = (obj: WireObject) => {
-                const state = track(obj);
+            const stateOf = (obj: WireObject, anonymous?: Set<OutputItem>) => {
+                const state = track(obj, anonymous);
                 items.add(state);
                 return state;
             };
@@ -719,6 +731,16 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (state.clientIndex !== undefined && state.clientIndex !== obj.output_index) {
                     mapped = { ...obj, output_index: state.clientIndex };
                     changedLayout = true;
+                }
+                // A public call is identified by the first ID the client saw.
+                // Keep tracking upstream aliases separately for later frames.
+                const item = obj.item as WireObject | undefined;
+                if (item && hasId(item.call_id)) {
+                    state.clientCallId ??= item.call_id;
+                    if (state.clientCallId !== item.call_id) {
+                        mapped = { ...mapped, item: { ...item, call_id: state.clientCallId } };
+                        changedLayout = true;
+                    }
                 }
                 if (state.type === "message" && round > 1 && state.clientIndex !== undefined) {
                     state.clientId ??= PROXY_MESSAGE_ID_PREFIX + round + "-" + hashId(state.id || String(state.clientIndex));
@@ -896,7 +918,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         const args = item.type === "custom_tool_call" ? item.input : item.arguments;
                         const name = state.name ?? (isClientAction(item) ? String(item.type) : "");
                         toolCallsEmitted++;
-                        yield { kind: "tool_call", name, callId: state.callId ?? "", arguments: typeof args === "string" ? args : "", passthrough: true };
+                        yield { kind: "tool_call", name, callId: state.clientCallId ?? "", arguments: typeof args === "string" ? args : "", passthrough: true };
                     }
                     group = [];
                 }
@@ -904,9 +926,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             }
             function* settleItems(response?: WireObject, completed = false): Generator<ParsedStreamEvent> {
                 if (completed && Array.isArray(response?.output)) {
+                    const anonymous = new Set([...items].filter(state => state.done && !state.id &&
+                        state.callId && state.finalItem && isPrivate(state.finalItem)));
                     for (const [output_index, item] of response.output.entries()) {
                         if (typeof item?.type !== "string") continue;
-                        const state = stateOf({ item, output_index });
+                        const state = stateOf({ item, output_index }, anonymous);
+                        anonymous.delete(state);
                         state.slot = output_index;
                         if (state.done) {
                             if (state.finalItem && item.type === "reasoning") state.finalItem = { ...state.finalItem, ...item };

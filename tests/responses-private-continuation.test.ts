@@ -546,3 +546,83 @@ test("separate reasoning and commentary groups replay in their upstream order", 
     assert.ok(JSON.stringify(actions[1]).includes("first note"));
     assert.ok(JSON.stringify(actions[3]).includes("next note"));
 });
+
+test("public tool IDs stay aligned with the first published call across conflicting snapshots", async () => {
+    for (const tool of [native, custom]) {
+        const changed = { ...tool, call_id: "call_different" };
+        for (const frames of [[added(tool), done(tool), completed(changed)], [added(tool), done(changed), completed(changed)]]) {
+            const result = await collect(createResponsesAdapter(), 1, frames);
+            assert.deepEqual(result.calls.map(c => c.callId), [tool.call_id]);
+            assert.deepEqual(result.wire, [added(tool), done(tool)]);
+            assert.deepEqual(result.terminal.response?.output, [tool]);
+        }
+    }
+});
+
+test("late reasoning and an assigned item ID replay a shifted private tool only once", async t => {
+    const history: Item[][] = [];
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        history.push(JSON.parse(String(init.body)).input);
+        return stream(completed(message("ok")));
+    });
+    const late = reasoning("shifted");
+    const anonymous = { ...lookup, id: undefined };
+    const upstream = stream(added(anonymous), done(anonymous), completed(late, lookup), completed(lookup));
+    const output: Frame[] = [];
+    for await (const bytes of runCompressLoop(upstream.body!, context("shifted-private", false),
+        structuredClone(request), options, createResponsesAdapter())) output.push(...decode(bytes));
+    assert.equal(history.length, 1);
+    assert.deepEqual(history[0].filter(i => i.call_id).map(i => i.call_id), [lookup.call_id, lookup.call_id]);
+    assert.deepEqual(history[0].at(-3), late);
+    assert.equal(output.at(-1)?.type, "response.completed");
+});
+
+for (const lane of ["stream", "json", "json-mixed"]) {
+    test("abort while queued for the session lock skips private mutations and continuation: " + lane, async t => {
+        const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(completed(message("unexpected")).response));
+        const ctx = context("abort-under-lock-" + lane, false);
+        ctx.config.blockOps = { enabled: true };
+        ctx.session.state.blocks.push({
+            blockId: "b1", active: true, summary: "keep", runId: "r1", generation: "young", tier: 1,
+            survivedCount: 0, compressedTokens: 1, createdAt: 0, directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        });
+        const retire = { ...lookup, name: "acp_retire", arguments: '{"blockId":"b1"}' };
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        ctx.session.lockChain = held;
+        const abort = new AbortController();
+        const run = (async () => {
+            if (lane !== "stream") {
+                const initial = lane === "json" ? completed(retire) : completed(retire, native);
+                const result = await compressLoopResponsesJson(initial.response, { ...ctx, signal: abort.signal },
+                    structuredClone(request), options);
+                return result.output;
+            }
+            const output: Frame[] = [];
+            for await (const bytes of runCompressLoop(stream(completed(retire)).body!, ctx,
+                structuredClone(request), options, createResponsesAdapter(), abort.signal)) output.push(...decode(bytes));
+            return output;
+        })();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const queued = ctx.session.lockChain !== held;
+        abort.abort();
+        release();
+        const output = await run;
+        assert.ok(queued);
+        assert.equal(ctx.session.state.blocks[0].retired, undefined);
+        assert.deepEqual(output, lane === "json-mixed" ? [native] : []);
+        assert.equal(fetch.mock.callCount(), 0);
+    });
+}
+
+test("shifted parallel private calls with a shared ID preserve both payloads in order", async () => {
+    const a = { ...lookup, arguments: '{"scope":"compressed"}' };
+    const b = { ...lookup, id: "fc_second", arguments: '{"scope":"uncompressed"}' };
+    const result = await collect(createResponsesAdapter(), 1, [
+        done({ ...a, id: undefined }), done({ ...b, id: undefined }, 1), completed(reasoning("shifted"), a, b),
+    ]);
+    assert.deepEqual(result.calls.map(c => c.arguments), [a.arguments, b.arguments]);
+    assert.equal(result.calls[0].callId, a.call_id);
+    assert.notEqual(result.calls[1].callId, a.call_id);
+    assert.deepEqual(result.wire, []);
+});

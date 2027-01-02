@@ -108,6 +108,16 @@ function replaceResponsesJsonText(parts: Array<Record<string, unknown>>, text: s
     });
 }
 
+function runJsonTool(call: FunctionCallAccumulator, args: Record<string, unknown>, rawArgs: string | undefined,
+    ctx: CompressLoopResponsesCtx, lock: boolean) {
+    const execute = () => {
+        // Recheck after acquiring the lock, before mutating the session.
+        if (ctx.signal?.aborted) return;
+        return executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
+    };
+    return lock ? withSessionLock(ctx.session, execute) : execute();
+}
+
 // #1459: executes + surfaces EVERY proxy call in a round that does not
 // re-request — read-only AND mutating. Mirrors the streaming loop
 // (loop/core.ts), which executes proxy tools before its `realCalls === 0`
@@ -134,9 +144,8 @@ async function surfaceProxyJson(
         }
         let result: string;
         try {
-            const toolResult = mutating
-                ? await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal))
-                : await executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
+            const toolResult = await runJsonTool(call, args, rawArgs, ctx, mutating);
+            if (!toolResult || ctx.signal?.aborted) return current;
             result = toolResult.text;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.slice(0, 120).replace(/\n/g, " ")}]`);
         } catch (e) {
@@ -216,7 +225,8 @@ export async function compressLoopResponsesJson(
                 loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed: ${String(error)} (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
                 rawArgs = call.arguments;
             }
-            const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
+            const toolResult = await runJsonTool(call, args, rawArgs, ctx, true);
+            if (!toolResult || ctx.signal?.aborted) return current;
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
             if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
         }
