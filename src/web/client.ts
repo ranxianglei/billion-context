@@ -4198,6 +4198,9 @@ function changelogCatOf(rawLine) {
             // #9841 (owner ask): a row whose message left the live view reads
             // as deleted — greyed, struck-through preview, 已删除 badge.
             const goneBadge = r.deleted ? '<span class="badge">' + t("det.flow_deleted") + "</span>" : "";
+            // #10288 (owner ask): a row whose nudge column carries an injection
+            // record gets a nudge badge — the expansion shows the ranges.
+            const nudgeBadge = r.nudgeInject ? '<span class="badge" style="background:#3b6d8a">' + t("det.flow_nudge") + "</span>" : "";
             const ref = r.ref ? ' <span class="mono faint">' + escapeHtml(r.ref) + "</span>" : "";
             const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
             const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
@@ -4205,7 +4208,7 @@ function changelogCatOf(rawLine) {
             return '<li><button class="msg-row flow-row' + (r.deleted ? " gone" : "") + '" data-opseq="' + r.opSeq + '">'
                 + '<span class="mref mono">#' + r.opSeq + "</span>"
                 + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
-                + goneBadge + roleBadge + thinkBadge + toolTag
+                + goneBadge + nudgeBadge + roleBadge + thinkBadge + toolTag
                 + '<span class="mprev">' + escapeHtml(r.preview || "") + "</span>"
                 + ref + part + msgid + when
                 + '</button><div class="msg-body" hidden></div></li>';
@@ -4240,6 +4243,30 @@ function changelogCatOf(rawLine) {
                         let html = "";
                         if (content) html += '<pre class="blk-content-pre mono small">' + escapeHtml(content) + "</pre>";
                         if (op.payload) html += '<details style="margin-top:8px"><summary class="small mono faint">payload</summary><pre class="blk-content-pre">' + escapeHtml(op.payload) + "</pre></details>";
+                        // #10288 (owner ask): a nudge-injected row shows what
+                        // the nudge recommended — the ranges (mref span · tokens
+                        // · message count), the locked target, the arm and tier.
+                        if (op.nudge) {
+                            let nudgeRec = null;
+                            try {
+                                const p = JSON.parse(op.nudge);
+                                if (p && typeof p === "object" && p.injectRecord && typeof p.injectRecord === "object") nudgeRec = p.injectRecord;
+                            } catch (e) {}
+                            if (nudgeRec) {
+                                let nh = '<div style="margin-top:8px"><div class="small mono faint">' + t("det.flow_nudge_injected") + " · " + escapeHtml(String(nudgeRec.kind ?? ""))
+                                    + (nudgeRec.tier !== null && nudgeRec.tier !== undefined ? " · T" + escapeHtml(String(nudgeRec.tier)) : "") + "</div>";
+                                const ranges = Array.isArray(nudgeRec.ranges) ? nudgeRec.ranges : [];
+                                for (const rg of ranges) {
+                                    nh += '<div class="small mono">mref ' + escapeHtml(String(rg.startRef ?? "?")) + "–" + escapeHtml(String(rg.endRef ?? "?"))
+                                        + " · " + escapeHtml(String(rg.tokens ?? "?")) + " tok · " + escapeHtml(String(rg.count ?? "?")) + " msgs</div>";
+                                }
+                                if (nudgeRec.target && typeof nudgeRec.target === "object") {
+                                    nh += '<div class="small mono faint">target ' + escapeHtml(String(nudgeRec.target.startRef ?? "?")) + "–" + escapeHtml(String(nudgeRec.target.endRef ?? "?")) + "</div>";
+                                }
+                                nh += "</div>";
+                                html += nh;
+                            }
+                        }
                         if (op.truncated) html += '<div class="banner warn show" style="margin-top:8px">' + t("det.flow_truncated") + "</div>";
                         if (!html) html = '<div class="empty">' + t("common.empty") + "</div>";
                         body.innerHTML = html;

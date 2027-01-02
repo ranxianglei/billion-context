@@ -2986,8 +2986,8 @@ export class UnifiedStore {
      *  view). */
     /** Record one turn (guarded, validated, appended, applied to the live
      *  view — one transaction; src/storage/egress-state.ts egressAppendTurn). */
-    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string): EgressViewRow[] {
-        return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq }, nudgeJson ?? null);
+    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string, nudgeRow0Json?: string): EgressViewRow[] {
+        return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq }, nudgeJson ?? null, nudgeRow0Json ?? null);
     }
 
     /** Fold write (discussions/8312): the message batch AND the block batch

@@ -13,6 +13,7 @@
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
+import { pushNudgeInject } from "../storage/egress-record.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
@@ -166,6 +167,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
+    // #10288: which arm injected + the span it locked — hoisted out of the
+    // nudge block so the injection record pushed at the recordNudgeInject
+    // seam below can carry them.
+    let nudgeKind: "advisory" | "directive" | "fallback" | undefined;
+    let nudgeInjectTarget: { startRef: string; endRef: string } | undefined;
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let contents: unknown[] = inboundConversation(parsed);
     let egressRecordOk = false;
@@ -517,7 +523,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // (fallback / directive / advisory). Re-wired after #9174 (1578d3fa8)
             // dropped the thick lane adapters' nudgePostInject hooks without
             // re-emitting from the spine, leaving emitNudgeInjected with zero callers.
-            let nudgeKind: "advisory" | "directive" | "fallback" | undefined;
+            // (#10288: nudgeKind hoisted to the runLane scope — the injection
+            // record pushed at the recordNudgeInject seam reads it.)
             const render = () => {
                 const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, outbound);
                 if (!rendered.text) return undefined;
@@ -539,6 +546,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
+                        nudgeInjectTarget = { startRef: span.startRef, endRef: span.endRef };
                         if ((config as { passiveCompress?: boolean }).passiveCompress === true) {
                             // Passive compression (opt-in via compress.passiveCompress):
                             // the injection timing has arrived, so the SYSTEM drives
@@ -672,7 +680,24 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
     getStore().ingestRowsNow(session);
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
-    if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
+    if (nudgeOutcome === "injected") {
+        recordNudgeInject(session, nudge);
+        // #10288: the injection happened in the gap AFTER this turn's flow
+        // batch was booked — the injection has no flow row of its own. Queue
+        // the record; the next flow-row write (appendEgressTurnBatch) stamps
+        // it onto that batch's FIRST row (the next-row rule). Plane off → no
+        // flow rows exist to ride, so nothing is queued.
+        if (egressPlaneGateOn()) {
+            pushNudgeInject(sessionId, {
+                ranges: nudge?.compressibleRanges ?? [],
+                target: nudgeInjectTarget,
+                tier: typeof nudge?.tier === "number" ? nudge.tier : null,
+                kind: nudgeKind ?? "passive",
+                at: Date.now(),
+                protocol: outbound,
+            });
+        }
+    }
     let responseHeaders: Record<string, string> | undefined;
     if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId, egressPendingMaxRid);

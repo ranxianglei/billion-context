@@ -1193,9 +1193,12 @@ function insertOpPayload(op: Extract<EgressOp, { type: "I" }>): string {
  * flow's page number — operation order + the concurrent-write CAS;
  * messages are never numbered here any more, 2026-11-28). The caller has
  * already validated the batch against the log as it is. */
-function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number, nudgeJson: string | null): void {
+function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number, nudgeJson: string | null, nudgeRow0Json?: string | null): void {
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
+        // #10288: a pending nudge-injection record rides the FIRST row of the
+        // batch only; every other row keeps the plain NudgeState snapshot.
+        const rowNudge = i === 0 && nudgeRow0Json != null ? nudgeRow0Json : nudgeJson;
         // 2026-12-09 owner ruling + 2026-12-10 amendment (server-issued
         // identity): the egress_flow table records HOST/client ids or the
         // server-issued "" (no client identity — the rid IS the identity;
@@ -1229,13 +1232,13 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         }
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nudgeJson, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, rowNudge, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
             // #8774: a D range may mix directions, so the delete op itself
             // carries NULL — the direction history lives on the I rows.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nudgeJson, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, rowNudge, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
@@ -1244,7 +1247,7 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
             // are written only on I rows. #8774: a U also never changes a
             // row's direction — the flow U row records the live row's
             // direction so the flow stays self-describing.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nudgeJson, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, rowNudge, nowMs);
         }
     }
 }
@@ -1357,6 +1360,11 @@ export interface EgressFlowRow {
     /** The op's stored bytes (null on DELETE rows) — read for the row's
      *  message identity, stripped before the wire. */
     bytes: string | null;
+    /** #10288 (owner ask): the row's nudge-column JSON — a NudgeState
+     *  snapshot on every row; the ONE row a nudge injection rode additionally
+     *  carries an `injectRecord` key (the recommended ranges at injection).
+     *  The web list parses it server-side for the inject flag only. */
+    nudge: string | null;
     /** #9841 (owner ask): true when the row's rid is no longer in the live
      *  view — the message was deleted (a D physically removes the state row)
      *  or folded out; rids are never re-issued, so absence is final. The UI
@@ -1370,8 +1378,8 @@ export interface EgressFlowRow {
 
 /** #9841: the click-to-open point read of ONE flow op — full metadata PLUS
  *  the payload (the op's birth record) and bytes (the message's stored
- *  representation). nudge stays out: it is the pressure-ledger snapshot, not
- *  part of what the log shows. */
+ *  representation). #10288: nudge rides this read too — the expansion shows
+ *  the row's nudge column (pressure-ledger snapshot + any injectRecord). */
 export interface EgressFlowOp {
     opSeq: number;
     rowType: "I" | "D" | "U";
@@ -1383,6 +1391,8 @@ export interface EgressFlowOp {
     createdAt: number;
     payload: string;
     bytes: string | null;
+    /** #10288: the row's nudge-column JSON (null when the column is empty). */
+    nudge: string | null;
     /** #9841: the live-view verdict the point read computes too — the return
      *  spreads toEgressFlowRow, which carries it; declaring it keeps the
      *  type and the runtime shape in agreement. */
@@ -1397,7 +1407,7 @@ export interface EgressFlowOp {
 // whether its message still exists — a D physically deletes the state row and
 // rids are never re-issued, so "rid absent from egress_state" == deleted. The
 // join is a PK probe per row (session_id, rid): only the page's rows pay it.
-const FLOW_LIST_COLS_ALIASED = "e.op_seq, e.row_type, e.rid, e.msgid, e.part_num, e.type, e.direction, e.created_at, e.bytes";
+const FLOW_LIST_COLS_ALIASED = "e.op_seq, e.row_type, e.rid, e.msgid, e.part_num, e.type, e.direction, e.created_at, e.bytes, e.nudge";
 const FLOW_DELETED_COL = ", CASE WHEN e.rid IS NOT NULL AND s.rid IS NULL THEN 1 ELSE 0 END AS deleted";
 // #9841 (owner ask): the list pages also carry a DELETE row's range — the D
 // payload {"start":rid,"end":rid} is tiny and only D rows carry it, so the
@@ -1421,6 +1431,9 @@ interface EgressFlowRawRow {
     direction: string | null;
     created_at: number;
     bytes: string | null;
+    /** #10288: the row's nudge-column JSON — every list/point query selects
+     *  it (FLOW_LIST_COLS_ALIASED carries e.nudge). */
+    nudge: string | null;
     deleted: number;
     /** #9841: a D row's range JSON — only the list queries select it (the
      *  point read ships the full payload instead), hence optional. */
@@ -1438,6 +1451,7 @@ function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
         direction: typeof r.direction === "string" ? r.direction : null,
         createdAt: r.created_at,
         bytes: typeof r.bytes === "string" ? r.bytes : null,
+        nudge: typeof r.nudge === "string" ? r.nudge : null,
         deleted: r.deleted === 1,
         dPayload: typeof r.d_payload === "string" ? r.d_payload : null,
     };
@@ -1955,8 +1969,9 @@ export function egressAppendTurn(
     nowMs: number,
     guard: { baseSeq: number },
     nudgeJson?: string | null,
+    nudgeRow0Json?: string | null,
 ): EgressViewRow[] {
-    return db.transaction(() => egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson));
+    return db.transaction(() => egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson, nudgeRow0Json));
 }
 
 /** The message-plane half of egressAppendTurn WITHOUT its own transaction —
@@ -1972,6 +1987,7 @@ export function egressAppendTurnBody(
     nowMs: number,
     guard: { baseSeq: number },
     nudgeJson?: string | null,
+    nudgeRow0Json?: string | null,
 ): EgressViewRow[] {
     const seqs = nextSeqs(db, sessionId);
     if (seqs.opSeq - 1 !== guard.baseSeq) {
@@ -2023,7 +2039,7 @@ export function egressAppendTurnBody(
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-    writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs, nudgeJson ?? null);
+    writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs, nudgeJson ?? null, nudgeRow0Json);
     // #9689 phase A: the nudge (pressure state) changes every turn — persist it
     // to the session_ext fast key in the SAME transaction (atomic with the flow
     // rows). Cold rebuild reads "kstate:nudge" from here; the egress_flow nudge
