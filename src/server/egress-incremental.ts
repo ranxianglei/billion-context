@@ -34,7 +34,7 @@
 //   google -> "contents"   responses -> "input"
 
 import { type CoreMessage, refToIndex } from "acp-kernel";
-import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
+import { renderAnchorTag, scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
     extractSystem,
@@ -188,6 +188,7 @@ export function incrArrayKey(protocol: WireProtocol): string {
 export interface IncrProbeHit {
     /** The anchor rid (the server-issued message number of the last `<bili-anchor>`). */
     readonly anchorRid: number;
+    readonly replyAnchorRid?: number;
     /** Index (into elementSpans) of the top-level element carrying the anchor. */
     readonly anchorIndex: number;
     /** Total top-level conversation elements in the body. */
@@ -362,19 +363,19 @@ export interface IncrGate {
  *  otherwise steal the fork point and silently drop every message between the
  *  real reply and the quote (reviewer A#F2 / B#2). Require the anchored
  *  element's role to be the protocol's server-reply role OR a tool_result. */
-function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
+function parseServerReplyElement(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): Record<string, unknown> | undefined {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
-        if (el === null || typeof el !== "object") return false;
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as Record<string, unknown>;
+        if (el === null || typeof el !== "object") return undefined;
         // Server reply: assistant (openai/anthropic/responses) or model (google)
-        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
+        if (el.role === (protocol === "google" ? "model" : "assistant")) return el;
         // #9076: tool_result element (anthropic) or tool message (openai)
-        if (el.role === "tool") return true;
+        if (el.role === "tool") return el;
         // #9076: anthropic tool_result block in content array
         if (Array.isArray(el.content)) {
             return el.content.some((block: unknown) =>
                 block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
-            );
+            ) ? el : undefined;
         }
         // #9076: google functionResponse part - a tool-result carrier on the
         // user side (role "user", parts not content); the receipt anchor rides
@@ -382,20 +383,20 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
         if (Array.isArray(el.parts)) {
             return el.parts.some((p: unknown) =>
                 p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
-            );
+            ) ? el : undefined;
         }
         // #9076: responses function_call_output / custom_tool_call_output - a
         // typed item with no role; the receipt anchor rides `output`.
-        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return el;
         // #9470: responses reasoning item - the #9036 wire anchor rides a bare
         // reasoning item (no role; the summary_text carrier). A client echoes
         // the server's own reasoning items; user quotes ride message items
         // (role user), never bare reasoning items. Mirror: body-stream.ts
         // DiscardController.elementIsServerReply.
-        if (el.type === "reasoning") return true;
-        return false;
+        if (el.type === "reasoning") return el;
+        return undefined;
     } catch {
-        return false;
+        return undefined;
     }
 }
 
@@ -407,7 +408,7 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
  *  <bili-anchor rid="2"> samples in its text). A genuine compress receipt
  *  anchor (#9076) is minted exactly once, so an AMBIGUOUS anchor riding a
  *  tool-result carrier is always a quoted/documentation look-alike, never a
- *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
+ *  fork point. Mirrors the #9076 branch of parseServerReplyElement. */
 function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
     try {
         const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
@@ -998,10 +999,25 @@ export function probeFromScan(opts: {
     // quoted into user/tool content is plain text, never a cut point. The body
     // may be truncated behind this position; fail loudly instead of dropping
     // the prefix (rule 0).
-    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) {
+    const element = parseServerReplyElement(body, view.messageSpans[anchorIndex], gate.protocol);
+    if (!element) {
         throw new IncrementalResendError(
             `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} sits on a non-server-reply element (quoted into user/tool content); refusing silent full parse (#9072-H1)`,
         );
+    }
+
+    let replyAnchorRid: number | undefined;
+    if (gate.protocol === "openai" && element.role === "assistant" && typeof element.reasoning_content === "string"
+        && typeof element.content === "string" && element.content.includes(renderAnchorTag(anchorRid))) {
+        const reasoning = scanAnchorTags(element.reasoning_content);
+        const reply = reasoning.at(-1);
+        if (reply && element.reasoning_content.trimEnd().endsWith(renderAnchorTag(reply.rid))) {
+            const copies = anchors.filter((tag) => tag.rid === reply.rid && !lookAlikePos.has(tag.pos)).length;
+            if (copies > 1 || reasoning.filter((tag) => tag.rid === reply.rid).length > 1 || element.content.includes(renderAnchorTag(reply.rid))) {
+                throw new IncrementalResendError(`incremental resend: duplicate reply anchor rid ${reply.rid} on fold receipt (#9072-H1)`);
+            }
+            replyAnchorRid = reply.rid;
+        }
     }
 
     const tailCount = view.total - (anchorIndex + 1);
@@ -1035,6 +1051,7 @@ export function probeFromScan(opts: {
     return {
         hit: {
             anchorRid,
+            replyAnchorRid,
             anchorIndex,
             total: view.total,
             arrayKey,
@@ -1373,6 +1390,18 @@ export function assembleIncrementalView(opts: {
             if (typeof r.rid === "number" && r.rid >= 1) {
                 if (r.direction === "res") lastResRid = r.rid;
                 if (r.rid === hit.anchorRid) anchorRowIdx = i;
+            }
+        }
+        if (view[anchorRowIdx]?.type === "acp_summary") {
+            if (lastAnchorRid !== undefined && hit.replyAnchorRid === lastAnchorRid) {
+                const replyIndex = view.findIndex((row) => row.rid === lastAnchorRid && row.direction === "res");
+                if (replyIndex > anchorRowIdx) {
+                    anchorRowIdx = replyIndex;
+                    flowContinuation = true;
+                }
+            } else if ((lastAnchorRid === undefined || hit.anchorRid > lastAnchorRid) && view.every((row) => (row.rid ?? 0) <= hit.anchorRid)) {
+                anchorRowIdx = view.length - 1;
+                flowContinuation = lastAnchorRid === undefined;
             }
         }
         if (anchorRowIdx < 0) {

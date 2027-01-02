@@ -36,6 +36,10 @@ export function partialOutcomeNote(blocksCreated?: number): string {
 
 export interface ProxyToolResult {
     text: string;
+    // Exact stamp appended by this fold. Plugin and one-shot callers get the
+    // original text; only internal model continuations drop the stamp.
+    receiptAnchor?: string;
+    externalSummaryWarning?: string;
     outcome?: ToolOutcomeKind;
     blocksCreated?: number;
     // #2362: short machine-readable failure cause for log correlation (e.g.
@@ -52,6 +56,13 @@ export interface ProxyToolResult {
     // record matches the receipt's "~N tokens saved" without a text parse.
     // Absent on refused results (a refused fold saves nothing).
     tokensCompressed?: number;
+}
+
+export function modelToolText(result: ProxyToolResult): string {
+    if (!result.receiptAnchor) return result.text;
+    const stamp = "\n" + result.receiptAnchor;
+    const at = result.text.lastIndexOf(stamp);
+    return at < 0 ? result.text : result.text.slice(0, at) + result.text.slice(at + stamp.length);
 }
 
 export function toolOk(text: string): ProxyToolResult {
