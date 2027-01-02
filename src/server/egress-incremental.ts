@@ -967,13 +967,26 @@ export function probeFromScan(opts: {
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
+    // #10234: the visible receipt marker and the reasoning channel each carry
+    // the SAME anchor rid on one assistant element (both contracts are kept).
+    // Repeated copies on the same server-reply element are ONE logical anchor,
+    // not an ambiguous cut point. Every other duplicate still hard-rejects.
+    const sameRidServerElements = new Set<number>();
     // #9072-H1 (collision fix): count only NON-look-alike anchors. A tool-carrier
     // look-alike sharing the real anchor's rid is documentation, not a quoted
     // copy of a real cut point — excluding it keeps a rid collision (real reply
     // rid == look-alike rid) from falsely reading as ambiguous. Duplicated
     // res-side / user anchors are NOT look-alikes, so they still count and still
     // hard-reject (A#F2 / B#2, rule 0).
-    for (const t of anchors) if (t.rid === anchorRid && !lookAlikePos.has(t.pos)) sameRid++;
+    for (const t of anchors) {
+        if (t.rid !== anchorRid || lookAlikePos.has(t.pos)) continue;
+        const idx = findElementIndex(view.messageSpans, t.pos);
+        if (idx >= 0 && anchorElementIsServerReply(body, view.messageSpans[idx], gate.protocol)) {
+            if (sameRidServerElements.has(idx)) continue;
+            sameRidServerElements.add(idx);
+        }
+        sameRid++;
+    }
     // #9072-H1: an ambiguous anchor is a hard rejection, NOT a silent full
     // parse. The body carries an anchor — it may be a client-truncated
     // [anchor+delta] whose prefix lives only in the ledger; the full parse
