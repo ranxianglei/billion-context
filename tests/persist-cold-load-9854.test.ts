@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {createInitialState} from 'acp-kernel';
-import {SessionStore} from '../src/persist.ts';
+import {allocateBlockId, createInitialState} from 'acp-kernel';
+import {recordToLegacyView, SessionStore} from '../src/persist.ts';
 import type {Session} from '../src/session.ts';
 import {rmrf} from './tmp-rm.ts';
 
@@ -155,3 +155,51 @@ for (const [key, invalid] of CORRUPTIONS) {
     }
   });
 }
+
+for (const mode of ['full', 'shadow']) {
+  test(`cold load reserves archived block IDs before allocating a new fold (${mode})`, async () => {
+    process.env.BILI_STORAGE_UNIFIED = mode;
+    const dir = mkdtempSync(path.join(tmpdir(), 'bili-cold-archive-'));
+    process.env.BILI_CONFIG_FILE = path.join(dir, 'absent-config');
+    // This fixture predates the egress-only schema. Restore the actual
+    // orphan_blocks journal, including on hosts with egress enabled.
+    const prevDDL = process.env.BILI_TEST_FORCE_FULL_DDL;
+    process.env.BILI_TEST_FORCE_FULL_DDL = '1';
+    const original = session('cold-archive');
+    const archived = {one: null, full: {text: 'old archive', count: 1}};
+    original.state.nextBlockId = 8;
+    original.blockContents.set('b8', archived);
+    let store = new SessionStore({dir, enabled: true, debounceMs: 1});
+    try {
+      await store.writeNow(original);
+      store.closeQuietly();
+      store = new SessionStore({dir, enabled: true, debounceMs: 1});
+      const restored = store.loadSync(original.id, original.meta);
+      assert.ok(restored);
+      const id = allocateBlockId(restored.state);
+      restored.blockContents.set(id, {one: null, full: {text: 'new fold', count: 1}});
+      assert.equal(id, 'b9');
+      assert.deepEqual(restored.blockContents.get('b8'), archived);
+      assert.equal(restored.blockContents.get('b9')?.full.text, 'new fold');
+    } finally {
+      if (prevDDL === undefined) delete process.env.BILI_TEST_FORCE_FULL_DDL;
+      else process.env.BILI_TEST_FORCE_FULL_DDL = prevDDL;
+      store.closeQuietly();
+      rmrf(dir);
+    }
+  });
+}
+
+test('only valid restored archive keys can advance the allocation cursor', () => {
+  const content = {one: null, full: {text: 'archived', count: 1}};
+  const keys = ['b003', 'b9.2', 'b20extra', 'b90071992547409919',
+    `b${Number.MAX_SAFE_INTEGER}`, `b${Number.MAX_SAFE_INTEGER - 1}`];
+  const state = {...createInitialState(), nextBlockId: 2};
+  const record = {id: 'old', state, blockContents: {
+    ...Object.fromEntries(keys.map(key => [key, content])), b10: {full: null},
+  }};
+  assert.equal(recordToLegacyView(record)?.state.nextBlockId, 2);
+  const archived = {...record, blockContents: {...record.blockContents, b8: content}};
+  assert.equal(recordToLegacyView(archived)?.state.nextBlockId, 9);
+  assert.equal(recordToLegacyView({...archived, state: {...state, nextBlockId: 12}})?.state.nextBlockId, 12);
+});
