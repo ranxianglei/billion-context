@@ -44,3 +44,48 @@ test("a complete malformed payload remains dead", async () => {
         assert.match(verdict.detail!, /non-JSON/);
     });
 });
+
+for (const status of [401, 429, 503]) {
+    test(`an HTTP ${status} health verdict releases its unfinished response`, { timeout: 5_000 }, async () => {
+        let bodyClosed!: () => void;
+        const closed = new Promise<void>((resolve) => { bodyClosed = resolve; });
+        await withServer((_req, res) => {
+            res.once("close", bodyClosed);
+            res.writeHead(status, { "content-type": "text/plain" });
+            res.write("health check failed");
+        }, async (origin) => {
+            assert.deepEqual(await probeLiveness(origin, 30_000), { state: "dead", detail: `HTTP ${status}` });
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                const released = await Promise.race([
+                    closed.then(() => true),
+                    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 2_000); }),
+                ]);
+                assert.equal(released, true, "the finished probe must release the response before its fetch timeout");
+            } finally {
+                clearTimeout(timer);
+            }
+        });
+    });
+}
+
+test("an HTTP error without a response body remains dead", async () => {
+    await withServer((_req, res) => { res.writeHead(304); res.end(); }, async (origin) => {
+        assert.deepEqual(await probeLiveness(origin, 1_000), { state: "dead", detail: "HTTP 304" });
+    });
+});
+
+test("response cancellation errors do not replace the HTTP verdict", async (t) => {
+    let cancellations = 0;
+    const body = new ReadableStream<Uint8Array>({
+        cancel() {
+            cancellations += 1;
+            throw new Error("response cleanup failed");
+        },
+    });
+    t.mock.method(globalThis, "fetch", async () => new Response(body, { status: 503 }));
+    await withServer((_req, res) => res.end(), async (origin) => {
+        assert.deepEqual(await probeLiveness(origin, 1_000), { state: "dead", detail: "HTTP 503" });
+        assert.equal(cancellations, 1);
+    });
+});
