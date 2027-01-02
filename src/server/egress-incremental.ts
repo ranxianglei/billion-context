@@ -364,39 +364,35 @@ export interface IncrGate {
  *  element's role to be the protocol's server-reply role OR a tool_result. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
-        if (el === null || typeof el !== "object") return false;
-        // Server reply: assistant (openai/anthropic/responses) or model (google)
-        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
-        // #9076: tool_result element (anthropic) or tool message (openai)
-        if (el.role === "tool") return true;
-        // #9076: anthropic tool_result block in content array
-        if (Array.isArray(el.content)) {
-            return el.content.some((block: unknown) =>
-                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
-            );
-        }
-        // #9076: google functionResponse part - a tool-result carrier on the
-        // user side (role "user", parts not content); the receipt anchor rides
-        // response.output, so this element must qualify as a server reply.
-        if (Array.isArray(el.parts)) {
-            return el.parts.some((p: unknown) =>
-                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
-            );
-        }
-        // #9076: responses function_call_output / custom_tool_call_output - a
-        // typed item with no role; the receipt anchor rides `output`.
-        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
-        // #9470: responses reasoning item - the #9036 wire anchor rides a bare
-        // reasoning item (no role; the summary_text carrier). A client echoes
-        // the server's own reasoning items; user quotes ride message items
-        // (role user), never bare reasoning items. Mirror: body-stream.ts
-        // DiscardController.elementIsServerReply.
-        if (el.type === "reasoning") return true;
-        return false;
+        return elementIsServerReplyShape(JSON.parse(body.sliceText(span.start, span.end)), protocol);
     } catch {
         return false;
     }
+}
+
+/** #10030: shape predicate shared by the legacy probe and the streaming discard
+ *  controller's pre-classification — ONE verdict, no mirror drift. Accept set:
+ *  server-reply role, tool_result carriers (#9076), responses
+ *  function_call_output / custom_tool_call_output, and bare reasoning items
+ *  (#9470). */
+export function elementIsServerReplyShape(el: unknown, protocol: WireProtocol): boolean {
+    if (el === null || typeof el !== "object") return false;
+    const o = el as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+    if (o.role === (protocol === "google" ? "model" : "assistant")) return true;
+    if (o.role === "tool") return true;
+    if (Array.isArray(o.content)) {
+        return o.content.some((block: unknown) =>
+            block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+        );
+    }
+    if (Array.isArray(o.parts)) {
+        return o.parts.some((p: unknown) =>
+            p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+        );
+    }
+    if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+    if (o.type === "reasoning") return true;
+    return false;
 }
 
 /** #9072-H1 (docstring look-alike): is this element a tool-result carrier —
@@ -410,24 +406,30 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
  *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
 function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
-        if (el === null || typeof el !== "object") return false;
-        if (el.role === "tool") return true;
-        if (Array.isArray(el.content)) {
-            return el.content.some((block: unknown) =>
-                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
-            );
-        }
-        if (Array.isArray(el.parts)) {
-            return el.parts.some((p: unknown) =>
-                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
-            );
-        }
-        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
-        return false;
+        return elementIsToolResultCarrierShape(JSON.parse(body.sliceText(span.start, span.end)));
     } catch {
         return false;
     }
+}
+
+/** #10030: shape predicate shared by the legacy probe and the streaming discard
+ *  controller's pre-classification — ONE verdict, no mirror drift. */
+export function elementIsToolResultCarrierShape(el: unknown): boolean {
+    if (el === null || typeof el !== "object") return false;
+    const o = el as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+    if (o.role === "tool") return true;
+    if (Array.isArray(o.content)) {
+        return o.content.some((block: unknown) =>
+            block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+        );
+    }
+    if (Array.isArray(o.parts)) {
+        return o.parts.some((p: unknown) =>
+            p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+        );
+    }
+    if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+    return false;
 }
 
 /** #9506: does this element carry a genuine MODEL tool call — openai
@@ -762,14 +764,15 @@ export function probeFromScan(opts: {
     readonly gateOn: boolean;
     readonly view: ProbeScanView;
     /**
-     * #9036: the resolved anchor(s) in the body — 0 or 1 entries from the
-     * streaming path (resolveLastAnchor scans candidates BACKWARD, skipping
-     * the ones that are provably not anchors, and hands over the body's last
-     * REAL anchor; the legacy path hands over every scanned anchor and the
-     * probe still only ever looks at the last). Empty when the body carries
-     * no rendered anchor at all (a first turn, or a reply that booked no
-     * rows) — the only shape that bootstraps (books the conversation itself as
-     * the first turn) rather than anchors.
+     * #9036/#10030: the FULL resolved anchor set in body order — the legacy
+     * path hands over every scanned anchor (scanAnchorTags) and the streaming
+     * path hands over every resolved candidate (resolveAnchors /
+     * DiscardController.anchorsAtEof). The probe needs the whole set to run its
+     * #9072-H1 duplicate/look-alike gates (same rid >1x, ambiguous rid on a
+     * tool-result carrier). Empty when the body carries no rendered anchor at
+     * all (a first turn, or a reply that booked no rows) — the only shape that
+     * bootstraps (books the conversation itself as the first turn) rather than
+     * anchors.
      */
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
@@ -842,7 +845,13 @@ export function probeFromScan(opts: {
     for (const t of anchors) {
         if ((ridCounts.get(t.rid) ?? 0) <= 1) continue;
         const idx = findElementIndex(view.messageSpans, t.pos);
-        if (idx >= 0 && anchorElementIsToolResultCarrier(body, view.messageSpans[idx])) {
+        if (idx < 0) continue;
+        // #10030: the streaming path pre-classifies while the element bytes are
+        // still resident; the legacy path reads the element from the body.
+        const carrier = t.toolCarrier !== undefined
+            ? t.toolCarrier
+            : anchorElementIsToolResultCarrier(body, view.messageSpans[idx]);
+        if (carrier) {
             lookAlikePos.add(t.pos);
         }
     }
