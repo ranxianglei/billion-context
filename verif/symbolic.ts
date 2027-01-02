@@ -1610,12 +1610,29 @@ const mergeBranch = (
     }
     if (ts.isTypeOfExpression(expr)) {
       const v = evalExpr(expr.expression, frame, st, depth);
-      const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
+      if (v.kind === "any") {
+        degrade(st, expr, "typeof of a degraded value");
+        return { kind: "str", t: ctx.String.const(ctx.fresh("typeof")) };
+      }
       const base = v.kind === "str" ? "string" : v.kind === "num" ? "number" : v.kind === "bool" ? "boolean"
         : v.kind === "obj" || v.kind === "null" || v.kind === "arr" ? "object"
         : v.kind === "fn" ? "function" : "undefined";
-      if (uu) return { kind: "str", t: ctx.If(uu, ctx.String.val("undefined"), ctx.String.val(base)) } as SymVal;
-      return { kind: "str", t: ctx.String.val(base) };
+      // #10238 — conditional null/undefined absence tags flip typeof: the
+      // null arm is "object" (typeof null), the undefined arm "undefined".
+      // Read BOTH tags (the handler previously honored only undefUnder, so a
+      // number|null scalar folded "number" on the null arm).
+      let t = ctx.String.val(base);
+      for (const [key, result] of [["undefUnder", "undefined"], ["nullUnder", "object"]] as const) {
+        if (result === base) continue;
+        const raw = (v as unknown as Record<string, unknown>)[key];
+        if (raw === undefined) continue;
+        if (typeof raw !== "object" || raw === null || typeof (raw as { not?: unknown }).not !== "function") {
+          degrade(st, expr, "typeof unreadable absence tag");
+          return { kind: "str", t: ctx.String.const(ctx.fresh("typeof")) };
+        }
+        t = ctx.If(raw as Bool<"main">, ctx.String.val(result), t);
+      }
+      return { kind: "str", t } as SymVal;
     }
     if (ts.isPrefixUnaryExpression(expr)) {
       if (expr.operator === ts.SyntaxKind.ExclamationToken) {
