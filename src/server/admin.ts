@@ -648,7 +648,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // both, query wins over body.
     if (req.method === "POST" && (req.url === "/__bili/storage/gc" || req.url?.startsWith("/__bili/storage/gc?"))) {
         try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { archiveAfterDays?: unknown; vacuum?: unknown };
+            const raw = (await readBody(req)).toString("utf8");
+            const parsed = (raw.trim() ? JSON.parse(raw) : {}) as { archiveAfterDays?: unknown; vacuum?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
@@ -683,7 +684,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            res.end(JSON.stringify({ ok: false, error: err instanceof SyntaxError ? "invalid JSON body" : String(err) }));
             return;
         }
     }
@@ -691,7 +692,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // #4175: online consistent snapshot of the unified store (VACUUM
         // INTO — sqlite only, never blocks WAL writers).
         try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { dst?: unknown };
+            const raw = (await readBody(req)).toString("utf8");
+            const parsed = (raw.trim() ? JSON.parse(raw) : {}) as { dst?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
@@ -706,7 +708,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            res.end(JSON.stringify({ ok: false, error: err instanceof SyntaxError ? "invalid JSON body" : String(err) }));
             return;
         }
     }
