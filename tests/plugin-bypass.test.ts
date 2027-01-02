@@ -92,7 +92,7 @@ afterEach(async () => {
 });
 
 describe("plugin bypass header (#920)", () => {
-    it("bypassed requests are forwarded verbatim — no tool injection, no nudge", { timeout: 60_000 }, async () => {
+    it("bypassed requests skip the plugin pipeline — no tool injection, no nudge, no x-bili-plugin* header (#8981)", { timeout: 60_000 }, async () => {
         const body = { model: "test-model", stream: false, messages: [{ role: "user", content: "hello legacy session" }] };
         const resp = await fetch(`http://127.0.0.1:${h!.proxyPort}/bili/http://127.0.0.1:${h!.upstreamPort}/v1/chat/completions`, {
             method: "POST",
@@ -104,6 +104,10 @@ describe("plugin bypass header (#920)", () => {
         const seen = JSON.parse(h!.captured[0]!.body) as { tools?: unknown[]; messages: unknown[] };
         assert.equal(seen.tools, undefined);
         assert.deepEqual(seen.messages, body.messages);
+        // #8981 / #9273: the bypass switch is consumed at ingress. This mock
+        // upstream is loopback, where the egress filters keep x-bili-plugin*
+        // (local trust domain); the external strip is pinned by
+        // tests/issue8981-plugin-headers-egress.test.ts.
         assert.equal(h!.captured[0]!.headers["x-bili-plugin-bypass"], "1");
     });
 

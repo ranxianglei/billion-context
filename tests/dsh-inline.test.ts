@@ -382,6 +382,7 @@ test("inline engine (real boot): a dsh-lane model request rides the real in-proc
     const world = await freshInlineWorld();
     const { ie, dsh, piInline, fc, ni } = world;
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-inline-real-"));
+    const { isLoopbackUpstreamUrl } = await import("../src/util.ts");
     const g = globalThis as Record<PropertyKey, unknown>;
     const savedFetch = g.fetch;
     const savedWsDesc = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
@@ -524,17 +525,19 @@ test("inline engine (real boot): a dsh-lane model request rides the real in-proc
             // tunnel-destination DNS lookup (502 tunnel_destination_denied) before
             // the egress transport runs, so a dispatch-level pin cannot observe the
             // strip; the predicate IS the classification that decides it.
-            assert.equal(ie.isLoopbackUpstreamHost("127.0.0.1.evil.com"), false, "127.* hostname is EXTERNAL — must not classify as loopback");
-            assert.equal(ie.isLoopbackUpstreamHost("127.evil.com"), false, "127.evil.com is EXTERNAL");
-            // loopback forms the predicate must still accept (the #9273 fix)
-            assert.equal(ie.isLoopbackUpstreamHost("127.0.0.1"), true);
-            assert.equal(ie.isLoopbackUpstreamHost("localhost"), true);
-            assert.equal(ie.isLoopbackUpstreamHost("::1"), true);
-            assert.equal(ie.isLoopbackUpstreamHost("[::1]"), true);
-            assert.equal(ie.isLoopbackUpstreamHost("::ffff:7f00:1"), true, "dual-stack IPv4-mapped loopback (WHATWG hex form)");
-            // ordinary external hosts stay external (Marvis / xiaohuanxiong pins)
-            assert.equal(ie.isLoopbackUpstreamHost("yybadaccess.3g.qq.com"), false);
-            assert.equal(ie.isLoopbackUpstreamHost("evil.com"), false);
+        assert.equal(isLoopbackUpstreamUrl("http://127.0.0.1.evil.com"), false, "127.* hostname is EXTERNAL — must not classify as loopback");
+        assert.equal(isLoopbackUpstreamUrl("http://127.evil.com"), false, "127.evil.com is EXTERNAL");
+        // loopback forms the predicate must still accept (the #9273 fix)
+        assert.equal(isLoopbackUpstreamUrl("http://127.0.0.1:8077"), true);
+        assert.equal(isLoopbackUpstreamUrl("http://localhost"), true);
+        assert.equal(isLoopbackUpstreamUrl("http://[::1]:8077"), true);
+        assert.equal(isLoopbackUpstreamUrl("http://[::ffff:7f00:1]"), true, "dual-stack IPv4-mapped loopback (WHATWG hex form)");
+        assert.equal(isLoopbackUpstreamUrl("http://[::ffff:127.0.0.1]"), true, "IPv4-mapped loopback, dotted form");
+        // ordinary external hosts stay external (Marvis / xiaohuanxiong pins)
+        assert.equal(isLoopbackUpstreamUrl("https://yybadaccess.3g.qq.com"), false);
+        assert.equal(isLoopbackUpstreamUrl("https://evil.com"), false);
+        // unparseable input is external (fail toward stripping)
+        assert.equal(isLoopbackUpstreamUrl("not a url"), false);
         });
     } finally {
         ni._resetForTest();

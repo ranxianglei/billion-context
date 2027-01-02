@@ -17,6 +17,7 @@ import { resolveProxy, resolveProxyDecision } from "./upstream-proxy.js";
 import { startInlineWsBridge } from "./inline-ws.js";
 import { createEngineContext, type EngineContext } from "./server.js";
 import { handle } from "./server/handle.js";
+import { isLoopbackUpstreamUrl } from "./util.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import type { FetchOptions } from "./fetch-util.js";
 import { log as loggerLog, muteStderrLeg } from "./logger.js";
@@ -247,23 +248,6 @@ function responseFrom(res: InlineRes, method: string): Response {
     return new Response(body, { status: res.statusCode, statusText: res.statusMessage || undefined, headers });
 }
 
-// #9273 review: hostname-STRICT loopback test for the upstream host the
-// transport is about to dial. Deliberately NOT util.ts isLoopbackAddress —
-// that predicate is for SOCKET addresses and does a raw startsWith("127."),
-// which would misclassify a hostname like 127.evil.com / 127.0.0.1.evil.com
-// as loopback and leak x-bili-* to a real external upstream (the #544 class
-// launcher.ts isLoopbackHost and zcode/json-edit.ts already reject). Accept
-// only: localhost (RFC 6761), 0.0.0.0, dotted-quad IPv4 in 127/8, IPv6 ::1,
-// and IPv4-mapped ::ffff:127/8 (WHATWG serializes [::ffff:127.0.0.1] as
-// [::ffff:7f00:1]).
-export function isLoopbackUpstreamHost(hostname: string): boolean {
-    const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (h === "localhost" || h === "0.0.0.0") return true;
-    if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
-    if (h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
-    return /^::ffff:(?:127\.\d+\.\d+\.\d+|7f[0-9a-f]{2}:[0-9a-f]{1,4})$/.test(h);
-}
-
 function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
     return async (input, init, rawFetch) => {
         const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
@@ -306,16 +290,12 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
             // relay), and the pi/plugin lane stamps x-bili-plugin +
             // x-bili-plugin-conversation on every request precisely so the upstream
             // can group a conversation; stripping them there removed the grouping
-            // key and reddened the pi-codex-ws lanes. This is NOT full parity with
-            // the WS path (finalizeResponsesWsUpstreamHeaders forwards x-bili-* to
-            // every non-Azure host, external included): the HTTP lane keeps the
-            // stricter external strip and exempts loopback only. Likewise
-            // x-session-id: drop bili's synthesized value, preserve a host-supplied
-            // one — at the external boundary only. The host test is
-            // hostname-STRICT (isLoopbackUpstreamHost): a raw startsWith("127.")
-            // would let 127.evil.com through as loopback and leak the stamps.
-            const upstreamHost = new URL(url).hostname;
-            if (isLoopbackUpstreamHost(upstreamHost)) return (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
+            // key and reddened the pi-codex-ws lanes. Same loopback test as the
+            // HTTP / Responses-WS egress filters (#8981, util.ts
+            // isLoopbackUpstreamUrl); this transport stays stricter than both
+            // for an external host — every x-bili-* and bili's synthesized
+            // x-session-id go, a host-supplied x-session-id survives.
+            if (isLoopbackUpstreamUrl(url)) return (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
             const headers = new Headers(options.headers);
             for (const key of [...headers.keys()]) if (key.startsWith("x-bili-")) headers.delete(key);
             const hostSessionId = Object.entries(req.headers).find(([key]) => key.toLowerCase() === "x-session-id")?.[1];
